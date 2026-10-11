@@ -543,6 +543,15 @@ impl Core {
 
     /// Sends a notification to each node and collects their replies.
     fn notify_nodes(&self, nodes: Vec<String>, ntf: pb::Notification) -> Value {
+        self.notify_nodes_with(nodes, ntf, |_| {})
+    }
+
+    /// [`Core::notify_nodes`], running `on_ok` for each node that accepted
+    /// the notification (e.g. to update what the core knows of it).
+    fn notify_nodes_with<F>(&self, nodes: Vec<String>, ntf: pb::Notification, on_ok: F) -> Value
+    where
+        F: Fn(&str) + Send + 'static,
+    {
         let n = self.nodes.clone();
         self.spawn_job(async move {
             let mut errors = Vec::new();
@@ -551,7 +560,7 @@ impl Core {
                     Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
                         errors.push(format!("{addr}: {}", r.data))
                     }
-                    Ok(_) => {}
+                    Ok(_) => on_ok(addr),
                     Err(e) => errors.push(format!("{addr}: {e}")),
                 }
             }
@@ -756,22 +765,26 @@ impl Core {
                     None => cfg.clone(),
                 };
                 let data = pretty4(&parsed);
-                for addr in &nodes {
-                    let parsed: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-                    let raw = data.clone();
-                    self.nodes.update(addr, |n| {
-                        n.config = parsed;
-                        n.config_raw = raw;
+                let ntf = pb::Notification {
+                    r#type: pb::Action::ChangeConfig as i32,
+                    data: data.clone(),
+                    ..Default::default()
+                };
+                // The node's configuration changes once its daemon accepted
+                // it: a refused one is not shown (or edited) as the node's.
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
+                    n.update(addr, |node| {
+                        node.config = parsed.clone();
+                        node.config_raw = data.clone();
+                        // the daemons apply the new level at once
+                        if let Some(level) = parsed.get("LogLevel").and_then(Value::as_u64) {
+                            node.log_level = level as u32;
+                        }
                     });
-                }
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: pb::Action::ChangeConfig as i32,
-                        data,
-                        ..Default::default()
-                    },
-                ))
+                    bus.publish(bus::TOPIC_NODES, Value::Null);
+                }))
             }
             "node.interception" => {
                 let nodes = self.target_nodes(&args)?;
@@ -784,24 +797,34 @@ impl Core {
                 } else {
                     pb::Action::DisableInterception
                 };
-                for a in &nodes {
-                    self.nodes.update(a, |n| n.firewall_running = enable);
-                }
-                {
-                    let mut s = self.settings.write();
-                    if s.ui.persist_interception {
-                        s.ui.interception_enabled = enable;
-                        let _ = s.save(&self.settings_path);
+                // The nodes show the new state, and it is remembered, once
+                // a daemon applied it.
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                let settings = self.settings.clone();
+                let path = self.settings_path.clone();
+                let ntf = pb::Notification {
+                    r#type: action as i32,
+                    ..Default::default()
+                };
+                Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
+                    n.update(addr, |node| node.firewall_running = enable);
+                    {
+                        let mut s = settings.write();
+                        if s.ui.persist_interception && s.ui.interception_enabled != enable {
+                            s.ui.interception_enabled = enable;
+                            let _ = s.save(&path);
+                        }
                     }
-                }
-                self.bus.publish(bus::TOPIC_NODES, Value::Null);
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: action as i32,
-                        ..Default::default()
-                    },
-                ))
+                    bus.publish(bus::TOPIC_NODES, Value::Null);
+                }))
+            }
+            "node.forget" => {
+                // {node}: removes an offline node from the list
+                let addr = arg_str(&args, "node")?;
+                self.nodes.forget(addr)?;
+                self.seen_events.lock().remove(addr);
+                Ok(Value::Null)
             }
             "firewall.setEnabled" => {
                 // Daemons don't handle ENABLE/DISABLE_FIREWALL: like upstream,

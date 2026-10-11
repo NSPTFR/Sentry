@@ -362,6 +362,28 @@ impl Nodes {
         self.inner.read().notifiers.contains_key(addr)
     }
 
+    /// Removes an offline node from the list, with its rules and firewall
+    /// (its stored events are kept). It comes back if it subscribes again.
+    pub fn forget(&self, addr: &str) -> Result<(), String> {
+        {
+            let mut r = self.inner.write();
+            match r.nodes.get(addr) {
+                None => return Err(format!("unknown node {addr}")),
+                Some(n) if n.online || r.notifiers.contains_key(addr) => {
+                    return Err(format!("node {addr} is connected"))
+                }
+                Some(_) => {}
+            }
+            r.nodes.remove(addr);
+            r.expiry.retain(|(a, _), _| a != addr);
+            r.reserved.retain(|(a, _)| a != addr);
+        }
+        self.changed();
+        self.bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
+        self.bus.publish(bus::TOPIC_FIREWALL, json!({"node": addr}));
+        Ok(())
+    }
+
     pub fn update<F: FnOnce(&mut Node)>(&self, addr: &str, f: F) {
         if let Some(n) = self.inner.write().nodes.get_mut(addr) {
             f(n);
@@ -720,6 +742,31 @@ mod tests {
         assert_eq!(nodes.reserve_name("n1", names()).as_deref(), Some("x-1"));
         // another node has its own names
         assert_eq!(nodes.reserve_name("n2", names()).as_deref(), Some("x-0"));
+    }
+
+    #[test]
+    fn forget_offline_nodes_only() {
+        let nodes = Nodes::new(Bus::new());
+        nodes.subscribe(
+            "n1",
+            &pb::ClientConfig {
+                rules: vec![temp_rule("r", "always")],
+                ..Default::default()
+            },
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        nodes.set_notifier("n1", Some(tx.clone()));
+        assert!(nodes.forget("n1").is_err());
+        assert!(nodes.forget("nope").is_err());
+        nodes.reserve_name("n1", std::iter::once("copy".to_string()));
+        nodes.drop_notifier("n1", &tx);
+        assert!(!nodes.get("n1").unwrap().online);
+        nodes.forget("n1").unwrap();
+        assert!(nodes.get("n1").is_none());
+        assert!(nodes.inner.read().reserved.is_empty());
+        // back when it subscribes again
+        nodes.subscribe("n1", &Default::default());
+        assert!(nodes.get("n1").unwrap().online);
     }
 
     #[test]

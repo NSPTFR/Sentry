@@ -1449,3 +1449,109 @@ async fn daemon_counters_statistics() {
     assert!(counters(json!({"view": "rules-hits"})).is_err());
     core.stop();
 }
+
+/// A node's configuration (with its log level) and interception state
+/// change in the core only once its daemon accepted them, and the
+/// configuration keeps its key order. Offline nodes can be forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_changes_apply_once_accepted() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.db.file = String::new();
+    settings.ui.persist_interception = true;
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut client = connect(sock).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "host".into(),
+            config: r#"{"Server":{"Address":"unix:///tmp/osui.sock"},"LogLevel":2,"DefaultAction":"allow"}"#.into(),
+            log_level: 2,
+            is_firewall_running: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let node = sentry_ui_core::nodes::LOCAL_ADDR;
+    let (tx, rx) = mpsc::channel::<pb::NotificationReply>(64);
+    tx.send(pb::NotificationReply::default()).await.unwrap();
+    let mut stream = client
+        .notifications(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    wait_for("notifier", || core.nodes.is_connected(node).then_some(())).await;
+    // the daemon refuses everything until told otherwise
+    let refuse = Arc::new(AtomicBool::new(true));
+    let received = Arc::new(std::sync::Mutex::new(Vec::<pb::Notification>::new()));
+    let daemon = {
+        let (refuse, received) = (refuse.clone(), received.clone());
+        tokio::spawn(async move {
+            while let Some(Ok(n)) = stream.next().await {
+                let no = refuse.load(Ordering::SeqCst);
+                let reply = pb::NotificationReply {
+                    id: n.id,
+                    code: i32::from(no),
+                    data: if no { "refused".into() } else { String::new() },
+                };
+                received.lock().unwrap().push(n);
+                tx.send(reply).await.unwrap();
+            }
+        })
+    };
+    let mut events = core.bus.subscribe();
+    let get = || core.call("node.get", json!({"node": node})).unwrap();
+    let settings = || core.call("settings.get", Value::Null).unwrap();
+    let run = |method: &str, args: Value| core.call(method, args).unwrap()["pending"].as_u64().unwrap();
+    let config = r#"{"Server":{"Address":"unix:///tmp/osui.sock"},"LogLevel":0,"DefaultAction":"deny"}"#;
+
+    // refused: the node keeps what it has
+    let t = run("node.setConfig", json!({"node": node, "config": config}));
+    assert_eq!(job_result(&mut events, t).await["ok"], false);
+    let t = run("node.interception", json!({"node": node, "enable": false}));
+    assert_eq!(job_result(&mut events, t).await["ok"], false);
+    let n = get();
+    assert_eq!(
+        (&n["config"]["DefaultAction"], &n["logLevel"], &n["interception"]),
+        (&json!("allow"), &json!(2), &json!(true))
+    );
+    assert_eq!(settings()["ui"]["interceptionEnabled"], true);
+
+    // accepted
+    refuse.store(false, Ordering::SeqCst);
+    let t = run("node.setConfig", json!({"node": node, "config": config}));
+    assert_eq!(job_result(&mut events, t).await["ok"], true);
+    let t = run("node.interception", json!({"node": node, "enable": false}));
+    assert_eq!(job_result(&mut events, t).await["ok"], true);
+    let n = get();
+    assert_eq!(
+        (&n["config"]["DefaultAction"], &n["logLevel"], &n["interception"]),
+        (&json!("deny"), &json!(0), &json!(false))
+    );
+    assert_eq!(settings()["ui"]["interceptionEnabled"], false);
+    // the keys keep their order, in what the daemon saves and in node.get
+    let sent = received
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|n| n.r#type == pb::Action::ChangeConfig as i32)
+        .map(|n| n.data.clone())
+        .unwrap();
+    let order = |s: &str| ["Server", "LogLevel", "DefaultAction"].map(|k| s.find(&format!("\"{k}\"")).unwrap());
+    assert!(order(&sent).is_sorted(), "{sent}");
+    assert!(order(&n["config"].to_string()).is_sorted());
+
+    // only an offline node can be forgotten
+    assert!(core.call("node.forget", json!({"node": node})).is_err());
+    daemon.abort();
+    wait_for("offline", || (get()["online"] == false).then_some(())).await;
+    core.call("node.forget", json!({"node": node})).unwrap();
+    assert!(core.call("node.get", json!({"node": node})).is_err());
+    assert!(core.query("nodes", &json!({})).unwrap().is_empty());
+    assert!(core.call("node.forget", json!({"node": node})).is_err());
+    core.stop();
+}

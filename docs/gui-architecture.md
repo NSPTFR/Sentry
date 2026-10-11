@@ -48,8 +48,9 @@ summary for many requests).
 | `prompt.preview` | answer | `{rule, summary}` (`summary` made display-safe); the answer is kept for the timeout |
 | `prompt.answer` | answer | the rule sent to the daemon; when the daemon stopped waiting, an error and a `warning` event |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
-| `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config |
-| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause) |
+| `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config (keys kept in their order). A node's `config` and `logLevel` change once its daemon accepted it |
+| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). A node's `interception`, and the remembered state (`ui.interceptionEnabled`), change once its daemon applied it |
+| `node.forget` | `{node}` | removes an offline node from the list, with its rules (stored events are kept); an error for a connected node. It comes back when it connects again |
 | `rules.get` | `{node, name}` | rule |
 | `rules.exists` | `{node, name}` | `true` if the node has that rule (exact name; no error for an unknown node) |
 | `rules.validate` | `{rule}` | `{valid, error?}`: the checks of `rules.save`, without sending |
