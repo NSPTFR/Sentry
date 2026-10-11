@@ -58,8 +58,13 @@ Kirigami.ApplicationWindow {
         return c.createObject(root.pageStack, props || {})
     }
 
-    /// Replaces the whole stack by page `file`.
+    /// Replaces the whole stack by page `file`. A page with unsaved changes
+    /// asks first (see confirmLeave).
     function showPage(file, props) {
+        root.confirmLeave(() => root._replaceStack(file, props))
+    }
+
+    function _replaceStack(file, props) {
         const page = createPage(file, props)
         if (!page) {
             return
@@ -67,25 +72,92 @@ Kirigami.ApplicationWindow {
         currentPage = file
         // Pop from the top first: clearing a multi-page stack at once trips
         // Kirigami's navigation buttons on the vanished previous page.
+        // (Removed pages are destroyed by onPageRemoved.)
         while (pageStack.depth > 1) {
-            const top = pageStack.pop()
-            if (top) {
-                top.destroy()
-            }
+            pageStack.pop()
         }
-        const old = pageStack.items.slice()
         pageStack.clear()
-        for (const p of old) {
-            if (p) {
-                p.destroy()
-            }
-        }
         pageStack.push(page)
+    }
+
+    /// Navigation from the drawer, the tray and notifications: shows page
+    /// `file`, or when it is the current one, goes back to it (closing its
+    /// sub pages) instead of creating it again, so that its filters and
+    /// unsaved changes stay. `props` then go to its `reopen(props)`.
+    function openPage(file, props) {
+        const top = pageStack.items.length > 0 ? pageStack.items[0] : null
+        if (file !== root.currentPage || !top) {
+            root.showPage(file, props)
+            return
+        }
+        while (pageStack.depth > 1) {
+            pageStack.pop()
+        }
+        pageStack.currentIndex = 0
+        if (props && typeof top.reopen === "function") {
+            top.reopen(props)
+        }
     }
 
     /// Shows the Server category of the settings (e.g. when not listening).
     function showServerSettings() {
-        root.showPage("SettingsPage", { initialCategory: "server" })
+        root.openPage("SettingsPage", { initialCategory: "server" })
+    }
+
+    /// The page with changes not applied yet (`dirty`; its `apply()`
+    /// saves them), or null.
+    function _dirtyPage() {
+        return pageStack.items.find(p => p && p.dirty === true) || null
+    }
+
+    /// Runs `proceed`, which destroys the pages (navigation, quitting).
+    /// When a page has unsaved changes, asks first: Apply, Discard or
+    /// Cancel, like System Settings.
+    function confirmLeave(proceed) {
+        const page = root._dirtyPage()
+        if (!page) {
+            proceed()
+            return
+        }
+        leaveDialog.page = page
+        leaveDialog.proceed = proceed
+        leaveDialog.open()
+    }
+
+    /// Quits, after asking about unsaved changes.
+    function quit() {
+        root.confirmLeave(() => Qt.quit())
+    }
+
+    // Pages are created here with a parent (see createPage), so the page
+    // row only hides the pages it removes (Back then another push, pop,
+    // clear) instead of deleting them: destroy them, or their live models
+    // keep querying until the application quits.
+    Connections {
+        target: root.pageStack
+        function onPageRemoved(page) {
+            root._release(page)
+        }
+    }
+
+    function _release(page) {
+        if (!page) {
+            return
+        }
+        // A page sliding out (pop animation) leaves the page row when the
+        // animation ends: it then gets its parent back.
+        const gone = () => page.parent === root.pageStack || page.parent === null
+        if (gone()) {
+            page.destroy()
+            return
+        }
+        const later = () => {
+            if (gone()) {
+                page.parentChanged.disconnect(later)
+                page.destroy()
+            }
+        }
+        page.parentChanged.connect(later)
     }
 
     /// For placeholders of pages that need daemons, when the server can't
@@ -267,9 +339,9 @@ Kirigami.ApplicationWindow {
                 property var page
                 text: page.title
                 icon.name: page.icon
-                checkable: true
+                // not checkable: triggering would uncheck the current page
                 checked: root.currentPage === page.file
-                onTriggered: root.showPage(page.file)
+                onTriggered: root.openPage(page.file)
             }
         }
         Kirigami.Action {
@@ -286,16 +358,15 @@ Kirigami.ApplicationWindow {
             id: aboutAction
             text: qsTr("About Sentry")
             icon.name: "help-about"
-            checkable: true
             checked: root.currentPage === "AboutSentryPage"
-            onTriggered: root.showPage("AboutSentryPage")
+            onTriggered: root.openPage("AboutSentryPage")
         }
         Kirigami.Action {
             id: quitAction
             text: qsTr("Quit")
             icon.name: "application-exit"
             tooltip: qsTr("Quit Sentry (%1)").arg(quitShortcut.nativeText)
-            onTriggered: Qt.quit()
+            onTriggered: root.quit()
         }
     }
 
@@ -304,12 +375,52 @@ Kirigami.ApplicationWindow {
     Shortcut {
         id: quitShortcut
         sequence: StandardKey.Quit
-        onActivated: Qt.quit()
+        onActivated: root.quit()
     }
 
     PromptWindow {
         id: promptWindow
         onAnswered: Qt.callLater(root.checkPrompt)
+    }
+
+    /// Leaving a page with unsaved changes (see confirmLeave).
+    Kirigami.PromptDialog {
+        id: leaveDialog
+
+        property var page: null
+        property var proceed: null
+
+        title: qsTr("Apply Changes?")
+        subtitle: qsTr("The settings have changed. Apply the changes or discard them?")
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        dialogType: Kirigami.PromptDialog.Warning
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Apply")
+                icon.name: "dialog-ok-apply"
+                onTriggered: {
+                    const page = leaveDialog.page
+                    const proceed = leaveDialog.proceed
+                    leaveDialog.close()
+                    // invalid settings stay, showing their errors
+                    if (page && proceed && page.apply() !== false && page.dirty !== true) {
+                        proceed()
+                    }
+                }
+            },
+            Kirigami.Action {
+                text: qsTr("Discard")
+                icon.name: "edit-delete"
+                onTriggered: {
+                    const proceed = leaveDialog.proceed
+                    leaveDialog.close()
+                    if (proceed) {
+                        proceed()
+                    }
+                }
+            }
+        ]
     }
 
     Connections {
@@ -351,8 +462,8 @@ Kirigami.ApplicationWindow {
                         trayCheck.restart()
                     }
                 } else if (payload.action === "page") {
-                    root.showPage(payload.page, payload.props)
                     root.bringToFront(payload.token)
+                    root.openPage(payload.page, payload.props)
                 }
                 break
             }
@@ -372,6 +483,9 @@ Kirigami.ApplicationWindow {
         if (root.settings.ui && root.settings.ui.closeToTray && root.trayAvailable && !root.selftest) {
             close.accepted = false
             root.hide()
+        } else if (root._dirtyPage()) {
+            close.accepted = false
+            root.quit()
         } else {
             Qt.quit()
         }
@@ -396,9 +510,33 @@ Kirigami.ApplicationWindow {
             root.trayAvailable = false
             root.showPage("SettingsPage", { initialCategory: "behavior" })
         } },
+        // an unsaved change: leaving asks first
+        { name: "SettingsPage-leave", run: () => {
+            const settings = root.pageStack.items[0]
+            settings.set("ui.refreshSecs", (settings.v("ui.refreshSecs") || 0) + 7)
+            root.openPage("EventsPage")
+        } },
+        { name: "SettingsPage-discarded", run: () => leaveDialog.customFooterActions[1].trigger() },
+        // Back then another drill-down: the replaced page must be destroyed
+        { name: "StatsPage-drilldown", run: () => {
+            root.showPage("StatsPage")
+            root.pushPage("EventsPage", { filterColumn: "dst_host", filterValue: "a", title: "a" })
+            root.pageStack.currentIndex = 0
+            root.pushPage("EventsPage", { filterColumn: "dst_host", filterValue: "b", title: "b" })
+        } },
+        { name: "StatsPage-released", run: () => root._checkReleased() },
         { name: "AboutSentryPage", run: () => aboutAction.trigger() },
         { name: "BringToFront", run: () => { root.showMinimized(); root.bringToFront() } }
     ]
+
+    /// Self-test: pages removed from the stack are gone.
+    function _checkReleased() {
+        const stale = Array.from(root.pageStack.children)
+            .filter(c => c instanceof Kirigami.Page && !root.pageStack.items.includes(c))
+        if (stale.length > 0 || root.pageStack.depth !== 2) {
+            console.warn("pages removed but not destroyed:", stale.length, "depth:", root.pageStack.depth)
+        }
+    }
 
     function _grab(step, done) {
         const win = step.window ? step.window() : root

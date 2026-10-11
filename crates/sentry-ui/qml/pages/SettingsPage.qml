@@ -275,6 +275,8 @@ Kirigami.Page {
         page.dbFileMode = d.db.file.length > 0
     }
 
+    /// Saves the draft. Returns whether it was saved (false: errors to fix,
+    /// or the core refused it).
     function apply() {
         page.validate()
         if (!page.dirty || !page.valid) {
@@ -282,7 +284,7 @@ Kirigami.Page {
             if (bad >= 0) {
                 categoryList.currentIndex = bad
             }
-            return
+            return !page.dirty
         }
         const s = page.clone(page.draft)
         s.server.address = s.server.address.trim()
@@ -301,7 +303,7 @@ Kirigami.Page {
         }
         const serverChanged = page.listenerKey(s.server) !== page.listenerKey(page.saved.server)
         if (Api.call("settings.set", s) === undefined) {
-            return
+            return false
         }
         page.saved = page.clone(s)
         page.draft = page.clone(s)
@@ -322,6 +324,7 @@ Kirigami.Page {
         } else {
             applicationWindow().showPassiveNotification(qsTr("Settings applied"))
         }
+        return true
     }
 
     /// After Apply changed the server, on each "status" event: reports where
@@ -412,12 +415,22 @@ Kirigami.Page {
         return page.localPath(StandardPaths.writableLocation(StandardPaths.GenericDataLocation)) + "/sentry-ui/events.db"
     }
 
-    Component.onCompleted: {
-        page.load()
-        const i = page.categories.findIndex(c => c.id === page.initialCategory)
+    function showCategory(id) {
+        const i = page.categories.findIndex(c => c.id === id)
         if (i >= 0) {
             categoryList.currentIndex = i
         }
+    }
+
+    /// Shown again from the drawer, the tray or a notification (Main.openPage):
+    /// the draft stays.
+    function reopen(props) {
+        page.showCategory(props.initialCategory || "")
+    }
+
+    Component.onCompleted: {
+        page.load()
+        page.showCategory(page.initialCategory)
     }
 
     // ---- layout -------------------------------------------------------------------------
