@@ -1723,7 +1723,6 @@ fn validate_settings(s: &Settings) -> Value {
     })
 }
 
-/// JSON with 4-space indentation, as upstream sends daemon configs.
 /// The rules of the rule files (`*.json`, like the daemons) of `dir`, or
 /// of its only subfolder holding some: Export All writes one subfolder
 /// per node.
@@ -1778,6 +1777,7 @@ fn import_rules(dir: &std::path::Path) -> Result<Vec<pb::Rule>, String> {
         .collect()
 }
 
+/// JSON with 4-space indentation, as upstream sends daemon configs.
 fn pretty4(v: &Value) -> String {
     use serde::Serialize;
     let mut buf = Vec::new();
