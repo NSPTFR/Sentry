@@ -48,8 +48,19 @@ ColumnLayout {
     readonly property string nft: result.nft || ""
     /// The service the port value names ("ssh/22 (tcp)"), if any.
     readonly property string serviceText: result.service || ""
-    readonly property var suggestions: row.catalogue.suggestionsFor(row.type, row.opts)
+    readonly property bool hasSuggestions: row.catalogue.hasSuggestions(row.type, row.opts)
+    readonly property bool ports: row.type === "dport" || row.type === "sport"
+    /// The suggestion menu's items, computed when it opens (ports: the
+    /// services matching the text typed).
+    property var menuSuggestions: []
     readonly property bool multi: row.spec !== null && row.spec.multi !== undefined
+    /// What OpenSnitch daemons would do differently (non blocking).
+    readonly property string warning: row.raw ? "" : row.catalogue.compatibility(row.type, row.op, valueField.text)
+
+    function openSuggestions() {
+        row.menuSuggestions = row.catalogue.suggestionsFor(row.type, row.opts, valueField.text)
+        suggestMenu.popup(suggestButton, 0, suggestButton.height)
+    }
 
     function focusField() {
         if (valueField.visible) {
@@ -207,17 +218,17 @@ ColumnLayout {
 
         QQC2.ToolButton {
             id: suggestButton
-            visible: row.suggestions.length > 0 && (row.spec === null || row.spec.novalue !== true)
+            visible: row.hasSuggestions && (row.spec === null || row.spec.novalue !== true)
             icon.name: "view-list-details"
-            text: row.multi ? qsTr("Choose values") : qsTr("Choose a value")
+            text: row.multi ? qsTr("Choose values") : row.ports ? qsTr("Choose a service") : qsTr("Choose a value")
             display: QQC2.AbstractButton.IconOnly
-            onClicked: suggestMenu.popup(suggestButton, 0, suggestButton.height)
-            QQC2.ToolTip.text: text
+            onClicked: row.openSuggestions()
+            QQC2.ToolTip.text: row.ports ? qsTr("Choose a service (type part of its name first to find others)") : text
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
         }
         Item {
-            visible: row.suggestions.length === 0 || (row.spec !== null && row.spec.novalue === true)
+            visible: !suggestButton.visible
             Layout.preferredWidth: suggestButton.implicitWidth
         }
 
@@ -273,10 +284,21 @@ ColumnLayout {
         font: Kirigami.Theme.smallFont
     }
 
+    QQC2.Label {
+        Layout.fillWidth: true
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 10
+        Layout.leftMargin: typeBox.visible ? typeBox.width + Kirigami.Units.smallSpacing : 0
+        visible: row.warning.length > 0
+        text: row.warning
+        color: Kirigami.Theme.neutralTextColor
+        wrapMode: Text.Wrap
+        font: Kirigami.Theme.smallFont
+    }
+
     QQC2.Menu {
         id: suggestMenu
         Instantiator {
-            model: row.suggestions
+            model: row.menuSuggestions
             delegate: QQC2.MenuItem {
                 required property var modelData
                 text: modelData.text

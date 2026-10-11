@@ -1,4 +1,5 @@
 import QtQuick
+import org.sentry.ui
 
 // The statements of system firewall rules (system-fw.json "Expressions"),
 // encoded exactly like OpenSnitch's rule editor does:
@@ -10,14 +11,27 @@ import QtQuick
 //   icmp         icmp|icmpv6 [type "a,b"]
 //   log          log [level L, prefix P]
 //   quota        quota [over ""?, <unit> N]
-//   limit        limit [over ""?, units N, rate-units R, time-units T]
+//   limit        limit [over ""?, units N, rate-units R, time-units T] (no rate-units: packets)
 //   counter      counter [packets "", name N]
 //   notrack      notrack []
 //   ether        ether [saddr|daddr MAC]
 // Op is always one of == != < > <= >= ("==" when the type has no operator).
 // Used by FirewallRuleDialog and FirewallStatementRow.
+//
+// OpenSnitch daemons support less than Sentry daemons: compatibility()
+// warns about what they ignore or reject (the node's daemon type is not
+// known reliably).
 QtObject {
     id: cat
+
+    /// The node runs on this host: its interfaces are suggested. Set by
+    /// the dialog with loadInterfaces().
+    property var interfaces: []
+
+    function loadInterfaces(node) {
+        const list = node ? Api.call("firewall.interfaces", { node: node }) : null
+        cat.interfaces = Array.isArray(list) ? list : []
+    }
 
     readonly property var operators: [
         { value: "==", text: "=", name: qsTr("equal to") },
@@ -56,7 +70,9 @@ QtObject {
         { value: "until", text: qsTr("Until") }
     ]
 
-    readonly property var ctStates: ["new", "established", "related", "invalid", "untracked"]
+    /// Suggested states; "untracked" is accepted too, for Sentry daemons.
+    readonly property var ctStates: ["new", "established", "related", "invalid"]
+    readonly property var ctStatesAll: cat.ctStates.concat(["untracked"])
     // OpenSnitch's ICMP types (ExprICMP), per family.
     readonly property var icmpTypes: ["echo-request", "echo-reply", "source-quench", "destination-unreachable",
         "router-advertisement", "router-solicitation", "redirect", "time-exceeded", "info-request", "info-reply",
@@ -70,8 +86,10 @@ QtObject {
     readonly property var rateUnits: ["bytes", "kbytes", "mbytes", "gbytes"]
     readonly property var timeUnits: ["second", "minute", "hour", "day"]
 
-    /// Well-known services ({name, port, proto, text}), offered for ports.
-    readonly property var services: [
+    /// Well-known services ({name, port, proto, text}): the port
+    /// suggestions, and the services known when this host has no
+    /// /etc/services.
+    readonly property var commonServices: [
         ["ftp-data", 20, "tcp"], ["ftp", 21, "tcp"], ["ssh", 22, "tcp"], ["telnet", 23, "tcp"], ["smtp", 25, "tcp"],
         ["domain", 53, "udp"], ["domain", 53, "tcp"], ["bootps", 67, "udp"], ["bootpc", 68, "udp"],
         ["tftp", 69, "udp"], ["http", 80, "tcp"], ["kerberos", 88, "tcp"], ["pop3", 110, "tcp"],
@@ -83,9 +101,22 @@ QtObject {
         ["mysql", 3306, "tcp"], ["ms-wbt-server", 3389, "tcp"], ["mdns", 5353, "udp"], ["postgresql", 5432, "tcp"],
         ["x11", 6000, "tcp"], ["http-alt", 8080, "tcp"], ["wireguard", 51820, "udp"]
     ].map(s => ({ name: s[0], port: s[1], proto: s[2], text: s[0] + "/" + s[1] + " (" + s[2] + ")" }))
+    /// Every service of this host's /etc/services (firewall.services).
+    readonly property var services: {
+        const list = Api.call("firewall.services")
+        return Array.isArray(list) && list.length > 0 ? list : cat.commonServices
+    }
 
-    readonly property string portsHint: qsTr("A port (22), a range (50000-60000) or a list (80,443,8080).")
-    readonly property string ipHint: qsTr("An address (192.168.1.1), a range (192.168.1.30-192.168.1.130) or a network (192.168.1.0/24). Separate several with commas.")
+    /// The service named `v` ("ssh" or "ssh/22 (tcp)"), preferably for one
+    /// of the protocols `opts` ("tcp,udp"), or null.
+    function serviceNamed(v, opts) {
+        const named = cat.services.filter(x => x.text === v || x.name === v)
+        const protos = String(opts || "").split(",")
+        return named.find(x => protos.includes(x.proto)) || named[0] || null
+    }
+
+    readonly property string portsHint: qsTr("A port (22), a range (50000-60000), a list (80,443,8080) or a service (ssh): type part of its name, then choose it in the list of services.")
+    readonly property string ipHint: qsTr("An address (192.168.1.1), a range (192.168.1.30-192.168.1.130) or a network (192.168.1.0/24). Sentry daemons also take several, separated by commas; OpenSnitch daemons need one per statement.")
 
     /// Groups of the "Add Statement" menu.
     readonly property var groups: [
@@ -118,7 +149,7 @@ QtObject {
           hint: qsTr("Match the output interface. Regular expressions are not allowed: use * to match several interfaces (wlan*).") },
         { key: "ct-state", group: "conntrack", label: qsTr("Connection state"), op: true,
           placeholder: "established,related", multi: cat.ctStates,
-          hint: qsTr("Match the state of the connection: new, established, related, invalid. Separate several with commas.") },
+          hint: qsTr("Match the state of the connection: new, established, related, invalid (or untracked, Sentry daemons only). Separate several with commas.") },
         { key: "ct-mark", group: "conntrack", label: qsTr("Connection mark"), op: true, placeholder: "1",
           hint: qsTr("Match a conntrack mark of the connection, in decimal format.") },
         { key: "ct-set", group: "conntrack", label: qsTr("Set connection mark"), op: false, placeholder: "1",
@@ -140,8 +171,8 @@ QtObject {
           hint: qsTr("Count matching packets and bytes in a named counter.") },
         { key: "limit", group: "logging", label: qsTr("Rate limit"), opts: cat.overUntil, def: "over", op: false,
           placeholder: "1024/kbytes/second",
-          suggestions: ["1/bytes/second", "1/kbytes/minute", "1/mbytes/hour", "1/gbytes/day"],
-          hint: qsTr("Over: match when the rate is over the limit. Until: match until the rate reaches it. Format: amount/unit/time, units being bytes, kbytes, mbytes or gbytes and times second, minute, hour or day.") },
+          suggestions: ["10/minute", "3/second", "1/bytes/second", "1/kbytes/minute", "1/mbytes/hour", "1/gbytes/day"],
+          hint: qsTr("Over: match when the rate is over the limit. Until: match until the rate reaches it. Format: packets/time (10/minute) or amount/unit/time (1024/kbytes/second), units being bytes, kbytes, mbytes or gbytes and times second, minute, hour or day.") },
         { key: "quota", group: "logging", label: qsTr("Bandwidth quota"), opts: cat.overUntil, def: "over", op: false,
           placeholder: "10/mbytes", suggestions: ["1/bytes", "1/kbytes", "1/mbytes", "1/gbytes"],
           hint: qsTr("Over: match once the quota is used up. Until: match until it is. Format: amount/unit, units being bytes, kbytes, mbytes or gbytes.") }
@@ -156,20 +187,66 @@ QtObject {
         return s && s.def ? s.def : ""
     }
 
-    /// Suggested values: [{text, value, proto?}].
-    function suggestionsFor(key, opts) {
+    /// Whether suggestionsFor() has values for this type.
+    function hasSuggestions(key, opts) {
+        const s = cat.specOf(key)
+        if (!s) {
+            return false
+        }
+        if (key === "iifname" || key === "oifname") {
+            return cat.interfaces.length > 0
+        }
+        if (key === "meta") {
+            return opts === "l4proto" || opts === "protocol"
+        }
+        return key === "dport" || key === "sport" || s.multi !== undefined || s.suggestions !== undefined
+    }
+
+    /// Suggested values: [{text, value, proto?}]. For ports, `text` (what
+    /// is typed) finds services by name, else the common ones are offered.
+    function suggestionsFor(key, opts, text) {
         const s = cat.specOf(key)
         if (!s) {
             return []
         }
         if (key === "dport" || key === "sport") {
-            return cat.services.map(x => ({ text: x.text, value: String(x.port), proto: x.proto }))
+            const t = String(text || "").trim().toLowerCase()
+            let list = cat.commonServices
+            if (/[a-z]/.test(t)) {
+                const found = cat.services.filter(x => x.name.toLowerCase().indexOf(t) >= 0)
+                // names starting with the text first
+                const first = found.filter(x => x.name.toLowerCase().startsWith(t))
+                const found2 = first.concat(found.filter(x => !first.includes(x))).slice(0, 30)
+                list = found2.length > 0 ? found2 : list
+            }
+            return list.map(x => ({ text: x.text, value: String(x.port), proto: x.proto }))
+        }
+        if (key === "iifname" || key === "oifname") {
+            return cat.interfaces.map(x => ({ text: x, value: x }))
         }
         if (key === "meta") {
             const list = opts === "l4proto" ? cat.l4Protocols : opts === "protocol" ? cat.l3Protocols : []
             return list.map(x => ({ text: x, value: x }))
         }
         return (s.multi || s.suggestions || []).map(x => ({ text: x, value: x }))
+    }
+
+    /// What OpenSnitch daemons would do differently with this statement
+    /// (non blocking), or "".
+    function compatibility(type, op, value) {
+        const v = String(value || "").replace(/\s+/g, "")
+        const spec = cat.specOf(type)
+        if (spec && spec.op && op !== "==" && (["ct-state", "icmp", "icmpv6", "ether-daddr", "ether-saddr"].includes(type)
+                || ((type === "dport" || type === "sport") && v.indexOf(",") >= 0))) {
+            return qsTr("OpenSnitch daemons ignore this operator and match equal values instead: the rule could match the opposite. Sentry daemons apply it.")
+        }
+        if ((type === "daddr" || type === "saddr") && v.indexOf(",") >= 0) {
+            return qsTr("OpenSnitch daemons reject lists of addresses: use one address, range or network per statement (lists work with Sentry daemons only).")
+        }
+        if (type === "ct-state" && v.split(",").includes("untracked")) {
+            return qsTr("OpenSnitch daemons reject the “untracked” state (Sentry daemons only).")
+        }
+        return ""
     }
 
     // ---- decoding -------------------------------------------------------------------
@@ -271,8 +348,11 @@ QtObject {
         }
         case "limit":
             if (keys.includes("units") && keys.every(k => ["over", "until", "units", "rate-units", "time-units"].includes(k))) {
-                return r("limit", keys.includes("over") ? "over" : "until",
-                    value("units") + "/" + value("rate-units") + "/" + value("time-units"))
+                // without rate units, a packet rate (per second by default)
+                const time = value("time-units") || "second"
+                return r("limit", keys.includes("over") ? "over" : "until", keys.includes("rate-units")
+                    ? value("units") + "/" + value("rate-units") + "/" + time
+                    : value("units") + "/" + time)
             }
             break
         case "counter":
@@ -457,11 +537,14 @@ QtObject {
         return v.indexOf(",") >= 0 ? "{ " + v.split(",").join(", ") + " }" : v
     }
 
-    /// nft-like text of any statement.
+    /// nft-like text of any statement, like the rule list's: the operator
+    /// goes before each value (interfaces are keys); flags have none.
     function describe(st) {
-        const vals = (st.Values || []).map(v => v.Value ? v.Key + " " + v.Value : v.Key).join(" ")
         const op = st.Op && st.Op !== "==" ? st.Op + " " : ""
-        return (st.Name + " " + op + vals).trim()
+        const iface = ["iifname", "oifname"].includes(String(st.Name).toLowerCase())
+        const vals = (st.Values || []).map(v => v.Value ? (v.Key ? v.Key + " " : "") + op + v.Value
+            : iface ? op + v.Key : v.Key).join(" ")
+        return (st.Name + " " + vals).trim()
     }
 
     /// {statement, nft, service?} or {error}.
@@ -487,7 +570,7 @@ QtObject {
         case "sport": {
             let port = compact
             let service = ""
-            const svc = cat.services.find(x => x.text === v || x.name === v)
+            const svc = /^[0-9,\- ]*$/.test(v) ? null : cat.serviceNamed(v, opts)
             if (svc) {
                 port = String(svc.port)
                 service = svc.text
@@ -527,16 +610,17 @@ QtObject {
         case "iifname":
         case "oifname": {
             const name = compact.endsWith("*") ? compact.substring(0, compact.length - 1) : compact
-            if (name.length === 0 || compact.length > 16 || !/^[A-Za-z0-9_\-.:@+]+$/.test(name)) {
+            // IFNAMSIZ is 16 with the final NUL
+            if (name.length === 0 || name.length > 15 || !/^[A-Za-z0-9_\-.:@+]+$/.test(name)) {
                 return { error: qsTr("“%1” is not a valid interface name.").arg(v) }
             }
             // the interface goes in the key
             return { statement: st(type, [[compact, ""]]), nft: type + " " + nop + "\"" + compact + "\"" }
         }
         case "ct-state": {
-            const bad = compact.split(",").find(x => !cat.ctStates.includes(x))
+            const bad = compact.split(",").find(x => !cat.ctStatesAll.includes(x))
             if (bad !== undefined) {
-                return { error: qsTr("“%1” is not a connection state (new, established, related, invalid, untracked).").arg(bad) }
+                return { error: qsTr("“%1” is not a connection state (new, established, related, invalid).").arg(bad) }
             }
             return { statement: st("ct", [["state", compact]]), nft: "ct state " + nop + cat.nftSet(compact) }
         }
@@ -591,24 +675,27 @@ QtObject {
             return { statement: st("quota", values), nft: "quota " + (opts === "over" ? "over " : "") + parts[0] + " " + parts[1] }
         }
         case "limit": {
+            // packets: 10/minute; bytes: 1024/kbytes/second
             const parts = compact.split("/")
-            if (parts.length !== 3) {
-                return { error: qsTr("The value format is 1024/kbytes/second (or bytes, mbytes, gbytes).") }
+            if (parts.length !== 2 && parts.length !== 3) {
+                return { error: qsTr("The value format is 10/minute (packets) or 1024/kbytes/second (or bytes, mbytes, gbytes).") }
             }
-            if (!cat.rateUnits.includes(parts[1])) {
+            const bytes = parts.length === 3
+            const time = parts[parts.length - 1]
+            if (bytes && !cat.rateUnits.includes(parts[1])) {
                 return { error: qsTr("The rate unit is not valid, use bytes, kbytes, mbytes or gbytes.") }
             }
-            if (!cat.timeUnits.includes(parts[2])) {
+            if (!cat.timeUnits.includes(time)) {
                 return { error: qsTr("The time unit is not valid, use second, minute, hour or day.") }
             }
             if (!cat.isInt(parts[0]) || Number(parts[0]) === 0) {
                 return { error: qsTr("The rate must be a number greater than 0.") }
             }
             const values = (opts === "over" ? [["over", ""]] : [])
-                .concat([["units", parts[0]], ["rate-units", parts[1]], ["time-units", parts[2]]])
+                .concat([["units", parts[0]]], bytes ? [["rate-units", parts[1]]] : [], [["time-units", time]])
             return {
                 statement: st("limit", values),
-                nft: "limit rate " + (opts === "over" ? "over " : "") + parts[0] + " " + parts[1] + "/" + parts[2]
+                nft: "limit rate " + (opts === "over" ? "over " : "") + parts[0] + (bytes ? " " + parts[1] : "") + "/" + time
             }
         }
         }

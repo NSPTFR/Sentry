@@ -324,6 +324,7 @@ Kirigami.Dialog {
     function resetForm(node, chains) {
         root.node = node
         root.chains = chains || []
+        statementCatalogue.loadInterfaces(node)
         root.mode = "new"
         root.origRule = null
         root.location = null
