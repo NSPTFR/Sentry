@@ -16,6 +16,10 @@ pub type NotificationTx = mpsc::Sender<Result<pb::Notification, Status>>;
 /// Key used for daemons connected through a unix socket.
 pub const LOCAL_ADDR: &str = "unix:/local";
 
+/// Notification ids must be above 10000 for OpenSnitch daemons to reply to
+/// tasks.
+pub const MIN_NOTIFICATION_ID: u64 = 10_001;
+
 #[derive(Debug, Clone, Default)]
 pub struct Node {
     pub addr: String,
@@ -111,7 +115,12 @@ impl Nodes {
                 pending: HashMap::new(),
             })),
             bus,
-            next_id: Arc::new(AtomicU64::new(1000)),
+            // OpenSnitch daemons post the results of tasks whose id is not
+            // above 10000 as alerts; a microsecond timestamp (like upstream)
+            // also keeps ids unique across restarts, as tasks can outlive us.
+            next_id: Arc::new(AtomicU64::new(
+                (chrono::Utc::now().timestamp_micros() as u64).max(MIN_NOTIFICATION_ID),
+            )),
         }
     }
 
