@@ -130,7 +130,7 @@ Kirigami.ScrollablePage {
         const win = applicationWindow()
         Api.request("events.export", args, (ok, result) => {
             if (ok) {
-                win.showPassiveNotification(qsTr("%n entry(ies) exported to %1", "", result.rows).arg(result.path))
+                win.showPassiveNotification(qsTr("%n row(s) exported to %1", "", result.rows).arg(result.path))
             }
         })
     }
