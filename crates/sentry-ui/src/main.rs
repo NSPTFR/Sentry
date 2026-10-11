@@ -6,7 +6,7 @@ mod integration;
 
 use clap::Parser;
 use sentry_ui_core::{settings, Core, Settings};
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::sync::OnceLock;
 
 #[derive(Parser, Debug, Clone, serde::Serialize)]
@@ -64,12 +64,60 @@ fn load_settings(path: &std::path::Path, warnings: &mut Vec<serde_json::Value>) 
     Settings::default()
 }
 
+/// Qt's standard command-line options taking a value (`-session ID`, also
+/// `--session ID` and `-session=ID`), e.g. from X11 session restore.
+const QT_VALUE_OPTIONS: &[&str] = &[
+    "platform",
+    "platformpluginpath",
+    "platformtheme",
+    "plugin",
+    "qmljsdebugger",
+    "qwindowgeometry",
+    "geometry",
+    "qwindowicon",
+    "qwindowtitle",
+    "title",
+    "session",
+    "display",
+    "name",
+    "style",
+    "stylesheet",
+];
+/// Qt's standard options without a value.
+const QT_FLAGS: &[&str] = &["reverse", "widgetcount", "nograb", "dograb", "sync", "testability"];
+
+/// The command line without Qt's standard options, which QApplication
+/// handles (it gets the full command line).
+fn without_qt_options(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut args = args.into_iter();
+    if let Some(program) = args.next() {
+        out.push(program);
+    }
+    while let Some(arg) = args.next() {
+        let name = arg
+            .to_str()
+            .and_then(|a| a.strip_prefix("--").or_else(|| a.strip_prefix('-')))
+            .map(|a| a.split_once('=').map_or((a, false), |(n, _)| (n, true)));
+        match name {
+            Some((n, inline)) if QT_VALUE_OPTIONS.contains(&n) => {
+                if !inline {
+                    args.next();
+                }
+            }
+            Some((n, false)) if QT_FLAGS.contains(&n) => {}
+            _ => out.push(arg),
+        }
+    }
+    out
+}
+
 extern "C" {
     fn sentry_ui_exec(argc: i32, argv: *mut *mut std::os::raw::c_char, qml_url: *const std::os::raw::c_char) -> i32;
 }
 
 fn main() {
-    let args = Args::parse();
+    let args = Args::parse_from(without_qt_options(std::env::args_os()));
     if !args.selftest && integration::activate_running_instance() {
         eprintln!("sentry-ui is already running: showing its window");
         return;
@@ -111,6 +159,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qt_options_are_left_to_qt() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            without_qt_options(args(&["sentry-ui", "-session", "1234abcd", "--background"])),
+            args(&["sentry-ui", "--background"])
+        );
+        assert_eq!(
+            without_qt_options(args(&[
+                "sentry-ui",
+                "-platform",
+                "offscreen",
+                "-reverse",
+                "-style=Breeze",
+                "--qwindowtitle",
+                "T",
+                "--socket",
+                "unix:///tmp/s.sock",
+            ])),
+            args(&["sentry-ui", "--socket", "unix:///tmp/s.sock"])
+        );
+        let parsed = Args::try_parse_from(without_qt_options(args(&["sentry-ui", "-session", "x", "--selftest"])));
+        assert!(parsed.is_ok_and(|a| a.selftest));
+    }
 
     #[test]
     fn malformed_settings_are_moved_aside() {

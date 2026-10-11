@@ -202,6 +202,9 @@ answer. The events database file is created 0600, in directories created
   another one) without `--background`: "Start hidden in the tray" decides.
   A system entry in `$XDG_CONFIG_DIRS/autostart` counts as enabled, and is
   turned off by a user entry with `Hidden=true`.
+- **Command line:** Qt's standard options (`-session ID`, `-platform`,
+  `-style`, `-reverse`, ...) are left to QApplication, so X11 session
+  restore can start Sentry.
 - **Signals:** SIGTERM, SIGINT and SIGHUP quit cleanly, also when they
   arrive before QML listens. A second signal, or a quit taking more than
   3 s, ends the process at once.
