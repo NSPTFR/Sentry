@@ -537,13 +537,17 @@ QtObject {
         return v.indexOf(",") >= 0 ? "{ " + v.split(",").join(", ") + " }" : v
     }
 
-    /// nft-like text of any statement, like the rule list's: the operator
-    /// goes before each value (interfaces are keys); flags have none.
+    /// nft-like text of any statement, like the rule list's (core
+    /// describe_expressions): the operator goes before each value
+    /// (interfaces are keys), but only before the port when l4proto comes
+    /// with one (`meta l4proto tcp,udp dport != 53`); flags have none.
     function describe(st) {
         const op = st.Op && st.Op !== "==" ? st.Op + " " : ""
         const iface = ["iifname", "oifname"].includes(String(st.Name).toLowerCase())
-        const vals = (st.Values || []).map(v => v.Value ? (v.Key ? v.Key + " " : "") + op + v.Value
-            : iface ? op + v.Key : v.Key).join(" ")
+        const ports = (st.Values || []).some(v => v.Key === "dport" || v.Key === "sport")
+        const vals = (st.Values || []).map(v => v.Value
+            ? (v.Key ? v.Key + " " : "") + (ports && v.Key === "l4proto" ? "" : op) + v.Value
+            : iface ? op + v.Key : v.Key).filter(s => s.length > 0).join(" ")
         return (st.Name + " " + vals).trim()
     }
 
