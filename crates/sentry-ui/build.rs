@@ -23,6 +23,7 @@ const QML_FILES: &[&str] = &[
     "qml/components/RulesConditionRow.qml",
     "qml/components/FirewallStatements.qml",
     "qml/components/FirewallStatementRow.qml",
+    "qml/pages/AboutSentryPage.qml",
 ];
 
 fn main() {

@@ -199,6 +199,7 @@ Kirigami.ApplicationWindow {
         collapsed: !root.wideScreen
         showHeaderWhenCollapsed: true
         actions: root.pages.map(p => pageAction.createObject(drawer, { page: p }))
+            .concat([separatorAction, helpAction, aboutAction, quitAction])
 
         // Connection status (a window footer is offset by Kirigami when the
         // sidebar is pinned, so it lives here).
@@ -269,6 +270,39 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showPage(page.file)
             }
         }
+        Kirigami.Action {
+            id: separatorAction
+            separator: true
+        }
+        Kirigami.Action {
+            id: helpAction
+            text: qsTr("Help")
+            icon.name: "help-contents"
+            onTriggered: Qt.openUrlExternally("https://github.com/nsptfr/sentry#the-gui-sentry-ui")
+        }
+        Kirigami.Action {
+            id: aboutAction
+            text: qsTr("About Sentry")
+            icon.name: "help-about"
+            checkable: true
+            checked: root.currentPage === "AboutSentryPage"
+            onTriggered: root.showPage("AboutSentryPage")
+        }
+        Kirigami.Action {
+            id: quitAction
+            text: qsTr("Quit")
+            icon.name: "application-exit"
+            tooltip: qsTr("Quit Sentry (%1)").arg(quitShortcut.nativeText)
+            onTriggered: Qt.quit()
+        }
+    }
+
+    // Ctrl+Q in the main window only: in the prompt it would be too easy
+    // to quit by accident.
+    Shortcut {
+        id: quitShortcut
+        sequence: StandardKey.Quit
+        onActivated: Qt.quit()
     }
 
     PromptWindow {
@@ -360,6 +394,7 @@ Kirigami.ApplicationWindow {
             root.trayAvailable = false
             root.showPage("SettingsPage", { initialCategory: "behavior" })
         } },
+        { name: "AboutSentryPage", run: () => aboutAction.trigger() },
         { name: "BringToFront", run: () => { root.showMinimized(); root.bringToFront() } }
     ]
 
