@@ -1239,7 +1239,9 @@ async fn tls_on_a_unix_socket() {
 }
 
 /// A daemon refusing to pause interception keeps it on: the node shows
-/// on throughout, the job fails (the tray and the switches rely on it).
+/// on throughout, the job fails and no `nodes` event is published (the
+/// tray and the switches rely on it: the tray reads the nodes again after
+/// its own job's result).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_interception_change_is_not_shown() {
     let dir = tempfile::tempdir().unwrap();
@@ -1273,10 +1275,21 @@ async fn refused_interception_change_is_not_shown() {
     })
     .await
     .unwrap();
-    let res = job_result(&mut rx, token).await;
+    let mut topics = Vec::new();
+    let res = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("job result")
+            .unwrap();
+        if ev.topic == "result" && ev.payload["token"] == token {
+            break ev.payload;
+        }
+        topics.push(ev.topic);
+    };
     assert_eq!(res["ok"], false);
     assert!(res["error"].as_str().unwrap().contains("permission denied"), "{res}");
     assert_eq!(interception(), true);
+    assert!(!topics.iter().any(|t| t == "nodes"), "{topics:?}");
     core.stop();
 }
 

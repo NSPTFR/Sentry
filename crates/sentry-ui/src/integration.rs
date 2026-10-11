@@ -139,27 +139,35 @@ impl SentryTray {
     }
 
     /// Pauses or resumes interception on every node. A daemon refusing it
-    /// is reported when its reply arrives (see `start`).
+    /// is reported when its reply arrives, and the tray then shows the
+    /// nodes' real state (see `start`).
     fn toggle_interception(&mut self) {
         let enable = !self.intercepting;
+        // Locked until the job's token is stored: a job failing at once
+        // can't have its result checked before (`toggle_result`).
+        let mut job = TOGGLE_JOB.lock();
         match self
             .core
             .call("node.interception", json!({"all": true, "enable": enable}))
         {
             Ok(r) => {
-                *TOGGLE_JOB.lock() = r["pending"].as_u64();
+                *job = r["pending"].as_u64();
+                drop(job);
                 self.intercepting = enable;
             }
-            Err(e) => show_notification(
-                &self.core,
-                Note {
-                    summary: "Interception not changed".into(),
-                    body: e,
-                    icon: "dialog-error",
-                    urgency: 1,
-                    open: Open::Window,
-                },
-            ),
+            Err(e) => {
+                drop(job);
+                show_notification(
+                    &self.core,
+                    Note {
+                        summary: "Interception not changed".into(),
+                        body: e,
+                        icon: "dialog-error",
+                        urgency: 1,
+                        open: Open::Window,
+                    },
+                )
+            }
         }
     }
 }
@@ -382,7 +390,14 @@ pub fn start(core: Arc<Core>) {
                 Err(RecvError::Closed) => break,
             };
             if ev.topic == "result" {
-                toggle_result(&c, &ev.payload);
+                // Not on every result (each database query has one): only
+                // the tray's switch, whose nodes may not have changed (a
+                // refusal or a timeout publishes no `nodes`).
+                if toggle_result(&c, &ev.payload) {
+                    if let Some(h) = &handle {
+                        h.update(|t| t.refresh()).await;
+                    }
+                }
                 continue;
             }
             notify(&c, &ev.topic, &ev.payload);
@@ -399,12 +414,13 @@ pub fn start(core: Arc<Core>) {
 }
 
 /// Reports a failed interception switch of the tray: the main window,
-/// where `Api.failed` shows it, is usually hidden.
-fn toggle_result(core: &Arc<Core>, p: &Value) {
+/// where `Api.failed` shows it, is usually hidden. Returns whether `p` was
+/// the result of the tray's switch.
+fn toggle_result(core: &Arc<Core>, p: &Value) -> bool {
     {
         let mut job = TOGGLE_JOB.lock();
         if job.is_none() || p["token"].as_u64() != *job {
-            return;
+            return false;
         }
         *job = None;
     }
@@ -420,6 +436,7 @@ fn toggle_result(core: &Arc<Core>, p: &Value) {
             },
         );
     }
+    true
 }
 
 /// Recently shown notifications, to coalesce floods of identical alerts
