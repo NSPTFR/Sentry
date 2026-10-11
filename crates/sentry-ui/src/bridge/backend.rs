@@ -52,7 +52,17 @@ impl qobject::Backend {
                 "version": env!("CARGO_PKG_VERSION"),
                 "args": crate::ARGS.get(),
                 "warnings": crate::STARTUP_WARNINGS.get().cloned().unwrap_or_default(),
+                "trayAvailable": crate::integration::tray_available(),
             })),
+            "app.activationToken" => match args.get("token").and_then(Value::as_str) {
+                // Qt's Wayland integration uses (and clears) it at the next
+                // window activation.
+                Some(t) if !t.is_empty() && !t.contains('\0') => {
+                    std::env::set_var("XDG_ACTIVATION_TOKEN", t);
+                    Ok(Value::Null)
+                }
+                _ => Err("missing argument \"token\"".into()),
+            },
             "app.attentionSeen" => {
                 crate::integration::ATTENTION.store(false, std::sync::atomic::Ordering::Relaxed);
                 super::core().bus.publish("ui", json!({"action": "seen"}));
@@ -98,6 +108,13 @@ impl cxx_qt::Initialize for qobject::Backend {
         let qt = self.qt_thread();
         let core = super::core().clone();
         let mut rx = core.bus.subscribe();
+        // A signal asked to quit before we listened.
+        if crate::integration::QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = qt.queue(|mut this| {
+                this.as_mut()
+                    .bus_event(QString::from("ui"), QString::from(r#"{"action":"quit"}"#));
+            });
+        }
         core.runtime().spawn(async move {
             loop {
                 let ev = match rx.recv().await {

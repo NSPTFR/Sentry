@@ -23,6 +23,8 @@ Kirigami.Page {
     property var draft: ({})
     property var defaults: ({})
     property bool autostartSaved: false
+    /// Sentry's icon is in a system tray (see Main.qml).
+    readonly property bool trayAvailable: applicationWindow().trayAvailable
     property bool autostartDraft: false
     /// settings.validate of the draft: {errors, warnings, missedPrompt}.
     property var check: ({})
@@ -1097,16 +1099,28 @@ Kirigami.Page {
                         Kirigami.FormData.label: qsTr("System tray:")
                         text: qsTr("Keep running in the tray when the window is closed")
                         field: "ui.closeToTray"
+                        enabled: page.trayAvailable
                     }
                     FlagCheck {
                         text: qsTr("Start hidden in the tray")
                         field: "ui.startHidden"
+                        enabled: page.trayAvailable
+                    }
+                    Hint {
+                        visible: !page.trayAvailable
+                        text: qsTr("No system tray is available: the window is shown, and closing it quits Sentry.")
                     }
                     QQC2.CheckBox {
                         Kirigami.FormData.label: qsTr("Login:")
                         text: qsTr("Start Sentry automatically when I log in")
                         checked: page.autostartDraft
                         onToggled: page.autostartDraft = checked
+                    }
+                    Hint {
+                        visible: page.autostartDraft
+                        text: page.v("ui.startHidden") === true
+                            ? qsTr("At login, Sentry starts hidden in the tray.")
+                            : qsTr("At login, Sentry opens its window. Check “Start hidden in the tray” to start in the tray instead.")
                     }
 
                     Kirigami.Separator {

@@ -19,7 +19,8 @@ pub struct Args {
     /// Settings file (default: ~/.config/sentry-ui/settings.json).
     #[arg(long)]
     pub settings: Option<std::path::PathBuf>,
-    /// Start hidden in the system tray.
+    /// Start hidden in the system tray, and stay hidden even when there
+    /// is no tray.
     #[arg(long)]
     pub background: bool,
     /// Load every page and dialog, then exit (0 on success). For CI.

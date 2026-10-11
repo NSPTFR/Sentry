@@ -37,7 +37,8 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 
 | Method | Arguments | Result |
 | --- | --- | --- |
-| `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}]}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`) |
+| `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}], trayAvailable}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`; `trayAvailable`: Sentry's icon is in a system tray, `null` while the tray starts, then followed by `ui {action: "tray"}` events) |
+| `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
 | `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
 | `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
@@ -47,7 +48,7 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 | `prompt.answer` | answer | the rule sent to the daemon |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config |
-| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). With `ui.persistInterception`, the state is saved only when every online node is targeted (like upstream), and re-applied to a daemon that connects alone |
+| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). The nodes show the new state at once; a node whose daemon refuses it (or doesn't answer) shows its old state again when the job fails. With `ui.persistInterception`, the state is saved only when every online node is targeted (like upstream), and re-applied to a daemon that connects alone |
 | `rules.get` | `{node, name}` | rule |
 | `rules.save` | `{node \| all:true, rule, oldName?}` | async; CHANGE_RULE (+ DELETE_RULE of `oldName` when renamed). Validated first. |
 | `rules.enable` | `{node, name, enabled}` | async; ENABLE_RULE / DISABLE_RULE |
@@ -124,7 +125,7 @@ source. Set `live: false` to freeze it, and call `refresh()` to reload by hand.
 | `task` | `{task, node, code, data}`: a task result; `code` 1 is an error, `data` is JSON |
 | `result` | `{token, ok, result \| error}`: completion of an async command (handled by `Api.request`) |
 | `settings` | `null` |
-| `ui` | `{action: "show" \| "toggle" \| "quit" \| "page", page?, props?}` from the tray and notifications (`props` are given to the page, e.g. `SettingsPage {initialCategory: "server"}`) |
+| `ui` | `{action: "show" \| "toggle" \| "prompt" \| "quit" \| "page", page?, props?, token?}` from the tray, notifications, a second launch and signals (`props` are given to the page, e.g. `SettingsPage {initialCategory: "server"}`; `prompt` brings the waiting question to the front; `token` is an XDG activation token for `app.activationToken`). `{action: "tray", available}` when the system tray appears or goes away |
 
 ### Prompt
 
@@ -176,6 +177,34 @@ expects a certificate valid for `localhost`). `maxMessageMiB` (4, 8, 16 or
 keepalive pings idle daemons every 5 s and drops them after 20 s without an
 answer. The events database file is created 0600, in directories created
 0700.
+
+## Desktop integration (`src/integration.rs`)
+
+- **Tray** (StatusNotifierItem, ksni): started even when no tray is there
+  yet (at login); `trayAvailable` follows it. While the main window is
+  hidden and no tray shows Sentry's icon for 10 s, the window is shown
+  (unless started with `--background`), and closing it quits instead of
+  hiding. Click and middle click toggle the window; the attention icon
+  differs per reason (error, question waiting, automatic answer). A
+  refused interception switch is reported by a desktop notification.
+- **Notifications** (org.freedesktop.Notifications over zbus): bodies are
+  escaped when the server renders markup. Their actions open the window,
+  the Alerts page (alerts) or the server settings, with the activation
+  token the server sends, so the window can come to the front on Wayland.
+  An automatic answer sets the tray's attention state even when
+  notifications are off.
+- **Single instance:** a second launch writes `show [TOKEN]` to
+  `$XDG_RUNTIME_DIR/sentry-ui.instance` (without XDG_RUNTIME_DIR, in
+  `/tmp/sentry-ui-UID`, which must be a private directory of ours), passing
+  on its `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`, and exits.
+- **Autostart:** `~/.config/autostart/io.github.nsptfr.sentry-ui.desktop`
+  starts `sentry-ui` (or the quoted path of this executable when PATH finds
+  another one) without `--background`: "Start hidden in the tray" decides.
+  A system entry in `$XDG_CONFIG_DIRS/autostart` counts as enabled, and is
+  turned off by a user entry with `Hidden=true`.
+- **Signals:** SIGTERM, SIGINT and SIGHUP quit cleanly, also when they
+  arrive before QML listens. A second signal, or a quit taking more than
+  3 s, ends the process at once.
 
 ## QML conventions
 

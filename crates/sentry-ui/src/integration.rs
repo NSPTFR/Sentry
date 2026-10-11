@@ -1,11 +1,14 @@
 //! Desktop integration: the system tray (StatusNotifierItem, as used by
-//! Plasma), desktop notifications and autostart.
+//! Plasma), desktop notifications, autostart, the single instance and
+//! signals.
 
 use ksni::TrayMethods;
 use sentry_ui_core::Core;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
 pub const APP_ID: &str = "io.github.nsptfr.sentry-ui";
@@ -15,18 +18,88 @@ const HELP_URL: &str = "https://github.com/nsptfr/sentry";
 /// when the main window is shown.
 pub static ATTENTION: AtomicBool = AtomicBool::new(false);
 
-fn show_window(core: &Core) {
-    ATTENTION.store(false, Ordering::Relaxed);
-    core.bus.publish("ui", json!({"action": "show"}));
+/// Set by the first SIGTERM / SIGINT / SIGHUP. The quit event sent then is
+/// lost if QML doesn't listen yet, so the Backend also checks this flag.
+pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// How long a quit requested by a signal may take before the process ends
+/// anyway (also on a second signal).
+const QUIT_GRACE: Duration = Duration::from_secs(3);
+
+const TRAY_UNKNOWN: u8 = 0;
+const TRAY_YES: u8 = 1;
+const TRAY_NO: u8 = 2;
+static TRAY: AtomicU8 = AtomicU8::new(TRAY_UNKNOWN);
+
+/// Whether Sentry's icon is in a system tray; `None` while the tray starts.
+pub fn tray_available() -> Option<bool> {
+    match TRAY.load(Ordering::Relaxed) {
+        TRAY_YES => Some(true),
+        TRAY_NO => Some(false),
+        _ => None,
+    }
 }
 
-/// Shows the main window on the Server category of the settings.
-fn show_server_settings(core: &Core) {
+/// Records the tray state and tells QML (`ui {action: "tray", available}`)
+/// when it changes.
+fn set_tray_available(core: &Core, available: bool) {
+    let state = if available { TRAY_YES } else { TRAY_NO };
+    if TRAY.swap(state, Ordering::Relaxed) != state {
+        core.bus
+            .publish("ui", json!({"action": "tray", "available": available}));
+    }
+}
+
+/// The interception switch of the tray waiting for the daemons' replies:
+/// the token of its job.
+static TOGGLE_JOB: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
+
+/// What activating the tray, a notification or a second launch opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Open {
+    Window,
+    /// The Server category of the settings (the server can't listen).
+    ServerSettings,
+    Alerts,
+    /// The question waiting (the prompt window).
+    Prompt,
+}
+
+/// Shows `what`. `token` is an XDG activation token, which lets the window
+/// come to the front on Wayland.
+fn open(core: &Core, what: Open, token: Option<String>) {
     ATTENTION.store(false, Ordering::Relaxed);
-    core.bus.publish(
-        "ui",
-        json!({"action": "page", "page": "SettingsPage", "props": {"initialCategory": "server"}}),
-    );
+    let mut ev = match what {
+        Open::Window => json!({"action": "show"}),
+        Open::ServerSettings => {
+            json!({"action": "page", "page": "SettingsPage", "props": {"initialCategory": "server"}})
+        }
+        Open::Alerts => json!({"action": "page", "page": "AlertsPage"}),
+        Open::Prompt => json!({"action": "prompt"}),
+    };
+    if let Some(t) = token {
+        ev["token"] = json!(t);
+    }
+    core.bus.publish("ui", ev);
+}
+
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
+        // Reaped, so that no zombie is left behind.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("xdg-open {url}: {e}"),
+    }
+}
+
+/// "1 daemon", "2 daemons".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 struct SentryTray {
@@ -56,12 +129,35 @@ impl SentryTray {
             .all(|n| n["interception"] != false);
         self.attention = ATTENTION.load(Ordering::Relaxed);
     }
-}
 
-impl SentryTray {
     /// The server can't listen: daemons can't connect.
     fn failed(&self) -> bool {
         !self.listening && !self.error.is_empty()
+    }
+
+    /// Pauses or resumes interception on every node. A daemon refusing it
+    /// is reported when its reply arrives (see `start`).
+    fn toggle_interception(&mut self) {
+        let enable = !self.intercepting;
+        match self
+            .core
+            .call("node.interception", json!({"all": true, "enable": enable}))
+        {
+            Ok(r) => {
+                *TOGGLE_JOB.lock() = r["pending"].as_u64();
+                self.intercepting = enable;
+            }
+            Err(e) => show_notification(
+                &self.core,
+                Note {
+                    summary: "Interception not changed".into(),
+                    body: e,
+                    icon: "dialog-error",
+                    urgency: 1,
+                    open: Open::Window,
+                },
+            ),
+        }
     }
 }
 
@@ -90,8 +186,17 @@ impl ksni::Tray for SentryTray {
         .into()
     }
 
+    /// Shown while the status is NeedsAttention, distinct from the "no
+    /// daemon" icon.
     fn attention_icon_name(&self) -> String {
-        "security-low".into()
+        if self.failed() {
+            "dialog-error"
+        } else if self.pending > 0 {
+            "dialog-question"
+        } else {
+            "dialog-warning"
+        }
+        .into()
     }
 
     fn status(&self) -> ksni::Status {
@@ -106,11 +211,11 @@ impl ksni::Tray for SentryTray {
         let state = match (self.online, self.intercepting) {
             _ if self.failed() => self.error.clone(),
             (0, _) => "No daemon connected".to_string(),
-            (n, true) => format!("{n} daemon(s) connected, filtering connections"),
-            (n, false) => format!("{n} daemon(s) connected, interception paused"),
+            (n, true) => format!("{} connected, filtering connections", plural(n, "daemon", "daemons")),
+            (n, false) => format!("{} connected, interception paused", plural(n, "daemon", "daemons")),
         };
         let pending = if self.pending > 0 {
-            format!("\n{} question(s) waiting", self.pending)
+            format!("\n{} waiting", plural(self.pending, "question", "questions"))
         } else {
             String::new()
         };
@@ -127,13 +232,37 @@ impl ksni::Tray for SentryTray {
         self.core.bus.publish("ui", json!({"action": "toggle"}));
     }
 
+    /// Middle click: like a click, as upstream.
+    fn secondary_activate(&mut self, x: i32, y: i32) {
+        self.activate(x, y);
+    }
+
+    fn watcher_online(&self) {
+        set_tray_available(&self.core, true);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        eprintln!("system tray unavailable: {reason:?}");
+        set_tray_available(&self.core, false);
+        // Keep the item: it shows again when a tray comes back.
+        true
+    }
+
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         vec![
             StandardItem {
                 label: "Open Sentry".into(),
                 icon_name: "security-high".into(),
-                activate: Box::new(|t: &mut Self| show_window(&t.core)),
+                activate: Box::new(|t: &mut Self| open(&t.core, Open::Window, None)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Show Question…".into(),
+                icon_name: "dialog-question".into(),
+                visible: self.pending > 0,
+                activate: Box::new(|t: &mut Self| open(&t.core, Open::Prompt, None)),
                 ..Default::default()
             }
             .into(),
@@ -141,7 +270,7 @@ impl ksni::Tray for SentryTray {
                 label: "Not listening: Server Settings…".into(),
                 icon_name: "dialog-error".into(),
                 visible: self.failed(),
-                activate: Box::new(|t: &mut Self| show_server_settings(&t.core)),
+                activate: Box::new(|t: &mut Self| open(&t.core, Open::ServerSettings, None)),
                 ..Default::default()
             }
             .into(),
@@ -157,15 +286,7 @@ impl ksni::Tray for SentryTray {
                     "media-playback-start".into()
                 },
                 enabled: self.online > 0,
-                activate: Box::new(|t: &mut Self| {
-                    let enable = !t.intercepting;
-                    if t.core
-                        .call("node.interception", json!({"all": true, "enable": enable}))
-                        .is_ok()
-                    {
-                        t.intercepting = enable;
-                    }
-                }),
+                activate: Box::new(|t: &mut Self| t.toggle_interception()),
                 ..Default::default()
             }
             .into(),
@@ -184,9 +305,7 @@ impl ksni::Tray for SentryTray {
             StandardItem {
                 label: "Help".into(),
                 icon_name: "help-contents".into(),
-                activate: Box::new(|_t: &mut Self| {
-                    let _ = std::process::Command::new("xdg-open").arg(HELP_URL).spawn();
-                }),
+                activate: Box::new(|_t: &mut Self| open_url(HELP_URL)),
                 ..Default::default()
             }
             .into(),
@@ -203,7 +322,8 @@ impl ksni::Tray for SentryTray {
 }
 
 /// Starts the tray and the notification dispatcher. Without a session bus
-/// (e.g. headless) both are skipped with a message.
+/// (e.g. headless) both are skipped with a message, and QML is told there
+/// is no tray.
 pub fn start(core: Arc<Core>) {
     let rt = core.runtime().clone();
     let c = core.clone();
@@ -225,10 +345,21 @@ pub fn start(core: Arc<Core>) {
         let failed = tray
             .failed()
             .then(|| json!({"address": tray.address, "error": tray.error}));
-        let handle = match tray.spawn().await {
-            Ok(h) => Some(h),
+        // A tray that isn't there yet (e.g. at login) is waited for: it is
+        // reported through watcher_offline / watcher_online.
+        let handle = match tray.assume_sni_available(true).spawn().await {
+            Ok(h) => {
+                if TRAY
+                    .compare_exchange(TRAY_UNKNOWN, TRAY_YES, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    c.bus.publish("ui", json!({"action": "tray", "available": true}));
+                }
+                Some(h)
+            }
             Err(e) => {
                 eprintln!("system tray unavailable: {e}");
+                set_tray_available(&c, false);
                 None
             }
         };
@@ -246,6 +377,10 @@ pub fn start(core: Arc<Core>) {
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             };
+            if ev.topic == "result" {
+                toggle_result(&c, &ev.payload);
+                continue;
+            }
             notify(&c, &ev.topic, &ev.payload);
             if let Some(h) = &handle {
                 if matches!(
@@ -259,11 +394,35 @@ pub fn start(core: Arc<Core>) {
     });
 }
 
+/// Reports a failed interception switch of the tray: the main window,
+/// where `Api.failed` shows it, is usually hidden.
+fn toggle_result(core: &Arc<Core>, p: &Value) {
+    {
+        let mut job = TOGGLE_JOB.lock();
+        if job.is_none() || p["token"].as_u64() != *job {
+            return;
+        }
+        *job = None;
+    }
+    if p["ok"] != true {
+        show_notification(
+            core,
+            Note {
+                summary: "Interception not changed".into(),
+                body: p["error"].as_str().unwrap_or("").to_string(),
+                icon: "dialog-error",
+                urgency: 1,
+                open: Open::Window,
+            },
+        );
+    }
+}
+
 /// Recently shown notifications, to coalesce floods of identical alerts
 /// (e.g. kernel events from eBPF daemons).
 static RECENT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
     std::sync::LazyLock::new(Default::default);
-const COALESCE: std::time::Duration = std::time::Duration::from_secs(10);
+const COALESCE: Duration = Duration::from_secs(10);
 
 fn seen_recently(key: &str) -> bool {
     let mut recent = RECENT.lock();
@@ -276,169 +435,469 @@ fn seen_recently(key: &str) -> bool {
     false
 }
 
+/// A desktop notification.
+struct Note {
+    summary: String,
+    /// Plain text (escaped when the server renders markup).
+    body: String,
+    icon: &'static str,
+    /// 0 low, 1 normal, 2 critical.
+    urgency: u8,
+    /// What its actions open.
+    open: Open,
+}
+
 /// Shows a desktop notification for events the user should know about.
 fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
+    // The tray signals automatic answers even without notifications, as
+    // upstream's alert icon does.
+    if topic == "prompt-timeout" {
+        ATTENTION.store(true, Ordering::Relaxed);
+    }
     let ui = core.settings.read().ui.clone();
     if !ui.notifications {
         return;
     }
-    // What activating the notification opens.
-    let mut open_settings = false;
-    let (summary, body, urgency) = match topic {
-        "alerts" if ui.notify_alerts && p["show"] == true => {
-            let urgency = match p["priority"].as_i64() {
-                Some(2) => notify_rust::Urgency::Critical,
-                Some(0) => notify_rust::Urgency::Low,
-                _ => notify_rust::Urgency::Normal,
-            };
-            (
-                p["title"].as_str().unwrap_or("Sentry").to_string(),
-                p["body"].as_str().unwrap_or("").to_string(),
-                urgency,
-            )
-        }
-        "prompt-timeout" => {
-            ATTENTION.store(true, Ordering::Relaxed);
-            if !ui.notify_missed_prompts {
-                return;
-            }
-            (
-                p["title"].as_str().unwrap_or("Sentry").to_string(),
-                p["body"].as_str().unwrap_or("").to_string(),
-                notify_rust::Urgency::Normal,
-            )
-        }
-        "node-connected" if ui.notify_nodes => (
-            "New node connected".into(),
-            format!(
-                "{}\n{}",
-                p["name"].as_str().unwrap_or(""),
-                p["node"].as_str().unwrap_or("")
-            ),
-            notify_rust::Urgency::Low,
-        ),
+    let text = |key: &str, default: &str| p[key].as_str().unwrap_or(default).to_string();
+    let note = match topic {
+        "alerts" if ui.notify_alerts && p["show"] == true => Note {
+            summary: text("title", "Sentry"),
+            body: text("body", ""),
+            // Alert.Type: ERROR, WARNING, INFO
+            icon: match p["type"].as_i64() {
+                Some(0) => "dialog-error",
+                Some(1) => "dialog-warning",
+                _ => "dialog-information",
+            },
+            urgency: match p["priority"].as_i64() {
+                Some(2) => 2,
+                Some(0) => 0,
+                _ => 1,
+            },
+            open: Open::Alerts,
+        },
+        "prompt-timeout" if ui.notify_missed_prompts => Note {
+            summary: text("title", "Sentry"),
+            body: text("body", ""),
+            icon: "security-high",
+            urgency: 1,
+            open: Open::Window,
+        },
+        "node-connected" if ui.notify_nodes => Note {
+            summary: "New node connected".into(),
+            body: format!("{}\n{}", text("name", ""), text("node", "")),
+            icon: "security-high",
+            urgency: 0,
+            open: Open::Window,
+        },
         "status"
             if ui.notify_nodes
                 && p["event"] == "disconnected"
                 && !p["node"].as_str().unwrap_or("unix").starts_with("unix") =>
         {
-            (
-                "Node disconnected".into(),
-                p["node"].as_str().unwrap_or("").to_string(),
-                notify_rust::Urgency::Low,
-            )
+            Note {
+                summary: "Node disconnected".into(),
+                body: text("node", ""),
+                icon: "security-high",
+                urgency: 0,
+                open: Open::Window,
+            }
         }
-        "warning" => (
-            p["title"].as_str().unwrap_or("Sentry").to_string(),
-            p["body"].as_str().unwrap_or("").to_string(),
-            notify_rust::Urgency::Normal,
-        ),
-        sentry_ui_core::api::TOPIC_SERVER_ERROR => {
-            open_settings = true;
-            (
-                "Daemons cannot connect".into(),
-                format!(
-                    "{}\nAnother GUI (OpenSnitch?) may be using this address. Sentry tries again every few seconds.",
-                    p["error"].as_str().unwrap_or("")
-                ),
-                notify_rust::Urgency::Critical,
-            )
-        }
+        "warning" => Note {
+            summary: text("title", "Sentry"),
+            body: text("body", ""),
+            icon: "dialog-warning",
+            urgency: 1,
+            open: Open::Window,
+        },
+        sentry_ui_core::api::TOPIC_SERVER_ERROR => Note {
+            summary: "Daemons cannot connect".into(),
+            body: format!(
+                "{}\nAnother GUI (OpenSnitch?) may be using this address. Sentry tries again every few seconds.",
+                text("error", "")
+            ),
+            icon: "dialog-error",
+            urgency: 2,
+            open: Open::ServerSettings,
+        },
         _ => return,
     };
-    if seen_recently(&format!("{summary}\n{body}")) {
+    if seen_recently(&format!("{}\n{}", note.summary, note.body)) {
         return;
     }
-    let core = core.clone();
-    // Showing and waiting for the action blocks: use a thread.
-    std::thread::spawn(move || {
-        let mut n = notify_rust::Notification::new();
-        n.appname("Sentry")
-            .summary(&summary)
-            .body(&body)
-            .icon(if open_settings { "dialog-error" } else { "security-high" })
-            .hint(notify_rust::Hint::DesktopEntry(APP_ID.into()))
-            .hint(notify_rust::Hint::Category("network".into()))
-            .urgency(urgency)
-            .action("default", "Open");
-        if open_settings {
-            n.action("open", "Server Settings");
-        } else {
-            n.action("open", "Open Sentry");
-        }
-        match n.show() {
-            Ok(handle) => handle.wait_for_action(|action| {
-                if action == "default" || action == "open" {
-                    if open_settings {
-                        show_server_settings(&core);
-                    } else {
-                        show_window(&core);
-                    }
-                }
-            }),
-            Err(e) => eprintln!("desktop notification failed: {e}"),
+    show_notification(core, note);
+}
+
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+/// How long a notification's actions are waited for.
+const NOTIFICATION_LIFETIME: Duration = Duration::from_secs(3600);
+
+static SESSION_BUS: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+static BODY_MARKUP: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+/// Escapes a plain text for a notification server that renders markup
+/// (Plasma does): command lines must not turn into links or formatting.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn show_notification(core: &Arc<Core>, note: Note) {
+    let c = core.clone();
+    core.runtime().spawn(async move {
+        if let Err(e) = notification(&c, note).await {
+            eprintln!("desktop notification failed: {e}");
         }
     });
 }
 
-fn autostart_file() -> std::path::PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
+/// Next item of a stream.
+async fn next<S: zbus::export::futures_core::Stream + Unpin>(s: &mut S) -> Option<S::Item> {
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *s).poll_next(cx)).await
+}
+
+/// Shows `note` and handles its actions. The XDG activation token the
+/// server sends with an action lets the window come to the front.
+async fn notification(core: &Arc<Core>, note: Note) -> zbus::Result<()> {
+    let conn = SESSION_BUS.get_or_try_init(zbus::Connection::session).await?;
+    let markup = *BODY_MARKUP
+        .get_or_init(|| async {
+            match conn
+                .call_method(
+                    Some(NOTIFICATIONS),
+                    NOTIFICATIONS_PATH,
+                    Some(NOTIFICATIONS),
+                    "GetCapabilities",
+                    &(),
+                )
+                .await
+            {
+                Ok(reply) => reply
+                    .body()
+                    .deserialize::<Vec<String>>()
+                    .is_ok_and(|caps| caps.iter().any(|c| c == "body-markup")),
+                // Unknown: escaping is the safe choice.
+                Err(_) => true,
+            }
+        })
+        .await;
+    let body = if markup { escape_markup(&note.body) } else { note.body };
+    // Subscribed before showing it: an action can't be missed.
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(NOTIFICATIONS)?
+        .path(NOTIFICATIONS_PATH)?
+        .build();
+    let mut signals = zbus::MessageStream::for_match_rule(rule, conn, Some(64)).await?;
+    let open_label = match note.open {
+        Open::ServerSettings => "Server Settings",
+        Open::Alerts => "Show Alerts",
+        _ => "Open Sentry",
+    };
+    let actions = ["default", "Open", "open", open_label];
+    let hints = std::collections::HashMap::from([
+        ("desktop-entry", zbus::zvariant::Value::from(APP_ID)),
+        ("category", zbus::zvariant::Value::from("network")),
+        ("urgency", zbus::zvariant::Value::U8(note.urgency)),
+    ]);
+    let id: u32 = conn
+        .call_method(
+            Some(NOTIFICATIONS),
+            NOTIFICATIONS_PATH,
+            Some(NOTIFICATIONS),
+            "Notify",
+            &(
+                "Sentry",
+                0u32,
+                note.icon,
+                note.summary.as_str(),
+                body.as_str(),
+                &actions[..],
+                hints,
+                -1i32,
+            ),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    let wait = async {
+        let mut token = None;
+        while let Some(msg) = next(&mut signals).await {
+            let Ok(msg) = msg else { continue };
+            let header = msg.header();
+            match header.member().map(|m| m.as_str()) {
+                Some("ActivationToken") => {
+                    if let Ok((nid, t)) = msg.body().deserialize::<(u32, String)>() {
+                        if nid == id {
+                            token = Some(t);
+                        }
+                    }
+                }
+                Some("ActionInvoked") => {
+                    if let Ok((nid, action)) = msg.body().deserialize::<(u32, String)>() {
+                        if nid == id {
+                            if action == "default" || action == "open" {
+                                open(core, note.open, token.take());
+                            }
+                            return;
+                        }
+                    }
+                }
+                Some("NotificationClosed")
+                    if msg.body().deserialize::<(u32, u32)>().is_ok_and(|(nid, _)| nid == id) =>
+                {
+                    return
+                }
+                _ => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(NOTIFICATION_LIFETIME, wait).await;
+    Ok(())
+}
+
+// ---- autostart ----------------------------------------------------------
+
+fn config_home() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
-    std::path::PathBuf::from(base)
-        .join("autostart")
-        .join(format!("{APP_ID}.desktop"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("{}/.config", std::env::var("HOME").unwrap_or_default())))
+}
+
+/// System configuration directories (XDG_CONFIG_DIRS), most important first.
+fn config_dirs() -> Vec<PathBuf> {
+    std::env::var("XDG_CONFIG_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".into())
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn entry_name() -> String {
+    format!("{APP_ID}.desktop")
+}
+
+/// The autostart entries: the user's, and the system one (e.g. installed
+/// by a package in /etc/xdg/autostart), which the user's overrides.
+struct Autostart {
+    user: PathBuf,
+    system: Option<PathBuf>,
+}
+
+impl Autostart {
+    fn new() -> Self {
+        Self::in_dirs(&config_home(), &config_dirs())
+    }
+
+    fn in_dirs(home: &Path, system_dirs: &[PathBuf]) -> Self {
+        Self {
+            user: home.join("autostart").join(entry_name()),
+            system: system_dirs
+                .iter()
+                .map(|d| d.join("autostart").join(entry_name()))
+                .find(|p| p.exists()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        match std::fs::read_to_string(&self.user) {
+            Ok(c) => entry_enabled(&c),
+            Err(_) => self
+                .system
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .is_some_and(|c| entry_enabled(&c)),
+        }
+    }
+
+    /// `exec`: the Exec value starting Sentry.
+    fn set(&self, enable: bool, exec: &str) -> std::io::Result<()> {
+        let system = self
+            .system
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|c| entry_enabled(&c));
+        if enable == system {
+            // The system entry decides.
+            return match std::fs::remove_file(&self.user) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        if let Some(dir) = self.user.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // No --background: "Start hidden in the tray" decides, as for any
+        // other start.
+        let mut entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Sentry\nGenericName=Application Firewall\n\
+             Comment=Decide which applications may connect to the network\nIcon={APP_ID}\nExec={exec}\n\
+             X-GNOME-Autostart-enabled=true\nX-KDE-autostart-phase=2\n"
+        );
+        if !enable {
+            // Overrides the system entry.
+            entry.push_str("Hidden=true\n");
+        }
+        std::fs::write(&self.user, entry)
+    }
+}
+
+/// An entry that isn't hidden nor disabled.
+fn entry_enabled(content: &str) -> bool {
+    !content
+        .lines()
+        .map(str::trim)
+        .any(|l| l == "Hidden=true" || l == "X-GNOME-Autostart-enabled=false")
 }
 
 pub fn autostart_enabled() -> bool {
-    std::fs::read_to_string(autostart_file()).is_ok_and(|c| !c.lines().any(|l| l.trim() == "Hidden=true"))
+    Autostart::new().enabled()
 }
 
 pub fn set_autostart(enable: bool) -> std::io::Result<()> {
-    let f = autostart_file();
-    if !enable {
-        return match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    if let Some(dir) = f.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "sentry-ui".into());
-    std::fs::write(
-        f,
-        format!(
-            "[Desktop Entry]\nType=Application\nName=Sentry\nComment=Application firewall\nIcon=security-high\nExec={exe} --background\nX-GNOME-Autostart-enabled=true\nX-KDE-autostart-phase=2\n"
-        ),
-    )
+    Autostart::new().set(enable, &exec_command())
 }
 
-fn instance_socket() -> std::path::PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| format!("/tmp/sentry-ui-{}", unsafe { libc::getuid() }));
-    let _ = std::fs::create_dir_all(&dir);
-    std::path::PathBuf::from(dir).join("sentry-ui.instance")
+/// The Exec value starting this executable: `sentry-ui` when that is what
+/// PATH finds, else its quoted path.
+fn exec_command() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return "sentry-ui".into();
+    };
+    // /proc/self/exe of a binary replaced by an upgrade.
+    let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    };
+    let same = |p: &Path| matches!((std::fs::canonicalize(p), std::fs::canonicalize(&exe)), (Ok(a), Ok(b)) if a == b);
+    let on_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join("sentry-ui")).any(|p| same(&p)))
+        .unwrap_or(false);
+    if on_path {
+        return "sentry-ui".into();
+    }
+    exec_arg(&exe.to_string_lossy())
+}
+
+/// `arg` as one argument of an Exec value (Desktop Entry specification):
+/// quoted when needed, with `"`, `` ` ``, `$` and `\` escaped inside the
+/// quotes and `%` doubled, then backslashes escaped again as in any string
+/// value.
+fn exec_arg(arg: &str) -> String {
+    const RESERVED: &str = " \t\n\"'\\><~|&;$*?#()`";
+    let quote = arg.chars().any(|c| RESERVED.contains(c));
+    let mut out = String::new();
+    if quote {
+        out.push('"');
+    }
+    for c in arg.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' if quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    if quote {
+        out.push('"');
+    }
+    out.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
+}
+
+// ---- single instance ----------------------------------------------------
+
+/// The socket other instances connect to. Without XDG_RUNTIME_DIR it is in
+/// /tmp/sentry-ui-UID, which must then be a private directory of ours
+/// (otherwise another user could make every start of Sentry exit):
+/// `None` if it isn't.
+fn instance_socket() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("sentry-ui.instance"));
+    }
+    // SAFETY: getuid can't fail.
+    let dir = PathBuf::from(format!("/tmp/sentry-ui-{}", unsafe { libc::getuid() }));
+    match private_dir(&dir) {
+        Ok(()) => Some(dir.join("sentry-ui.instance")),
+        Err(e) => {
+            eprintln!("single instance disabled: {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
+/// Creates `dir` with mode 0700, or checks that the existing one is a
+/// directory (not a symlink) of ours that only we could write to, and
+/// makes it private (older versions created it 0755).
+fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.to_string()),
+        _ => {}
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    // SAFETY: getuid can't fail.
+    let uid = unsafe { libc::getuid() };
+    if !md.is_dir() {
+        Err("not a directory".into())
+    } else if md.uid() != uid {
+        Err(format!("owned by uid {}", md.uid()))
+    } else if md.mode() & 0o022 != 0 {
+        Err(format!("mode {:o}, writable by others", md.mode() & 0o777))
+    } else if md.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// If another instance runs, asks it to show its window and returns true.
+/// The XDG activation token we were started with (e.g. by Plasma's
+/// launcher) is passed on, so that the window can come to the front.
 pub fn activate_running_instance() -> bool {
     use std::io::Write;
-    match std::os::unix::net::UnixStream::connect(instance_socket()) {
-        Ok(mut s) => s.write_all(b"show\n").is_ok(),
+    let Some(path) = instance_socket() else {
+        return false;
+    };
+    let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|t| valid_token(t));
+    let msg = match token {
+        Some(t) => format!("show {t}\n"),
+        None => "show\n".into(),
+    };
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(mut s) => s.write_all(msg.as_bytes()).is_ok(),
         Err(_) => false,
     }
+}
+
+fn valid_token(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 512 && t.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The activation token of a `show [TOKEN]` request.
+fn parse_show(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    if words.next() != Some("show") {
+        return None;
+    }
+    words.next().filter(|t| valid_token(t)).map(str::to_string)
 }
 
 /// Listens for other instances asking this one to show itself.
 pub fn listen_for_instances(core: Arc<Core>) {
     use std::io::Read;
-    let path = instance_socket();
+    let Some(path) = instance_socket() else {
+        return;
+    };
     let _ = std::fs::remove_file(&path);
     let listener = match std::os::unix::net::UnixListener::bind(&path) {
         Ok(l) => l,
@@ -449,14 +908,20 @@ pub fn listen_for_instances(core: Arc<Core>) {
     };
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
-            let mut buf = [0u8; 16];
-            let _ = conn.read(&mut buf);
-            show_window(&core);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = Vec::new();
+            let _ = (&mut conn).take(1024).read_to_end(&mut buf);
+            let line = String::from_utf8_lossy(&buf);
+            open(&core, Open::Window, parse_show(line.lines().next().unwrap_or("")));
         }
     });
 }
 
-/// Quits cleanly on SIGTERM / SIGINT / SIGHUP (session logout, systemd).
+// ---- signals ------------------------------------------------------------
+
+/// Quits cleanly on SIGTERM / SIGINT / SIGHUP (session logout, systemd,
+/// Ctrl+C). A second signal, or a quit taking longer than QUIT_GRACE,
+/// ends the process at once.
 pub fn handle_signals(core: Arc<Core>) {
     let c = core.clone();
     core.runtime().spawn(async move {
@@ -468,13 +933,29 @@ pub fn handle_signals(core: Arc<Core>) {
         ) else {
             return;
         };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-            _ = hup.recv() => {}
+        loop {
+            let signo = tokio::select! {
+                _ = term.recv() => libc::SIGTERM,
+                _ = int.recv() => libc::SIGINT,
+                _ = hup.recv() => libc::SIGHUP,
+            };
+            if QUIT_REQUESTED.swap(true, Ordering::SeqCst) {
+                exit_now(signo);
+            }
+            c.bus.publish("ui", json!({"action": "quit"}));
+            tokio::spawn(async move {
+                tokio::time::sleep(QUIT_GRACE).await;
+                exit_now(signo);
+            });
         }
-        c.bus.publish("ui", json!({"action": "quit"}));
     });
+}
+
+fn exit_now(signo: i32) -> ! {
+    eprintln!("sentry-ui: quitting at once (signal {signo})");
+    // _exit: the Qt thread may still be running, so no exit handlers.
+    // SAFETY: ends the process.
+    unsafe { libc::_exit(128 + signo) }
 }
 
 #[cfg(test)]
@@ -491,5 +972,88 @@ mod tests {
         set_autostart(false).unwrap();
         assert!(!autostart_enabled());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A system entry counts as enabled; disabling it writes a hidden user
+    /// entry, enabling it again removes that.
+    #[test]
+    fn system_autostart_entry() {
+        let dir = std::env::temp_dir().join(format!("sentry-ui-autostart-sys-{}", std::process::id()));
+        let (home, sys) = (dir.join("home"), dir.join("xdg"));
+        std::fs::create_dir_all(sys.join("autostart")).unwrap();
+        let none = Autostart::in_dirs(&home, std::slice::from_ref(&sys));
+        assert!(!none.enabled());
+        none.set(true, "sentry-ui").unwrap();
+        let user = std::fs::read_to_string(&none.user).unwrap();
+        assert!(
+            user.contains("\nExec=sentry-ui\n") && !user.contains("--background"),
+            "{user}"
+        );
+
+        std::fs::remove_file(&none.user).unwrap();
+        std::fs::write(
+            sys.join("autostart").join(entry_name()),
+            "[Desktop Entry]\nExec=sentry-ui\n",
+        )
+        .unwrap();
+        let a = Autostart::in_dirs(&home, std::slice::from_ref(&sys));
+        assert!(a.enabled());
+        a.set(false, "sentry-ui").unwrap();
+        assert!(std::fs::read_to_string(&a.user).unwrap().contains("Hidden=true"));
+        assert!(!a.enabled());
+        a.set(true, "sentry-ui").unwrap();
+        assert!(!a.user.exists());
+        assert!(a.enabled());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exec_quoting() {
+        assert_eq!(exec_arg("/usr/bin/sentry-ui"), "/usr/bin/sentry-ui");
+        assert_eq!(exec_arg("/tmp/my apps/sentry-ui"), "\"/tmp/my apps/sentry-ui\"");
+        assert_eq!(exec_arg("/opt/100%/sentry-ui"), "/opt/100%%/sentry-ui");
+        // inside quotes: \$ and \\, then each backslash doubled again
+        assert_eq!(exec_arg("/a b/$x\\y"), "\"/a b/\\\\$x\\\\\\\\y\"");
+    }
+
+    #[test]
+    fn instance_requests() {
+        assert_eq!(parse_show("show"), None);
+        assert_eq!(parse_show("show kwin-1234_abc"), Some("kwin-1234_abc".into()));
+        assert_eq!(parse_show("show \u{1}bad"), None);
+        assert_eq!(parse_show("quit token"), None);
+    }
+
+    #[test]
+    fn private_fallback_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("sentry-ui-instance-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let fresh = base.join("fresh");
+        assert_eq!(private_dir(&fresh), Ok(()));
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let readable = base.join("readable");
+        std::fs::create_dir(&readable).unwrap();
+        std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_dir(&readable), Ok(()));
+        let mode = std::fs::metadata(&readable).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_dir(&open).is_err());
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn markup_is_escaped() {
+        assert_eq!(
+            escape_markup("sh -c 'a && b' <a href=\"x\">"),
+            "sh -c 'a &amp;&amp; b' &lt;a href=\"x\"&gt;"
+        );
     }
 }

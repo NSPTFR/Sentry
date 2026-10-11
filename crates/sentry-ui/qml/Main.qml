@@ -8,6 +8,9 @@ Kirigami.ApplicationWindow {
     id: root
 
     title: qsTr("Sentry")
+    // Kirigami shows its windows by default: Component.onCompleted decides
+    // (--background, "Start hidden in the tray").
+    visible: false
     minimumWidth: Kirigami.Units.gridUnit * 30
     minimumHeight: Kirigami.Units.gridUnit * 20
     width: Kirigami.Units.gridUnit * 64
@@ -15,6 +18,11 @@ Kirigami.ApplicationWindow {
 
     readonly property var appInfo: Api.call("app.info") || ({})
     readonly property bool selftest: appInfo.args ? appInfo.args.selftest === true : false
+    /// Started with --background: stays hidden, even without a system tray.
+    readonly property bool startedInBackground: appInfo.args ? appInfo.args.background === true : false
+    /// Sentry's icon is in a system tray (assumed until known). Without
+    /// one, the window isn't hidden for good: closing it quits.
+    property bool trayAvailable: appInfo.trayAvailable !== false
     property var settings: Api.call("settings.get") || ({})
     property string currentPage: "EventsPage"
 
@@ -301,6 +309,11 @@ Kirigami.ApplicationWindow {
                     root.raisePrompt(payload.token)
                 } else if (payload.action === "quit") {
                     Qt.quit()
+                } else if (payload.action === "tray") {
+                    root.trayAvailable = payload.available === true
+                    if (!root.trayAvailable) {
+                        trayCheck.restart()
+                    }
                 } else if (payload.action === "page") {
                     root.showPage(payload.page, payload.props)
                     root.bringToFront(payload.token)
@@ -320,7 +333,7 @@ Kirigami.ApplicationWindow {
     }
 
     onClosing: close => {
-        if (root.settings.ui && root.settings.ui.closeToTray && !root.selftest) {
+        if (root.settings.ui && root.settings.ui.closeToTray && root.trayAvailable && !root.selftest) {
             close.accepted = false
             root.hide()
         } else {
@@ -343,6 +356,10 @@ Kirigami.ApplicationWindow {
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
         { name: "SettingsPage-server", run: () => root.showServerSettings() },
         { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) },
+        { name: "SettingsPage-behavior-notray", run: () => {
+            root.trayAvailable = false
+            root.showPage("SettingsPage", { initialCategory: "behavior" })
+        } },
         { name: "BringToFront", run: () => { root.showMinimized(); root.bringToFront() } }
     ]
 
@@ -389,12 +406,34 @@ Kirigami.ApplicationWindow {
         onTriggered: root._grab(step, next)
     }
 
+    /// Like upstream: a window hidden while no tray shows Sentry's icon
+    /// (at login it may come a bit later) is shown after 10 s, unless
+    /// --background asked to stay hidden.
+    Timer {
+        id: trayCheck
+        interval: 10000
+        onTriggered: {
+            if (!root.trayAvailable && !root.visible && !root.selftest && (!root.startedInBackground || root._shown)) {
+                root.bringToFront()
+                root.showPassiveNotification(qsTr("No system tray is available: closing the window quits Sentry."), "long")
+            }
+        }
+    }
+    /// The window was shown at least once.
+    property bool _shown: false
+    onVisibleChanged: {
+        if (visible) {
+            root._shown = true
+        }
+    }
+
     Component.onCompleted: {
         showPage("EventsPage")
-        const bg = appInfo.args ? appInfo.args.background === true : false
-        const hidden = bg || (settings.ui && settings.ui.startHidden)
+        const hidden = root.startedInBackground || (settings.ui && settings.ui.startHidden)
         if (!hidden || root.selftest) {
             root.show()
+        } else {
+            trayCheck.start()
         }
         Qt.callLater(root.checkPrompt)
         // e.g. settings that could not be read
