@@ -251,6 +251,49 @@ async fn client_talks_to_gui() {
     .await;
     assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
     assert_eq!(client.default_duration(), "until restart");
+    // The saved file is sent again (Subscribe), so the GUI edits a current copy.
+    wait_for("subscription with the saved file", || {
+        let s = ui.state.lock().unwrap();
+        s.subscribed
+            .as_ref()
+            .is_some_and(|c| c.config.contains("until restart"))
+    })
+    .await;
+
+    // An unsupported process monitor method (eBPF, as in upstream's
+    // default-config.json) is a warning: the configuration is still applied
+    // and saved, also when the method is left unchanged.
+    let change_config = |id: u64, find: &str, replace: &str| pb::Notification {
+        id,
+        r#type: pb::Action::ChangeConfig as i32,
+        data: std::fs::read_to_string(&cfg_file).unwrap().replace(find, replace),
+        ..Default::default()
+    };
+    for (id, find, replace) in [(16, "\"proc\"", "\"ebpf\""), (17, "\"until restart\"", "\"once\"")] {
+        tx.send(Ok(change_config(id, find, replace))).await.unwrap();
+        wait_for("change config reply", || {
+            ui.state.lock().unwrap().replies.iter().any(|r| r.id == id)
+        })
+        .await;
+        let ok = ui
+            .state
+            .lock()
+            .unwrap()
+            .replies
+            .iter()
+            .any(|r| r.id == id && r.code == pb::NotificationReplyCode::Ok as i32);
+        assert!(ok, "CHANGE_CONFIG {id} refused");
+    }
+    let saved = std::fs::read_to_string(&cfg_file).unwrap();
+    assert!(saved.contains("\"ebpf\"") && saved.contains("\"once\""), "{saved}");
+    assert_eq!(client.default_duration(), "once");
+    wait_for("monitor method warning", || {
+        ui.state.lock().unwrap().alerts.iter().any(|a| match &a.data {
+            Some(pb::alert::Data::Text(t)) => t.contains("ebpf"),
+            _ => false,
+        })
+    })
+    .await;
 
     // Tasks: node-monitor results stream back as replies to the TASK_START id.
     let task = r#"{"name":"node-monitor","data":{"node":"unix:/local","interval":"1s"}}"#;
