@@ -278,7 +278,7 @@ Kirigami.ScrollablePage {
                 duration: r.duration || "",
                 conditions: page.conditionsOf(r.summary || ""),
                 description: r.description || "",
-                lastHit: r.lastHit || "",
+                lastHit: Number(r.lastHit) || 0,
                 hits: r.hits || 0,
                 nodeOnline: page.isOnline(r.node),
                 sig: JSON.stringify(r) + page.isOnline(r.node)
@@ -331,15 +331,13 @@ Kirigami.ScrollablePage {
     }
 
     /// "Last matched at 10:02:03", or the date; "Never matched".
+    /// `last`: unixnano of the newest stored event of the rule, 0 if none.
     function lastHitText(last, hits) {
-        const s = String(last || "")
-        if (!s.length) {
+        const n = Number(last)
+        if (!n) {
             return qsTr("Never matched")
         }
-        const d = new Date(s.replace(" ", "T"))
-        if (isNaN(d.getTime())) {
-            return qsTr("Last matched %1, %n time(s)", "", hits).arg(s)
-        }
+        const d = new Date(n / 1e6)
         const today = new Date()
         return d.toDateString() === today.toDateString()
             ? qsTr("Last matched at %1, %n time(s)", "", hits).arg(Qt.formatTime(d, "hh:mm:ss"))
@@ -837,7 +835,7 @@ Kirigami.ScrollablePage {
             required property string duration
             required property string conditions
             required property string description
-            required property string lastHit
+            required property real lastHit
             required property int hits
             required property bool nodeOnline
 

@@ -92,15 +92,14 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// `last` is the unixnano of the latest event (the daemons' own time
+    /// strings are in their time zone).
     function lastSeenText(last) {
-        const s = String(last || "")
-        if (!s.length) {
+        const n = Number(last)
+        if (!n) {
             return ""
         }
-        const d = new Date(s.replace(" ", "T"))
-        if (isNaN(d.getTime())) {
-            return qsTr("Last seen %1").arg(s)
-        }
+        const d = new Date(n / 1e6)
         const today = new Date()
         return d.toDateString() === today.toDateString()
             ? qsTr("Last seen at %1").arg(Qt.formatTime(d, "hh:mm:ss"))

@@ -10,6 +10,7 @@ repository.workspace = true
 sentry-proto = { path = "../sentry-proto" }
 anyhow = "1"
 deunicode = "1"
+flate2 = "1"
 ipnet = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"

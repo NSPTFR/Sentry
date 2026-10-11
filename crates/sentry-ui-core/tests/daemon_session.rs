@@ -1102,9 +1102,9 @@ async fn rules_search_lookup_and_sort() {
     assert!(core.query("rules", &json!({"sort": "bogus"})).is_err());
     // last hit: from the stored events
     let mut client = connect(dir.path().join("osui.sock")).await;
-    let hit = |rule: &str, time: &str| {
+    let hit = |rule: &str, unixnano: i64| {
         let mut e = event("x.org", "allow");
-        e.time = time.into();
+        e.unixnano = unixnano;
         e.rule.as_mut().unwrap().name = rule.into();
         e
     };
@@ -1113,9 +1113,9 @@ async fn rules_search_lookup_and_sort() {
             id: 1,
             stats: Some(pb::Statistics {
                 events: vec![
-                    hit("c-port", "2026-10-11 09:00:00"),
-                    hit("a-curl", "2026-10-11 10:00:00"),
-                    hit("a-curl", "2026-10-11 08:00:00"),
+                    hit("c-port", 1_760_000_000_000_000_000),
+                    hit("a-curl", 1_760_000_100_000_000_000),
+                    hit("a-curl", 1_759_000_000_000_000_000),
                 ],
                 ..Default::default()
             }),
@@ -1124,13 +1124,14 @@ async fn rules_search_lookup_and_sort() {
         .unwrap();
     let rows = core.query("rules", &json!({"sort": "lastHit"})).unwrap();
     assert_eq!(names(&rows), vec!["a-curl", "c-port", "b-host \"quoted\\"]);
+    // the time of the newest event (unixnano), not the daemon's clock
     assert_eq!(
-        (rows[0]["hits"].as_i64(), rows[0]["lastHit"].as_str()),
-        (Some(2), Some("2026-10-11 10:00:00"))
+        (rows[0]["hits"].as_i64(), rows[0]["lastHit"].as_i64()),
+        (Some(2), Some(1_760_000_100_000_000_000))
     );
     assert_eq!(
-        (rows[2]["hits"].as_i64(), rows[2]["lastHit"].as_str()),
-        (Some(0), Some(""))
+        (rows[2]["hits"].as_i64(), rows[2]["lastHit"].as_i64()),
+        (Some(0), Some(0))
     );
     // local node; host helpers for the rule editor
     assert_eq!(core.query("nodes", &json!({})).unwrap()[0]["local"], true);
@@ -1282,4 +1283,123 @@ async fn temporary_rules_leave_the_list() {
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert_eq!(listed(), vec!["perm"]);
     core.stop();
+}
+
+/// Stored events from the GUI side: a rule built from an event matches its
+/// command line exactly; summary, delete and CSV export follow the query
+/// filters; user names and network names in the statistics; what the pages
+/// remember.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_export_delete_names_and_page_state() {
+    let dir = tempfile::tempdir().unwrap();
+    // a network names database next to the settings (plain text is read too)
+    std::fs::write(dir.path().join("ipasn_db.dat.gz"), "; test\n1.1.1.0/24\t13335\n").unwrap();
+    std::fs::write(dir.path().join("asnames.json"), r#"{"13335": "CLOUDFLARENET, US"}"#).unwrap();
+    let (core, node, _) = rules_daemon(dir.path(), vec![]).await;
+    let mut bus = core.bus.subscribe();
+    let mut client = connect(dir.path().join("osui.sock")).await;
+    let mut shell = event("b.org", "deny");
+    shell.unixnano += 1;
+    shell.connection.as_mut().unwrap().process_args = vec!["sh".into(), "-c".into(), "a  b".into(), "".into()];
+    client
+        .ping(pb::PingRequest {
+            id: 1,
+            stats: Some(pb::Statistics {
+                events: vec![event("a.org", "allow"), shell],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    wait_for("events", || {
+        (core.query("events", &json!({})).unwrap().len() == 2).then_some(())
+    })
+    .await;
+
+    // the stored command line is the daemon's: arguments joined by spaces
+    let row = core.query("events", &json!({"action": "deny"})).unwrap()[0].clone();
+    assert_eq!(row["process_args"], "sh -c a  b ");
+    let r = core
+        .call("rules.fromEvent", json!({"event": row, "target": "process_args"}))
+        .unwrap();
+    let ops = r["rule"]["operator"]["list"].as_array().unwrap();
+    assert!(ops
+        .iter()
+        .any(|o| o["operand"] == "process.command" && o["data"] == "sh -c a  b "));
+
+    // summary and CSV export with the events query filters, without limit
+    let s = core.call("events.summary", json!({"node": node})).unwrap();
+    assert_eq!(s["count"], 2);
+    assert!(s["oldest"].as_i64().unwrap() < s["newest"].as_i64().unwrap());
+    assert_eq!(
+        core.call("events.summary", json!({"text": "uid=0 a.org"})).unwrap()["count"],
+        1
+    );
+    assert!(core.call("events.summary", json!({"limit": "x"})).is_err());
+    let csv = dir.path().join("events.csv");
+    let r = core
+        .call(
+            "events.export",
+            json!({"path": csv, "limit": 1, "sort": "dst_host", "desc": false}),
+        )
+        .unwrap();
+    let done = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(done["result"]["rows"], 2, "{done}");
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("time,node,action,"));
+    assert!(lines[1].contains(",a.org,"));
+    assert!(lines[2].contains(",b.org,"));
+    assert!(core
+        .call("events.export", json!({"path": csv, "source": "sqlite_master"}))
+        .is_err());
+
+    // network names of the addresses, once the database is loaded
+    let asn = wait_for("network names", || {
+        core.query("addresses", &json!({}))
+            .unwrap()
+            .first()
+            .and_then(|r| r["asn"].as_str().map(String::from))
+    })
+    .await;
+    assert_eq!(asn, "CLOUDFLARENET, US");
+    let r = core
+        .call("events.export", json!({"path": csv, "source": "addresses"}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    let text = std::fs::read_to_string(&csv).unwrap();
+    assert!(
+        text.starts_with("what,hits,allowed,denied,rejected,last,network\n1.1.1.1,2,1,1,0,"),
+        "{text}"
+    );
+    assert!(text.trim_end().ends_with(",\"CLOUDFLARENET, US\""), "{text}");
+
+    // a local node's users are found by name too
+    let users = core.query("users", &json!({"text": "roo"})).unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["what"], "0");
+
+    // deleting what a filter shows
+    let r = core
+        .call("events.delete", json!({"column": "dst_host", "value": "a.org"}))
+        .unwrap();
+    assert_eq!(r["deleted"], 1);
+    assert_eq!(core.call("events.summary", json!({})).unwrap()["count"], 1);
+
+    // page state, kept beside the settings for the next run
+    assert_eq!(core.call("state.get", json!({})).unwrap(), json!({}));
+    core.call("state.set", json!({"key": "events", "value": {"limit": 500}}))
+        .unwrap();
+    assert!(core.call("state.set", json!({"value": 1})).is_err());
+    core.stop();
+    let again = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    assert_eq!(
+        again.call("state.get", json!({})).unwrap(),
+        json!({"events": {"limit": 500}})
+    );
 }

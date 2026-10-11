@@ -2052,6 +2052,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "deunicode",
+ "flate2",
  "hyper-util",
  "ipnet",
  "libc",

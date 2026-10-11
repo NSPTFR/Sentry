@@ -60,6 +60,7 @@ summary for many requests).
 | `rules.exportText` | `{node, names: []}` | text for the clipboard (upstream JSON) |
 | `rules.export` | `{dir, node?, names?}` | `{exported}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700) |
 | `rules.import` | `{dir, node? \| all}` | async; `{nodes, rules}`. The `*.json` files of `dir`, or of its only subfolder with some (the Export All layout; several: an error naming them). One CHANGE_RULE per node; when the daemon refuses some, each rule is sent again alone: the error names the refused ones, and only the accepted ones are listed |
+| `rules.fromEvent` | `{event: events row, ...answer}` | `{rule, summary, answer, targets, ipTargets}`: the rule answering that connection's prompt would create (see Prompt); missing choices take the prompt defaults. The row's `process_args` is used as stored (the arguments joined by spaces, as the daemons match `process.command`) |
 | `users.name` | `{uid}` | the user name on this host, or `null` |
 | `users.list` | | `[{name, uid}]`: the users of this host (`/etc/passwd`), by uid |
 | `net.interfaces` | | `[{name, addresses: []}]`: the network interfaces of this host |
@@ -70,6 +71,11 @@ summary for many requests).
 | `task.start` | `{node, name, data}` | `{task}`; results arrive as `task` events |
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
 | `events.clear` / `alerts.clear` | | |
+| `events.summary` | `events` query params | `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events) |
+| `events.delete` | `events` query params | `{deleted}`; deletes the matching events (all of them, not only a page) |
+| `events.export` | `{path, source?, ...query params}` | async; `{rows, path}`. Writes every matching row of `source` (`events`, the default, or an aggregate) as CSV, without `limit`: a header, then the rows (times are local, `YYYY-MM-DD HH:MM:SS`). `addresses` add a `network` column, `users` of local nodes a `user` column |
+| `state.get` | | what the pages remember: an object, `{}` at first |
+| `state.set` | `{key, value}` | remembers `value` under `key` (`null` forgets it), in `<settings name>.state.json` beside the settings file |
 | `alerts.delete` | `{ids: []}` | |
 
 ### Rules (JSON)
@@ -107,11 +113,11 @@ summary for many requests).
 
 | Source | Params | Row fields |
 | --- | --- | --- |
-| `events` | `node, action, text, column, value, limit, offset` | `id, time, unixnano, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd` (newest first) |
-| `hosts`, `apps`, `addresses`, `ports`, `users`, `protocols`, `rules-hits` | `node, action, text, limit` | `what, hits, last, allowed, denied` (most hit first) |
+| `events` | `node, action, text, column, value, limit, offset, sort, desc` | `id, time, unixnano, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd` (newest first by default) |
+| `hosts`, `apps`, `addresses`, `ports`, `users`, `protocols`, `rules-hits` | `node, action, text, limit` | `what, hits, last, allowed, denied, rejected`, and `asn` for `addresses` (most hit first, then by `what`) |
 | `alerts` | `text, limit` | `id, time, node, type, action, priority, what, body` |
 | `nodes` | | `addr, local, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
-| `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (time of the last stored event, `""` if none) |
+| `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (`unixnano` of the last stored event, 0 if none) |
 | `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` |
 
 `nodes`: `local` is true for a daemon on this host (`nodes::is_local`, see
@@ -124,7 +130,41 @@ each node: `name` (default; the daemons' evaluation order), `created`
 (newest first), `action`, `duration` (shortest-lived first), `lastHit`
 (most recently matched first, from the stored events).
 
-The `column` param filters events on one column (e.g. `{column: "dst_host", value: "kde.org"}`); allowed columns are `node, action, rule, protocol, src_ip, dst_ip, dst_host, process, process_args, uid, dst_port`.
+The `column` param filters events on one column (e.g. `{column: "dst_host", value: "kde.org"}`); allowed columns are `node, action, rule, protocol, src_ip, dst_ip, dst_host, process, process_args, uid, dst_port`. The value is compared as is (no `CAST`), so the column indexes apply; integer columns take the text values the aggregates return (`"443"`).
+
+`events`:
+- `text` holds search words and conditions. Words (all of them as one
+  phrase, spaces included) match host, IPs, ports, process, command line,
+  working directory, rule, protocol, node, uid and pid. A `key<op>value`
+  word is a condition, as in upstream's search: `dst_port>1024`,
+  `uid=1000`, `conn.dstport>123 AND conn.dstport<1024`, `pid=42 OR pid=43`.
+  Keys: upstream's `conn.*` keys (`conn.dsthost`, `conn.dstport`,
+  `conn.srcport`, `conn.dstip`, `conn.srcip`, `conn.pid`, `conn.uid`,
+  `conn.rule`, `conn.process`, `conn.process_args`, `conn.process_cwd`,
+  `conn.proto`, `conn.action`, `conn.node`, `conn.time`, `node.addr`,
+  `rule.action`, `rule.name`), the column names, and `host`, `ip`, `port`,
+  `proto`, `cmdline`, `cwd`. Operators: `=`, `!=` (`<>`), `~` (contains),
+  `!~`, `>~` (starts with), `<~` (ends with), and `>`, `>=`, `<`, `<=` with
+  a number. Conditions are joined by AND, or by OR where a word `OR`
+  separates them; the other words must match too.
+- `sort`: `time` (default), `process`, `destination` (host, else IP),
+  `dst_host`, `dst_ip`, `dst_port`, `src_ip`, `src_port`, `protocol`, `rule`,
+  `node`, `action`, `uid`, `pid`, `process_args`, `process_cwd`; an unknown
+  key is an error. `desc` (default true) reverses it; equal values keep the
+  newest first.
+
+Aggregates: `last` is the `unixnano` of the newest event (the daemons'
+`time` strings are in their own time zone). `denied` and `rejected` count
+the deny and reject actions. `hosts` leaves out connections without a host
+name (or with the IP as host name), like the daemons' by-host counters:
+they are in `addresses`. `text` matches the aggregated value; for `users`
+of local nodes it also matches user names. `addresses` rows have `asn`, the
+network (AS) name, when a pyasn database is installed, as upstream:
+`ipasn_db.dat.gz` (pyasn IPASN format, gzipped or not) and `asnames.json`,
+looked up in the settings folder, then `~/.config/opensnitch/`, then
+python3-pyasn's `/usr/lib/python3/dist-packages/data/`. It loads in the
+background on first use; the views refresh (an `events` event) when it is
+ready.
 
 In QML, prefer the live model to calling `query` yourself:
 

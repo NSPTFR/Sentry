@@ -45,6 +45,10 @@ pub struct Core {
     tokens: AtomicU64,
     seen_events: Mutex<std::collections::HashMap<String, std::collections::HashSet<i64>>>,
     version_warned: std::sync::atomic::AtomicBool,
+    /// Network names of the addresses (optional database).
+    asn: crate::asn::Lookup,
+    /// What the pages remember (`state.get` / `state.set`).
+    ui_state: crate::uistate::UiState,
 }
 
 type CallResult = Result<Value, String>;
@@ -69,6 +73,8 @@ impl Core {
         let settings = Arc::new(RwLock::new(settings));
         let bus = Bus::new();
         let nodes = Nodes::new(bus.clone());
+        let asn = crate::asn::Lookup::new(crate::asn::default_dirs(settings_path.parent()));
+        let ui_state = crate::uistate::UiState::new(&settings_path);
         Ok(Arc::new_cyclic(|me| Core {
             me: me.clone(),
             prompts: Prompts::new(settings.clone(), bus.clone(), nodes.clone()),
@@ -83,6 +89,8 @@ impl Core {
             tokens: AtomicU64::new(1),
             seen_events: Mutex::new(Default::default()),
             version_warned: Default::default(),
+            asn,
+            ui_state,
         }))
     }
 
@@ -336,7 +344,7 @@ impl Core {
     /// rules, firewall, prompts, or an aggregate (hosts, apps, addresses,
     /// ports, users, protocols, rules-hits).
     pub fn query(&self, source: &str, params: &Value) -> Result<Vec<Value>, String> {
-        let filter: Filter = serde_json::from_value(params.clone()).unwrap_or_default();
+        let mut filter: Filter = serde_json::from_value(params.clone()).unwrap_or_default();
         match source {
             "events" => self.db().events(&filter).map_err(err),
             "alerts" => self.db().alerts(&filter).map_err(err),
@@ -348,10 +356,52 @@ impl Core {
                 Ok(n.firewall.as_ref().map(firewall::rows).unwrap_or_default())
             }
             other if db::AGGREGATES.iter().any(|(n, _)| *n == other) => {
-                self.db().aggregate(other, &filter).map_err(err)
+                self.match_user_names(other, &mut filter);
+                let mut rows = self.db().aggregate(other, &filter).map_err(err)?;
+                if other == "addresses" {
+                    if let Some(asn) = self.asn_db() {
+                        for r in &mut rows {
+                            if let Some(name) = r["what"].as_str().and_then(|ip| asn.name(ip)) {
+                                r["asn"] = json!(name);
+                            }
+                        }
+                    }
+                }
+                Ok(rows)
             }
             other => Err(format!("unknown source {other}")),
         }
+    }
+
+    /// Whether the uids of the events matching `f` are this host's: their
+    /// node (or every node) is local.
+    fn local_users(&self, f: &Filter) -> bool {
+        match f.node.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => crate::nodes::is_local(n),
+            None => {
+                let addrs = self.nodes.addrs();
+                !addrs.is_empty() && addrs.iter().all(|a| crate::nodes::is_local(a))
+            }
+        }
+    }
+
+    /// The users aggregate also matches user names, when they are known.
+    fn match_user_names(&self, source: &str, f: &mut Filter) {
+        let text = f.text.as_deref().unwrap_or("").trim().to_lowercase();
+        if source == "users" && !text.is_empty() && self.local_users(f) {
+            f.uids = crate::users::list()
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().contains(&text))
+                .map(|(_, uid)| uid)
+                .collect();
+        }
+    }
+
+    /// The network names database, once loaded (the first call starts
+    /// loading it; the views showing addresses refresh when it is ready).
+    fn asn_db(&self) -> Option<Arc<crate::asn::AsnDb>> {
+        let bus = self.bus.clone();
+        self.asn.get(move || bus.publish(bus::TOPIC_EVENTS, Value::Null))
     }
 
     /// Rows of the "rules" source: `{node, text, sort}` (see
@@ -376,7 +426,7 @@ impl Core {
                 .filter(|r| text.is_empty() || addr_lc.contains(&text) || rulebuilder::search_text(r).contains(&text))
                 .collect();
             // name order (the BTreeMap's) is the daemons' evaluation order
-            let hits: std::collections::HashMap<String, (i64, String)> = if sort == "lastHit" {
+            let hits: std::collections::HashMap<String, (i64, i64)> = if sort == "lastHit" {
                 let f = Filter {
                     node: Some(addr.clone()),
                     limit: Some(100_000),
@@ -388,8 +438,7 @@ impl Core {
                     .into_iter()
                     .map(|h| {
                         let what = h["what"].as_str().unwrap_or("").to_string();
-                        let last = h["last"].as_str().unwrap_or("").to_string();
-                        (what, (h["hits"].as_i64().unwrap_or(0), last))
+                        (what, (h["hits"].as_i64().unwrap_or(0), h["last"].as_i64().unwrap_or(0)))
                     })
                     .collect()
             } else {
@@ -401,7 +450,7 @@ impl Core {
                 "duration" => rules.sort_by_key(|r| rulebuilder::duration_rank(&r.duration)),
                 // most recently matched first, never matched last
                 "lastHit" => rules.sort_by(|a, b| {
-                    let last = |r: &pb::Rule| hits.get(&r.name).map(|h| h.1.clone()).unwrap_or_default();
+                    let last = |r: &pb::Rule| hits.get(&r.name).map_or(0, |h| h.1);
                     last(b).cmp(&last(a))
                 }),
                 _ => {}
@@ -411,7 +460,7 @@ impl Core {
                 j["node"] = json!(addr);
                 j["summary"] = json!(rulebuilder::describe(r));
                 if sort == "lastHit" {
-                    let (count, last) = hits.get(&r.name).cloned().unwrap_or_default();
+                    let (count, last) = hits.get(&r.name).copied().unwrap_or_default();
                     j["hits"] = json!(count);
                     j["lastHit"] = json!(last);
                 }
@@ -998,6 +1047,71 @@ impl Core {
                     Value::Null
                 })
                 .map_err(err),
+            "events.summary" => {
+                // {events query params}: {count, oldest, newest} of the matching events
+                let f: Filter = serde_json::from_value(args).map_err(err)?;
+                self.db().summary(&f).map_err(err)
+            }
+            "events.delete" => {
+                // {events query params}: deletes the matching events
+                let f: Filter = serde_json::from_value(args).map_err(err)?;
+                let n = self.db().delete_events(&f).map_err(err)?;
+                self.bus.publish(bus::TOPIC_EVENTS, Value::Null);
+                Ok(json!({"deleted": n}))
+            }
+            "events.export" => {
+                // {path, source?, query params}: every matching row (no
+                // limit) of "events" or an aggregate, as CSV
+                let path = PathBuf::from(arg_str(&args, "path")?);
+                let source = args
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("events")
+                    .to_string();
+                if source != "events" && !db::AGGREGATES.iter().any(|(n, _)| *n == source) {
+                    return Err(format!("unknown source {source}"));
+                }
+                let mut f: Filter = serde_json::from_value(args.clone()).map_err(err)?;
+                self.match_user_names(&source, &mut f);
+                let asn = if source == "addresses" { self.asn_db() } else { None };
+                let local_users = source == "users" && self.local_users(&f);
+                let db = self.db();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let user = |uid: &str| {
+                            let name = uid.parse().map(crate::users::name).unwrap_or_default();
+                            if name == uid {
+                                String::new()
+                            } else {
+                                name
+                            }
+                        };
+                        let network = |ip: &str| asn.as_ref().and_then(|a| a.name(ip)).unwrap_or_default();
+                        let extra: Option<db::ExtraColumn> = if local_users {
+                            Some(("user", &user))
+                        } else if source == "addresses" {
+                            Some(("network", &network))
+                        } else {
+                            None
+                        };
+                        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(err)?);
+                        let rows = db.export_csv(&source, &f, &mut out, extra).map_err(err)?;
+                        std::io::Write::flush(&mut out).map_err(err)?;
+                        Ok(json!({"rows": rows, "path": path}))
+                    })
+                    .await
+                    .map_err(err)?
+                }))
+            }
+            "state.get" => Ok(self.ui_state.get()),
+            "state.set" => {
+                // {key, value}: remembered for the next visit and run (null forgets)
+                let key = arg_str(&args, "key")?;
+                self.ui_state
+                    .set(key, args.get("value").cloned().unwrap_or(Value::Null))
+                    .map(|_| Value::Null)
+                    .map_err(err)
+            }
             "alerts.clear" => self
                 .db()
                 .clear("alerts")
@@ -1030,7 +1144,13 @@ impl Core {
                     process_id: num("pid"),
                     process_path: text("process"),
                     process_cwd: text("process_cwd"),
-                    process_args: cmdline.split(' ').filter(|a| !a.is_empty()).map(String::from).collect(),
+                    // the stored command line as is: the daemons match
+                    // process.command against the arguments joined by spaces
+                    process_args: if cmdline.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![cmdline.clone()]
+                    },
                     ..Default::default()
                 };
                 let mut ans: Answer = serde_json::from_value(args.clone()).map_err(err)?;
