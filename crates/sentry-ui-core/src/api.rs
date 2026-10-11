@@ -22,6 +22,8 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const TASK_STOP_WAIT: Duration = Duration::from_secs(3);
 /// How long a stopped server may wait for its connections to close.
 const SERVER_GRACE: Duration = Duration::from_millis(300);
+/// How often a server that could not listen tries again.
+const SERVER_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ServerState {
@@ -45,9 +47,19 @@ pub struct Core {
     tokens: AtomicU64,
     seen_events: Mutex<std::collections::HashMap<String, std::collections::HashSet<i64>>>,
     version_warned: std::sync::atomic::AtomicBool,
+    /// Address given on the command line: used instead of the settings'
+    /// one, and never saved.
+    address_override: RwLock<Option<String>>,
+    /// The database file in use ("" in memory) and why the configured one
+    /// could not be opened.
+    db_state: RwLock<(String, String)>,
 }
 
 type CallResult = Result<Value, String>;
+
+/// Bus topic: the server can't listen (`{address, error}`), published when
+/// the error changes (it retries meanwhile).
+pub const TOPIC_SERVER_ERROR: &str = "server-error";
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
@@ -62,10 +74,14 @@ fn err(e: impl std::fmt::Display) -> String {
 impl Core {
     /// Creates the core; `start()` launches the gRPC server.
     pub fn new(settings: Settings, settings_path: PathBuf, rt: tokio::runtime::Handle) -> anyhow::Result<Arc<Core>> {
-        let db = Db::open(&settings.db.file).or_else(|e| {
-            eprintln!("unable to open database {}: {e}; using memory", settings.db.file);
-            Db::open("")
-        })?;
+        let (db, db_state) = match Db::open(&settings.db.file) {
+            Ok(db) => (db, (settings.db.file.clone(), String::new())),
+            Err(e) => {
+                let msg = format!("unable to open the database {}: {e}", settings.db.file);
+                eprintln!("{msg}; using memory");
+                (Db::open("")?, (String::new(), msg))
+            }
+        };
         let settings = Arc::new(RwLock::new(settings));
         let bus = Bus::new();
         let nodes = Nodes::new(bus.clone());
@@ -83,7 +99,23 @@ impl Core {
             tokens: AtomicU64::new(1),
             seen_events: Mutex::new(Default::default()),
             version_warned: Default::default(),
+            address_override: RwLock::new(None),
+            db_state: RwLock::new(db_state),
         }))
+    }
+
+    /// Listens on `addr` instead of the configured address (e.g. from
+    /// `--socket`), without saving it. Call before `start()`.
+    pub fn set_address_override(&self, addr: Option<String>) {
+        *self.address_override.write() = addr.filter(|a| !a.trim().is_empty());
+    }
+
+    /// The address the server listens on: the override, or the settings'.
+    pub fn listen_address(&self) -> String {
+        let addr = self.address_override.read().clone();
+        addr.unwrap_or_else(|| self.settings.read().server.address.clone())
+            .trim()
+            .to_string()
     }
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {
@@ -135,8 +167,12 @@ impl Core {
         });
     }
 
+    /// (Re)starts the gRPC server. When it can't listen, the error is
+    /// reported (status `error`, a "server-error" event when it changes)
+    /// and the server tries again every few seconds, e.g. until another
+    /// GUI holding the socket quits.
     fn start_server(self: &Arc<Self>) {
-        let (tx, rx) = oneshot::channel::<()>();
+        let (tx, mut rx) = oneshot::channel::<()>();
         let mut slot = self.server_stop.lock();
         let previous = slot.take();
         let core = self.clone();
@@ -147,32 +183,45 @@ impl Core {
                 let _ = task.await;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let addr = core.settings.read().server.address.clone();
-            let (graceful_tx, graceful_rx) = oneshot::channel::<()>();
-            let serve = crate::server::serve(core.clone(), async {
-                let _ = graceful_rx.await;
-            });
-            tokio::pin!(serve);
-            let res = tokio::select! {
-                res = &mut serve => res,
-                _ = rx => {
-                    // A graceful shutdown waits for the daemons' streams to
-                    // end, which they don't: bound it, then drop the server
-                    // (and its listener). Open connections finish on their own.
-                    let _ = graceful_tx.send(());
-                    tokio::time::timeout(SERVER_GRACE, &mut serve).await.unwrap_or(Ok(()))
-                }
-            };
-            if let Err(e) = res {
+            let mut last_error = String::new();
+            loop {
+                let addr = core.listen_address();
+                let (graceful_tx, graceful_rx) = oneshot::channel::<()>();
+                let serve = crate::server::serve(core.clone(), async {
+                    let _ = graceful_rx.await;
+                });
+                tokio::pin!(serve);
+                let res = tokio::select! {
+                    res = &mut serve => res,
+                    _ = &mut rx => {
+                        // A graceful shutdown waits for the daemons' streams
+                        // to end, which they don't: bound it, then drop the
+                        // server (and its listener). Open connections finish
+                        // on their own.
+                        let _ = graceful_tx.send(());
+                        let _ = tokio::time::timeout(SERVER_GRACE, &mut serve).await;
+                        return;
+                    }
+                };
+                let Err(e) = res else { return };
                 let msg = format!("unable to listen on {addr}: {e}");
-                eprintln!("{msg}");
                 {
                     let mut s = core.server.write();
-                    s.address = addr;
+                    s.address = addr.clone();
                     s.listening = false;
-                    s.error = msg;
+                    s.error = msg.clone();
                 }
-                core.bus.publish(bus::TOPIC_STATUS, json!({"listening": false}));
+                if msg != last_error {
+                    eprintln!("{msg}");
+                    core.bus.publish(bus::TOPIC_STATUS, json!({"listening": false}));
+                    core.bus
+                        .publish(TOPIC_SERVER_ERROR, json!({"address": addr, "error": msg}));
+                    last_error = msg;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(SERVER_RETRY) => {}
+                    _ = &mut rx => return,
+                }
             }
         });
         *slot = Some((tx, task));
@@ -443,10 +492,13 @@ impl Core {
                 let nodes = self.nodes.list();
                 let sum =
                     |f: fn(&pb::Statistics) -> u64| nodes.iter().filter_map(|n| n.stats.as_ref()).map(f).sum::<u64>();
+                let (db_file, db_error) = self.db_state.read().clone();
                 Ok(json!({
                     "address": s.address,
                     "listening": s.listening,
                     "error": s.error,
+                    "dbFile": db_file,
+                    "dbError": db_error,
                     "nodes": nodes.len(),
                     "onlineNodes": nodes.iter().filter(|n| n.online).count(),
                     "pendingPrompts": self.prompts.pending(),
@@ -463,14 +515,30 @@ impl Core {
             "settings.set" => {
                 let new: Settings = serde_json::from_value(args).map_err(err)?;
                 let old = self.settings.read().clone();
+                // Open a new database first: if it fails, nothing changes.
+                // (Also retried when the configured one could not be opened.)
+                let new_db = if new.db.file != old.db.file || !self.db_state.read().1.is_empty() {
+                    let db = Db::open(&new.db.file)
+                        .map_err(|e| format!("unable to open the database {}: {e}", new.db.file))?;
+                    Some(db)
+                } else {
+                    None
+                };
                 new.save(&self.settings_path).map_err(err)?;
                 *self.settings.write() = new.clone();
-                if new.db.file != old.db.file {
-                    let db = Db::open(&new.db.file).map_err(err)?;
+                if let Some(db) = new_db {
                     *self.db.write() = Arc::new(db);
+                    *self.db_state.write() = (new.db.file.clone(), String::new());
                     self.bus.publish(bus::TOPIC_EVENTS, Value::Null);
+                    self.bus.publish(bus::TOPIC_ALERTS, Value::Null);
                 }
-                if new.server != old.server {
+                // The node timeout is read live; with an address override,
+                // the configured address is not used.
+                let (mut a, b) = (new.server.clone(), &old.server);
+                if self.address_override.read().is_some() {
+                    a.address = b.address.clone();
+                }
+                if a.listener_changed(b) {
                     if let Some(me) = self.me.upgrade() {
                         me.start_server();
                     }
@@ -650,11 +718,29 @@ impl Core {
                 for a in &nodes {
                     self.nodes.update(a, |n| n.firewall_running = enable);
                 }
-                {
+                // Like upstream, only a pause of every node is remembered
+                // (tray, Events page), not a single node's switch.
+                let online: Vec<String> = self
+                    .nodes
+                    .list()
+                    .into_iter()
+                    .filter(|n| n.online)
+                    .map(|n| n.addr)
+                    .collect();
+                let global = args.get("all").and_then(Value::as_bool).unwrap_or(false)
+                    || (!online.is_empty() && online.iter().all(|a| nodes.contains(a)));
+                if global {
                     let mut s = self.settings.write();
-                    if s.ui.persist_interception {
+                    if s.ui.persist_interception && s.ui.interception_enabled != enable {
                         s.ui.interception_enabled = enable;
-                        let _ = s.save(&self.settings_path);
+                        if let Err(e) = s.save(&self.settings_path) {
+                            self.bus.publish(
+                                "warning",
+                                json!({"title": "Settings not saved", "body": format!(
+                                    "The interception state could not be saved to {}: {e}",
+                                    self.settings_path.display())}),
+                            );
+                        }
                     }
                 }
                 self.bus.publish(bus::TOPIC_NODES, Value::Null);
@@ -982,6 +1068,11 @@ impl Core {
     }
 }
 
+/// Longest unix socket path (`sun_path` holds 108 bytes with the NUL).
+const MAX_SOCKET_PATH: usize = 107;
+/// Message size limits offered for `server.maxMessageMiB`.
+const MESSAGE_SIZES: [u32; 4] = [4, 8, 16, 32];
+
 /// Checks settings before they are applied. Returns `settings` (completed
 /// with the defaults: `{}` gives the default settings), `errors` and
 /// `warnings` (messages keyed by field, e.g. "server.address") and
@@ -1002,27 +1093,51 @@ fn validate_settings(s: &Settings) -> Value {
     };
 
     let mut unix = false;
-    match crate::server::parse_address(s.server.address.trim()) {
+    let listen = crate::server::parse_address(s.server.address.trim());
+    match &listen {
         Ok(crate::server::Listen::Unix(path)) => {
+            use std::os::unix::fs::FileTypeExt;
             unix = true;
-            let p = Path::new(&path);
-            match p.parent() {
-                _ if !p.is_absolute() => {
-                    error("server.address", "the socket path must be absolute".into());
+            let p = Path::new(path);
+            if !p.is_absolute() {
+                error("server.address", "the socket path must be absolute".into());
+            } else if path.len() > MAX_SOCKET_PATH {
+                error(
+                    "server.address",
+                    format!(
+                        "the socket path is too long ({} bytes, {MAX_SOCKET_PATH} at most)",
+                        path.len()
+                    ),
+                );
+            } else if let Some(dir) = p.parent().filter(|d| !d.is_dir()) {
+                error("server.address", format!("directory {} does not exist", dir.display()));
+            } else if let Ok(m) = std::fs::symlink_metadata(p) {
+                if m.is_dir() {
+                    error("server.address", "this is a directory".into());
+                } else if !m.file_type().is_socket() {
+                    error(
+                        "server.address",
+                        "a file with this name already exists (it is not a socket)".into(),
+                    );
                 }
-                Some(dir) if !dir.is_dir() => {
-                    error("server.address", format!("directory {} does not exist", dir.display()));
-                }
-                _ => {}
             }
         }
         Ok(crate::server::Listen::Abstract(name)) => {
             unix = true;
             if name.is_empty() {
                 error("server.address", "the socket name is empty".into());
+            } else if name.len() > MAX_SOCKET_PATH - 1 {
+                error(
+                    "server.address",
+                    format!(
+                        "the socket name is too long ({} bytes, {} at most)",
+                        name.len(),
+                        MAX_SOCKET_PATH - 1
+                    ),
+                );
             }
         }
-        Ok(crate::server::Listen::Tcp(_)) => {}
+        Ok(crate::server::Listen::Tcp(_) | crate::server::Listen::Host(_)) => {}
         Err(e) => {
             error("server.address", e.to_string());
         }
@@ -1030,13 +1145,14 @@ fn validate_settings(s: &Settings) -> Value {
     let mutual = s.server.auth_type == "tls-mutual";
     match s.server.auth_type.as_str() {
         "" | "simple" => {}
-        "tls-simple" | "tls-mutual" if unix => {
-            warnings.insert(
-                "server.authType".into(),
-                "TLS only applies to TCP addresses: unix sockets are not encrypted".into(),
-            );
-        }
         "tls-simple" | "tls-mutual" => {
+            // TLS applies to unix sockets too, as upstream.
+            if unix {
+                warnings.insert(
+                    "server.authType".into(),
+                    "Daemons must use the same encryption on this socket, or they cannot connect.".into(),
+                );
+            }
             let files = [
                 ("server.serverCert", &s.server.server_cert, true, false),
                 ("server.serverKey", &s.server.server_key, true, true),
@@ -1078,10 +1194,30 @@ fn validate_settings(s: &Settings) -> Value {
             error("server.authType", format!("unknown authentication type \"{other}\""));
         }
     }
+    // Other computers can connect: only Mutual TLS authenticates them.
+    if listen.as_ref().is_ok_and(|l| !crate::server::is_loopback(l)) && !mutual {
+        let text = if s.server.auth_type == "tls-simple" {
+            "Any computer that can reach this address can connect as a daemon. Use Mutual TLS to authenticate daemons."
+        } else {
+            "Any computer that can reach this address can connect as a daemon, unencrypted. Use Mutual TLS to authenticate daemons."
+        };
+        warnings.entry("server.authType").or_insert(text.into());
+    }
+    if !MESSAGE_SIZES.contains(&s.server.max_message_mib) {
+        error(
+            "server.maxMessageMiB",
+            format!("invalid size {} MiB: choose 4, 8, 16 or 32", s.server.max_message_mib),
+        );
+    }
 
     let db = s.db.file.trim();
     if !db.is_empty() {
         let p = Path::new(db);
+        let writable = |p: &Path| {
+            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+                // SAFETY: a valid C string; access() only reads it.
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+        };
         match p.parent() {
             _ if !p.is_absolute() => {
                 error("db.file", "the database path must be absolute".into());
@@ -1090,9 +1226,48 @@ fn validate_settings(s: &Settings) -> Value {
                 error("db.file", "this is a directory".into());
             }
             Some(dir) if !dir.is_dir() => {
-                error("db.file", format!("directory {} does not exist", dir.display()));
+                // Created when applied (private), if possible.
+                match dir.ancestors().find(|a| a.exists()) {
+                    Some(a) if !a.is_dir() => {
+                        error("db.file", format!("{} is not a directory", a.display()));
+                    }
+                    Some(a) if !writable(a) => {
+                        error("db.file", format!("directory {} is not writable", a.display()));
+                    }
+                    _ => {
+                        warnings.insert(
+                            "db.file".into(),
+                            format!("directory {} does not exist: it will be created", dir.display()).into(),
+                        );
+                    }
+                }
             }
-            _ => {}
+            Some(dir) => match std::fs::metadata(p) {
+                Ok(m) if !m.is_file() => {
+                    error("db.file", "not a file".into());
+                }
+                Ok(m) => {
+                    let mut header = [0u8; 16];
+                    let read = std::fs::File::open(p).and_then(|mut f| {
+                        use std::io::Read;
+                        f.read_exact(&mut header)
+                    });
+                    if m.len() > 0 && (read.is_err() || &header != b"SQLite format 3\0") {
+                        error("db.file", "this file is not a SQLite database".into());
+                    } else if !writable(p) || !writable(dir) {
+                        error("db.file", "permission denied".into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !writable(dir) {
+                        error("db.file", format!("directory {} is not writable", dir.display()));
+                    }
+                }
+                Err(e) => {
+                    error("db.file", io_text(e));
+                }
+            },
+            None => {}
         }
     }
 

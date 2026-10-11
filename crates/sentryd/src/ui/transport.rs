@@ -68,7 +68,17 @@ pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel
             Ok(ep.connect().await?)
         }
         addr => {
-            let ep = Endpoint::from_static("http://[::]:50051").connect_timeout(Duration::from_secs(3));
+            // TLS applies to local sockets too (as OpenSnitch): the server
+            // certificate must be valid for "localhost".
+            let mut ep = Endpoint::from_static(if tls.is_some() {
+                "https://localhost"
+            } else {
+                "http://[::]:50051"
+            })
+            .connect_timeout(Duration::from_secs(3));
+            if let Some(tls) = tls {
+                ep = ep.tls_config(tls)?;
+            }
             let ch = ep
                 .connect_with_connector(tower::service_fn(move |_: Uri| {
                     let addr = match &addr {

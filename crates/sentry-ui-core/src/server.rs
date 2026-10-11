@@ -8,6 +8,7 @@ use sentry_proto::protocol::ui_server::{Ui, UiServer};
 use serde_json::json;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
@@ -62,7 +63,18 @@ impl Ui for Service {
             while let Some(msg) = incoming.next().await {
                 match msg {
                     Ok(reply) => core.nodes.on_reply(&addr, reply),
-                    Err(_) => break,
+                    Err(e) => {
+                        eprintln!("notifications stream of {addr}: {e}");
+                        if e.code() == tonic::Code::OutOfRange {
+                            core.bus.publish(
+                                "warning",
+                                json!({"title": "Message too large", "body": format!(
+                                    "{addr} sent a message larger than the limit and was disconnected. \
+                                     Raise the largest message size in Settings, Server. ({})", e.message())}),
+                            );
+                        }
+                        break;
+                    }
                 }
             }
             // Only forget the stream if it wasn't replaced by a newer one.
@@ -87,25 +99,62 @@ pub enum Listen {
     Unix(String),
     Abstract(String),
     Tcp(std::net::SocketAddr),
+    /// `host:port` with a host name, resolved when the server starts.
+    Host(String),
+}
+
+/// A DNS host name (labels of letters, digits and dashes), not an IPv4
+/// address that failed to parse.
+fn is_host_name(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && !h.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 pub fn parse_address(addr: &str) -> anyhow::Result<Listen> {
-    if let Some(p) = addr.strip_prefix("unix-abstract:") {
+    let a = addr.trim();
+    if let Some(p) = a.strip_prefix("unix-abstract:") {
         return Ok(Listen::Abstract(p.to_string()));
     }
-    if let Some(p) = addr.strip_prefix("unix://").or_else(|| addr.strip_prefix("unix:")) {
+    // Upstream's spelling of an abstract socket (rewritten by its GUI).
+    if let Some(p) = a.strip_prefix("unix:@") {
+        return Ok(Listen::Abstract(p.to_string()));
+    }
+    if let Some(p) = a.strip_prefix("unix://").or_else(|| a.strip_prefix("unix:")) {
         return Ok(Listen::Unix(p.to_string()));
     }
-    let a = addr.trim();
     let a = if a.starts_with(':') {
         format!("0.0.0.0{a}")
     } else {
         a.to_string()
     };
-    Ok(Listen::Tcp(
-        a.parse()
-            .map_err(|e| anyhow::anyhow!("invalid server address {addr}: {e}"))?,
-    ))
+    if let Ok(sa) = a.parse() {
+        return Ok(Listen::Tcp(sa));
+    }
+    match a.rsplit_once(':') {
+        Some((host, port)) if is_host_name(host) && port.parse::<u16>().is_ok() => Ok(Listen::Host(a)),
+        _ => anyhow::bail!(
+            "invalid server address {addr}: use unix:///path, unix-abstract:name, IP:port (e.g. 127.0.0.1:50051) or host:port"
+        ),
+    }
+}
+
+/// Whether a TCP address only accepts connections from this computer.
+pub fn is_loopback(l: &Listen) -> bool {
+    match l {
+        Listen::Tcp(sa) => sa.ip().is_loopback(),
+        Listen::Host(hp) => hp
+            .rsplit_once(':')
+            .is_some_and(|(h, _)| h.eq_ignore_ascii_case("localhost")),
+        Listen::Unix(_) | Listen::Abstract(_) => true,
+    }
 }
 
 fn tls_config(core: &Core) -> anyhow::Result<Option<ServerTlsConfig>> {
@@ -113,13 +162,104 @@ fn tls_config(core: &Core) -> anyhow::Result<Option<ServerTlsConfig>> {
     if s.auth_type.is_empty() || s.auth_type == "simple" {
         return Ok(None);
     }
-    let cert = std::fs::read(&s.server_cert)?;
-    let key = std::fs::read(&s.server_key)?;
+    let read = |what: &str, p: &str| {
+        if p.trim().is_empty() {
+            anyhow::bail!("no {what} set for TLS");
+        }
+        std::fs::read(p.trim()).map_err(|e| anyhow::anyhow!("{what} {p}: {e}"))
+    };
+    let cert = read("server certificate", &s.server_cert)?;
+    let key = read("server key", &s.server_key)?;
     let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
     if s.auth_type == "tls-mutual" {
-        tls = tls.client_ca_root(Certificate::from_pem(std::fs::read(&s.ca_cert)?));
+        tls = tls.client_ca_root(Certificate::from_pem(read("CA certificate", &s.ca_cert)?));
     }
     Ok(Some(tls))
+}
+
+/// Accepts unix connections only from root (daemons) and from this user:
+/// a socket has no other protection against local users posing as the
+/// local daemon (abstract sockets have no permissions at all).
+fn trusted_peers(
+    listener: tokio::net::UnixListener,
+    addr: String,
+) -> impl Stream<Item = std::io::Result<tokio::net::UnixStream>> {
+    // SAFETY: getuid() cannot fail.
+    let me = unsafe { libc::getuid() };
+    tokio_stream::wrappers::UnixListenerStream::new(listener).filter(move |conn| match conn {
+        Ok(stream) => match stream.peer_cred() {
+            Ok(cred) if cred.uid() == 0 || cred.uid() == me => true,
+            Ok(cred) => {
+                eprintln!(
+                    "{addr}: refused a connection from uid {} (only root and uid {me} may connect)",
+                    cred.uid()
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("{addr}: refused a connection with unknown credentials: {e}");
+                false
+            }
+        },
+        Err(_) => true,
+    })
+}
+
+/// While the server runs: removes its socket file and reports it stopped
+/// when dropped, also when the server future itself is dropped (after the
+/// restart grace period, or at exit with daemons connected).
+struct Listening {
+    core: Arc<Core>,
+    addr: String,
+    /// The socket file and its (device, inode), removed only if unchanged.
+    socket: Option<(String, (u64, u64))>,
+}
+
+impl Listening {
+    fn new(core: &Arc<Core>, addr: &str, socket: Option<&str>) -> Listening {
+        use std::os::unix::fs::MetadataExt;
+        let socket = socket.and_then(|p| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            Some((p.to_string(), (m.dev(), m.ino())))
+        });
+        core.set_listening(addr, true);
+        Listening {
+            core: core.clone(),
+            addr: addr.to_string(),
+            socket,
+        }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Some((path, id)) = &self.socket {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == *id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.core.set_listening(&self.addr, false);
+    }
+}
+
+/// Prepares a unix socket path: removes a stale socket, refuses to steal a
+/// live one or to delete anything that isn't a socket.
+fn clear_socket_path(path: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => anyhow::bail!("{path} is in use: is another GUI already running?"),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                anyhow::bail!("{path} belongs to another user: is another user running a GUI?")
+            }
+            // A stale socket from a previous run.
+            Err(_) => std::fs::remove_file(path).map_err(|e| anyhow::anyhow!("unable to remove {path}: {e}")),
+        },
+        Ok(_) => anyhow::bail!("{path} exists and is not a socket"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::anyhow!("{path}: {e}")),
+    }
 }
 
 /// Serves the UI service until `shutdown` resolves.
@@ -127,32 +267,34 @@ pub async fn serve(
     core: Arc<Core>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let addr = core.settings.read().server.address.clone();
+    let addr = core.listen_address();
+    let max_message = (core.settings.read().server.max_message_mib.clamp(1, 1024) as usize) << 20;
     let svc = UiServer::new(Service { core: core.clone() })
+        .max_decoding_message_size(max_message)
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
-    let mut builder = Server::builder();
+    // Like upstream: ping idle daemons every 5s, drop them after 20s
+    // without an answer (a vanished remote daemon is shown offline).
+    let mut builder = Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(5)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(20)));
+    // Upstream serves TLS on any address, unix sockets included.
+    if let Some(tls) = tls_config(&core)? {
+        builder = builder.tls_config(tls)?;
+    }
+    let router = builder.add_service(svc);
     match parse_address(&addr)? {
         Listen::Unix(path) => {
-            if std::path::Path::new(&path).exists() {
-                // A stale socket from a previous run; refuse to steal a live one.
-                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-                    anyhow::bail!("{path} is in use: is another GUI already running?");
-                }
-                std::fs::remove_file(&path)?;
-            }
-            let listener = tokio::net::UnixListener::bind(&path)?;
             use std::os::unix::fs::PermissionsExt;
-            // Daemons run as root; the socket is owned by the GUI user.
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
-            core.set_listening(&addr, true);
-            let res = builder
-                .add_service(svc)
-                .serve_with_incoming_shutdown(tokio_stream::wrappers::UnixListenerStream::new(listener), shutdown)
-                .await;
-            let _ = std::fs::remove_file(&path);
-            core.set_listening(&addr, false);
-            res?;
+            clear_socket_path(&path)?;
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let _listening = Listening::new(&core, &addr, Some(&path));
+            // Only this user may connect. Daemons run as root, which
+            // bypasses the mode; peers are also checked on each connection.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            router
+                .serve_with_incoming_shutdown(trusted_peers(listener, addr.clone()), shutdown)
+                .await?;
         }
         Listen::Abstract(name) => {
             use std::os::linux::net::SocketAddrExt;
@@ -160,26 +302,24 @@ pub async fn serve(
             let std_listener = std::os::unix::net::UnixListener::bind_addr(&sa)?;
             std_listener.set_nonblocking(true)?;
             let listener = tokio::net::UnixListener::from_std(std_listener)?;
-            core.set_listening(&addr, true);
-            let res = builder
-                .add_service(svc)
-                .serve_with_incoming_shutdown(tokio_stream::wrappers::UnixListenerStream::new(listener), shutdown)
-                .await;
-            core.set_listening(&addr, false);
-            res?;
+            let _listening = Listening::new(&core, &addr, None);
+            router
+                .serve_with_incoming_shutdown(trusted_peers(listener, addr.clone()), shutdown)
+                .await?;
         }
         Listen::Tcp(sa) => {
-            if let Some(tls) = tls_config(&core)? {
-                builder = builder.tls_config(tls)?;
-            }
             let listener = tokio::net::TcpListener::bind(sa).await?;
-            core.set_listening(&addr, true);
-            let res = builder
-                .add_service(svc)
+            let _listening = Listening::new(&core, &addr, None);
+            router
                 .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), shutdown)
-                .await;
-            core.set_listening(&addr, false);
-            res?;
+                .await?;
+        }
+        Listen::Host(host_port) => {
+            let listener = tokio::net::TcpListener::bind(host_port.as_str()).await?;
+            let _listening = Listening::new(&core, &addr, None);
+            router
+                .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), shutdown)
+                .await?;
         }
     }
     Ok(())
@@ -197,5 +337,52 @@ mod tests {
         assert!(matches!(parse_address("[::]:50051").unwrap(), Listen::Tcp(_)));
         assert!(matches!(parse_address(":50051").unwrap(), Listen::Tcp(a) if a.port() == 50051));
         assert!(parse_address("nonsense").is_err());
+        // upstream's abstract socket spelling, host names
+        assert!(matches!(parse_address("unix:@osui").unwrap(), Listen::Abstract(p) if p == "osui"));
+        assert!(matches!(parse_address(" localhost:50051").unwrap(), Listen::Host(h) if h == "localhost:50051"));
+        assert!(matches!(
+            parse_address("gui.example.org:50051").unwrap(),
+            Listen::Host(_)
+        ));
+        for bad in [
+            "localhost",
+            "localhost:port",
+            "1.2.3:50051",
+            "-bad-:1",
+            "::1:50051",
+            "host:99999",
+        ] {
+            assert!(parse_address(bad).is_err(), "{bad}");
+        }
+        assert!(is_loopback(&parse_address("127.0.0.1:1").unwrap()));
+        assert!(is_loopback(&parse_address("[::1]:1").unwrap()));
+        assert!(is_loopback(&parse_address("LocalHost:1").unwrap()));
+        assert!(!is_loopback(&parse_address("[::]:1").unwrap()));
+        assert!(!is_loopback(&parse_address("gui.lan:1").unwrap()));
+    }
+
+    #[test]
+    fn socket_paths() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file or a directory is never deleted.
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "keep me").unwrap();
+        let e = clear_socket_path(file.to_str().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("not a socket"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+        assert!(clear_socket_path(dir.path().to_str().unwrap()).is_err());
+        // A live socket is kept, a stale one removed.
+        let sock = dir.path().join("s.sock");
+        let live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(clear_socket_path(sock.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("in use"));
+        drop(live);
+        assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+        clear_socket_path(sock.to_str().unwrap()).unwrap();
+        assert!(!sock.exists());
+        clear_socket_path(sock.to_str().unwrap()).unwrap();
     }
 }

@@ -105,15 +105,34 @@ const CONN_COLUMNS: &[&str] = &[
     "dst_port",
 ];
 
+/// Creates the database file (and missing directories) readable by this
+/// user only: command lines can hold secrets. SQLite gives its -wal and
+/// -shm files the database file's mode.
+fn private_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    let mode = f.metadata()?.permissions().mode();
+    if mode & 0o077 != 0 {
+        // Not fatal: the file may belong to someone else.
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode & 0o700));
+    }
+    Ok(())
+}
+
 impl Db {
     /// Opens the database; an empty path means in-memory.
     pub fn open(path: &str) -> anyhow::Result<Db> {
         let conn = if path.is_empty() {
             Connection::open_in_memory()?
         } else {
-            if let Some(dir) = std::path::Path::new(path).parent() {
-                std::fs::create_dir_all(dir)?;
-            }
+            private_file(std::path::Path::new(path))?;
             Connection::open(path)?
         };
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
@@ -454,5 +473,28 @@ mod tests {
         db.insert_events("n", &[ev("a", "p", "allow", 1, 1)]).unwrap();
         drop(db);
         assert_eq!(Db::open(p.to_str().unwrap()).unwrap().count("connections"), 1);
+    }
+
+    #[test]
+    fn database_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let file = dir.path().join("new/sub/events.db");
+        let db = Db::open(file.to_str().unwrap()).unwrap();
+        db.insert_events("unix:/local", &[ev("a.org", "/bin/a", "allow", 443, 1)])
+            .unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&dir.path().join("new")), 0o700);
+        assert_eq!(mode(&dir.path().join("new/sub")), 0o700);
+        let wal = dir.path().join("new/sub/events.db-wal");
+        assert!(!wal.exists() || mode(&wal) == 0o600);
+        drop(db);
+        // An existing world-readable file is restricted.
+        let old = dir.path().join("old.db");
+        std::fs::write(&old, "").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Db::open(old.to_str().unwrap()).unwrap();
+        assert_eq!(mode(&old), 0o600);
     }
 }

@@ -726,7 +726,8 @@ async fn server_restarts_with_a_daemon_connected() {
         .into_inner();
     wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
 
-    settings.server.node_timeout_secs = 30;
+    // (the node timeout alone doesn't restart it)
+    settings.server.max_message_mib = 32;
     core.call("settings.set", serde_json::to_value(&settings).unwrap())
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -771,7 +772,7 @@ async fn settings_validation() {
     );
 
     let mut s = Settings::default();
-    s.server.address = "localhost:50051".into();
+    s.server.address = "localhost".into();
     s.db.file = "events.db".into();
     s.prompt.default_target = "dst_host".into();
     s.ui.missed_prompt_template = "%conn.dstport% %conn.process% %node.hostname%".into();
@@ -790,10 +791,11 @@ async fn settings_validation() {
         .as_str()
         .unwrap()
         .contains("does not exist"));
-    assert!(r["errors"]["db.file"].as_str().unwrap().contains("does not exist"));
-    // TLS is ignored on unix sockets: a warning, no certificate checks.
+    // (created when applied)
+    assert!(r["warnings"]["db.file"].as_str().unwrap().contains("will be created"));
+    // TLS applies to unix sockets too: certificates are checked.
     assert!(r["warnings"]["server.authType"].is_string());
-    assert!(r["errors"].get("server.serverCert").is_none());
+    assert_eq!(r["errors"]["server.serverCert"], "required for TLS");
 
     let key = dir.path().join("server.key");
     std::fs::write(&key, "key").unwrap();
@@ -813,4 +815,403 @@ async fn settings_validation() {
     assert!(r["warnings"]["server.serverKey"].as_str().unwrap().contains("0600"));
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(validate(&s)["warnings"].get("server.serverKey").is_none());
+}
+
+/// Like `wait_for`, for slower conditions (e.g. a server retrying).
+async fn wait_secs<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..secs * 10 {
+        if let Some(v) = f() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Subscribes as the local daemon and opens the notifications stream.
+async fn local_daemon(
+    sock: std::path::PathBuf,
+) -> (
+    UiClient<Channel>,
+    mpsc::Sender<pb::NotificationReply>,
+    Streaming<pb::Notification>,
+) {
+    let mut client = connect(sock).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "testhost".into(),
+            config: "{}".into(),
+            is_firewall_running: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(pb::NotificationReply::default()).await.unwrap();
+    let stream = client
+        .notifications(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    (client, tx, stream)
+}
+
+use tonic::Streaming;
+
+/// The socket is private, an existing file at its path is never deleted,
+/// and a restarted server removes its old socket even with daemons
+/// connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_socket_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("a.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(
+        settings.clone(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    core.start();
+    let (_client, _tx, _stream) = local_daemon(sock.clone()).await;
+    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+
+    // Moving to another socket removes the old one, although the daemon's
+    // stream outlives the restart grace period.
+    let sock2 = dir.path().join("b.sock");
+    settings.server.address = format!("unix://{}", sock2.display());
+    core.call("settings.set", serde_json::to_value(&settings).unwrap())
+        .unwrap();
+    wait_for("new socket", || {
+        core.server_state().address.contains("b.sock").then_some(())
+    })
+    .await;
+    wait_for("listening", || core.server_state().listening.then_some(())).await;
+    assert!(!sock.exists());
+
+    // A regular file is reported, not deleted.
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "keep me").unwrap();
+    settings.server.address = format!("unix://{}", notes.display());
+    let check = core
+        .call("settings.validate", serde_json::to_value(&settings).unwrap())
+        .unwrap();
+    assert!(
+        check["errors"]["server.address"]
+            .as_str()
+            .unwrap()
+            .contains("not a socket"),
+        "{check}"
+    );
+    let mut bus = core.bus.subscribe();
+    core.call("settings.set", serde_json::to_value(&settings).unwrap())
+        .unwrap();
+    let ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.topic == "server-error" {
+            break ev;
+        }
+    };
+    assert!(
+        ev.payload["error"].as_str().unwrap().contains("not a socket"),
+        "{}",
+        ev.payload
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+    assert!(!sock2.exists());
+    let st = core.call("status", json!({})).unwrap();
+    assert_eq!(st["listening"], false);
+    assert!(st["error"].as_str().unwrap().contains("not a socket"));
+    core.stop();
+}
+
+/// A server that can't listen reports it once, and listens as soon as the
+/// address is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_retries_a_busy_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("busy.sock");
+    let other_gui = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    let mut bus = core.bus.subscribe();
+    core.start();
+    let ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.topic == "server-error" {
+            break ev;
+        }
+    };
+    assert!(
+        ev.payload["error"].as_str().unwrap().contains("in use"),
+        "{}",
+        ev.payload
+    );
+    assert!(!core.server_state().listening);
+    // The other GUI quits (leaving its socket file behind).
+    drop(other_gui);
+    wait_secs("listening again", 10, || core.server_state().listening.then_some(())).await;
+    assert!(core.server_state().error.is_empty());
+    let _ = connect(sock).await;
+    // Reported once while retrying.
+    let mut errors = 0;
+    while let Ok(ev) = bus.try_recv() {
+        errors += usize::from(ev.topic == "server-error");
+    }
+    assert_eq!(errors, 0);
+    core.stop();
+}
+
+/// --socket overrides the address without being saved, and only pausing
+/// every node is remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn address_override_and_remembered_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("override.sock");
+    let path = dir.path().join("s.json");
+    let mut settings = Settings::default();
+    settings.server.address = "unix:///nonexistent/configured.sock".into();
+    settings.ui.persist_interception = true;
+    let core: Arc<Core> = Core::new(settings.clone(), path.clone(), tokio::runtime::Handle::current()).unwrap();
+    core.set_address_override(Some(format!("unix://{}", sock.display())));
+    core.start();
+    let (_client, _tx, _stream) = local_daemon(sock.clone()).await;
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+    assert_eq!(
+        core.call("settings.get", json!({})).unwrap()["server"]["address"],
+        settings.server.address
+    );
+
+    // One node of several: not remembered.
+    core.call("node.interception", json!({"node": "ipv4:192.0.2.1", "enable": false}))
+        .unwrap();
+    assert!(!path.exists());
+    // Every node: remembered, with the configured address.
+    core.call("node.interception", json!({"node": "unix:/local", "enable": false}))
+        .unwrap();
+    let saved = Settings::load(&path).unwrap();
+    assert!(!saved.ui.interception_enabled);
+    assert_eq!(saved.server.address, settings.server.address);
+
+    // Changing the configured address doesn't move the server.
+    let mut s = saved.clone();
+    s.server.address = "unix:///nonexistent/other.sock".into();
+    core.call("settings.set", serde_json::to_value(&s).unwrap()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let st = core.server_state();
+    assert!(st.listening && st.address.contains("override.sock"), "{st:?}");
+    core.stop();
+}
+
+/// A database that can't be opened changes nothing; one that failed at
+/// startup is reported in the status, and Apply retries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_database_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, "not a database, just some text").unwrap();
+    let path = dir.path().join("s.json");
+    let mut settings = Settings::default();
+    settings.db.file = text.display().to_string();
+    let core: Arc<Core> = Core::new(settings.clone(), path.clone(), tokio::runtime::Handle::current()).unwrap();
+    let st = core.call("status", json!({})).unwrap();
+    assert_eq!(st["dbFile"], "");
+    assert!(st["dbError"].as_str().unwrap().contains("notes.txt"), "{st}");
+    let check = core
+        .call("settings.validate", serde_json::to_value(&settings).unwrap())
+        .unwrap();
+    assert_eq!(check["errors"]["db.file"], "this file is not a SQLite database");
+
+    // Applying it again fails without saving anything.
+    let mut s = settings.clone();
+    s.prompt.timeout_secs = 5;
+    assert!(core.call("settings.set", serde_json::to_value(&s).unwrap()).is_err());
+    assert!(!path.exists());
+    assert_eq!(
+        core.call("settings.get", json!({})).unwrap()["prompt"]["timeoutSecs"],
+        30
+    );
+
+    // A good file: saved, opened, private.
+    let good = dir.path().join("data/events.db");
+    s.db.file = good.display().to_string();
+    let check = core
+        .call("settings.validate", serde_json::to_value(&s).unwrap())
+        .unwrap();
+    assert!(check["errors"].get("db.file").is_none(), "{check}");
+    assert!(check["warnings"]["db.file"]
+        .as_str()
+        .unwrap()
+        .contains("will be created"));
+    core.call("settings.set", serde_json::to_value(&s).unwrap()).unwrap();
+    let st = core.call("status", json!({})).unwrap();
+    assert_eq!(
+        (st["dbFile"].as_str().unwrap(), st["dbError"].as_str().unwrap()),
+        (s.db.file.as_str(), "")
+    );
+    assert_eq!(Settings::load(&path).unwrap().db.file, s.db.file);
+    let check = core
+        .call("settings.validate", serde_json::to_value(&s).unwrap())
+        .unwrap();
+    assert!(check["errors"].get("db.file").is_none(), "{check}");
+}
+
+/// Upstream address forms, socket limits and network exposure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_address_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let core: Arc<Core> = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let validate = |f: &dyn Fn(&mut Settings)| {
+        let mut s = Settings::default();
+        f(&mut s);
+        core.call("settings.validate", serde_json::to_value(&s).unwrap())
+            .unwrap()
+    };
+    for ok in ["unix:@osui", "localhost:50051", "127.0.0.1:50051"] {
+        let r = validate(&|s| s.server.address = ok.into());
+        assert_eq!((&r["errors"], &r["warnings"]), (&json!({}), &json!({})), "{ok}");
+    }
+    let long = format!("unix://{}/{}.sock", dir.path().display(), "x".repeat(120));
+    let r = validate(&|s| s.server.address = long.clone());
+    assert!(r["errors"]["server.address"].as_str().unwrap().contains("too long"));
+    let r = validate(&|s| s.server.address = format!("unix://{}", dir.path().display()));
+    assert_eq!(r["errors"]["server.address"], "this is a directory");
+    let r = validate(&|s| s.server.address = "localhost".into());
+    assert!(r["errors"]["server.address"].as_str().unwrap().contains("host:port"));
+    // Every interface: unencrypted, or encrypted without client certificates.
+    let r = validate(&|s| s.server.address = "[::]:50051".into());
+    assert!(r["warnings"]["server.authType"]
+        .as_str()
+        .unwrap()
+        .contains("unencrypted"));
+    let r = validate(&|s| {
+        s.server.address = "gui.example.org:50051".into();
+        s.server.auth_type = "tls-simple".into();
+    });
+    assert!(r["warnings"]["server.authType"]
+        .as_str()
+        .unwrap()
+        .contains("Mutual TLS"));
+    let r = validate(&|s| s.server.max_message_mib = 12);
+    assert!(r["errors"]["server.maxMessageMiB"].is_string());
+}
+
+/// Host names are resolved when listening; a daemon message above the size
+/// limit drops its stream with a warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_names_and_message_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.server.address = "localhost:0".into();
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    wait_for("listening on localhost", || core.server_state().listening.then_some(())).await;
+    core.stop();
+
+    let sock = dir.path().join("big.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.server.max_message_mib = 4;
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    let mut bus = core.bus.subscribe();
+    core.start();
+    let (_client, tx, _stream) = local_daemon(sock.clone()).await;
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+    // 3 MiB is fine.
+    tx.send(pb::NotificationReply {
+        id: 1,
+        data: "x".repeat(3 << 20),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.nodes.is_connected("unix:/local"));
+    tx.send(pb::NotificationReply {
+        id: 2,
+        data: "x".repeat(5 << 20),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.topic == "warning" {
+            break ev;
+        }
+    };
+    assert_eq!(ev.payload["title"], "Message too large");
+    wait_for("disconnected", || {
+        (!core.nodes.is_connected("unix:/local")).then_some(())
+    })
+    .await;
+    core.stop();
+}
+
+/// TLS applies to unix sockets too (as OpenSnitch): daemons configured with
+/// it connect, plain ones don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_on_a_unix_socket() {
+    use tonic::transport::{Certificate, ClientTlsConfig};
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tls");
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("tls.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.server.auth_type = "tls-simple".into();
+    settings.server.server_cert = certs.join("server.pem").display().to_string();
+    settings.server.server_key = certs.join("server.key").display().to_string();
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    wait_for("listening", || core.server_state().listening.then_some(())).await;
+
+    let tls =
+        ClientTlsConfig::new().ca_certificate(Certificate::from_pem(std::fs::read(certs.join("ca.pem")).unwrap()));
+    let p = sock.clone();
+    let ch = Endpoint::from_static("https://localhost")
+        .tls_config(tls)
+        .unwrap()
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let p = p.clone();
+            async move { Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(p).await?)) }
+        }))
+        .await
+        .unwrap();
+    let reply = UiClient::new(ch)
+        .subscribe(pb::ClientConfig {
+            name: "tls-daemon".into(),
+            config: "{}".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(reply.is_ok(), "{reply:?}");
+    assert_eq!(core.nodes.get("unix:/local").unwrap().name, "tls-daemon");
+
+    let plain = connect(sock)
+        .await
+        .subscribe(pb::ClientConfig {
+            name: "plain".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(plain.is_err());
+    core.stop();
 }

@@ -19,6 +19,28 @@ pub struct ServerSettings {
     pub server_key: String,
     /// Seconds without ping before a node is shown offline.
     pub node_timeout_secs: u32,
+    /// Largest message accepted from daemons, in MiB (upstream offers 4, 8
+    /// and 16; netstat snapshots of busy hosts can exceed 4).
+    #[serde(rename = "maxMessageMiB")]
+    pub max_message_mib: u32,
+}
+
+impl ServerSettings {
+    /// Whether `other` needs a server restart: a different address, TLS
+    /// setup or message limit (not the node timeout, read live).
+    pub fn listener_changed(&self, other: &ServerSettings) -> bool {
+        let key = |s: &ServerSettings| {
+            (
+                s.address.trim().to_string(),
+                s.auth_type.clone(),
+                s.ca_cert.clone(),
+                s.server_cert.clone(),
+                s.server_key.clone(),
+                s.max_message_mib,
+            )
+        };
+        key(self) != key(other)
+    }
 }
 
 impl Default for ServerSettings {
@@ -30,6 +52,7 @@ impl Default for ServerSettings {
             server_cert: String::new(),
             server_key: String::new(),
             node_timeout_secs: 10,
+            max_message_mib: 16,
         }
     }
 }
@@ -204,5 +227,21 @@ mod tests {
         assert_eq!(partial.server.address, DEFAULT_ADDRESS);
         std::fs::write(&p, "{broken").unwrap();
         assert!(Settings::load(&p).is_err());
+    }
+
+    #[test]
+    fn listener_changes() {
+        let a = ServerSettings::default();
+        let mut b = a.clone();
+        b.node_timeout_secs = 30;
+        assert!(!a.listener_changed(&b));
+        b.address = format!(" {} ", a.address);
+        assert!(!a.listener_changed(&b));
+        b.max_message_mib = 32;
+        assert!(a.listener_changed(&b));
+        let mut c = a.clone();
+        c.auth_type = "tls-simple".into();
+        assert!(a.listener_changed(&c));
+        assert_eq!(serde_json::to_value(&a).unwrap()["maxMessageMiB"], 16);
     }
 }
