@@ -1,9 +1,1692 @@
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
+// The system firewall of a node (OpenSnitch's firewall dialog and rules
+// table): on/off, inbound and outbound policies, and the rules of every
+// chain. Every change edits the node's whole configuration (firewall.get)
+// and sends it back complete with firewall.save (RELOAD_FW_RULES).
 Kirigami.ScrollablePage {
+    id: page
+
+    /// --selftest: open the dialogs so that they get loaded.
     property bool selftest: false
-    title: "FirewallPage"
+
+    /// Known nodes [{addr, name, online, firewallType, config}]. Only
+    /// replaced when they change: the nodes model refreshes on every ping.
+    property var nodes: []
+    /// The node shown.
+    property string node: ""
+    readonly property var nodeInfo: page.nodes.find(n => n.addr === page.node) || null
+    readonly property bool multiNode: page.nodes.length > 1
+    readonly property var otherNodes: page.nodes.filter(n => n.online && n.addr !== page.node)
+
+    /// The node's firewall configuration (system-fw.json keys), or null.
+    property var fw: null
+    /// Chains of `fw`, for the dialog and the section headers:
+    /// [{key, group, chainIndex, Name, Table, Family, Type, Hook, Policy, count}].
+    property var chains: []
+    readonly property bool outdated: page.fw !== null && Number(page.fw.Version || 0) === 0
+    readonly property bool iptables: page.nodeInfo !== null && String(page.nodeInfo.firewallType).toLowerCase() === "iptables"
+    readonly property bool offline: page.nodeInfo !== null && !page.nodeInfo.online
+    /// Changes are not possible (outdated configuration, iptables, offline).
+    readonly property bool readOnly: page.fw === null || page.outdated || page.iptables || page.offline
+    readonly property bool fwEnabled: page.fw !== null && page.fw.Enabled === true
+    readonly property string inPolicy: page.policyOf(page.fw, "input", "filter")
+    readonly property string outPolicy: page.policyOf(page.fw, "output", "mangle")
+    readonly property int ruleCount: page.chains.reduce((n, c) => n + c.count, 0)
+
+    /// Requests in flight.
+    property int busy: 0
+    /// Enabled state and policies asked for, until the daemon answered.
+    property var pendingEnabled: null
+    property string pendingIn: ""
+    property string pendingOut: ""
+    /// The daemon's last error, and the rules it names (uuid -> true).
+    property string errorText: ""
+    property var errorUuids: ({})
+    /// Select this rule once the list shows it (uuid or key).
+    property string _focusKey: ""
+
+    /// Request callbacks may outlive the page.
+    property var _life: ({ alive: true })
+    Component.onDestruction: _life.alive = false
+
+    readonly property string helpUrl: "https://github.com/evilsocket/opensnitch/wiki/System-rules"
+    readonly property string upgradeHelpUrl: "https://github.com/evilsocket/opensnitch/wiki/System-rules#upgrading-from-previous-versions"
+
+    title: qsTr("Firewall")
+
+    actions: [
+        Kirigami.Action {
+            id: newRuleAction
+            text: qsTr("New Rule…")
+            icon.name: "list-add"
+            enabled: !page.readOnly
+            shortcut: StandardKey.New
+            onTriggered: page.newRule("")
+        },
+        Kirigami.Action {
+            text: qsTr("Allow Service")
+            icon.name: "dialog-ok-apply"
+            enabled: !page.readOnly
+            tooltip: qsTr("Accept the connections to a port")
+            Kirigami.Action {
+                text: qsTr("Inbound…")
+                tooltip: qsTr("Accept the connections other hosts make to a port of this one")
+                onTriggered: ruleDialog.openService(page.node, page.chains, true)
+            }
+            Kirigami.Action {
+                text: qsTr("Outbound…")
+                tooltip: qsTr("Accept the connections this host makes to a port")
+                onTriggered: ruleDialog.openService(page.node, page.chains, false)
+            }
+        },
+        Kirigami.Action {
+            text: qsTr("Help")
+            icon.name: "help-contents"
+            displayHint: Kirigami.DisplayHint.AlwaysHide
+            onTriggered: Qt.openUrlExternally(page.helpUrl)
+        }
+    ]
+
+    // the node, and messages about it: they stay above the list
+    header: ColumnLayout {
+        spacing: 0
+
+        QQC2.ToolBar {
+            Layout.fillWidth: true
+            visible: page.multiNode
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.Label {
+                    text: qsTr("Node:")
+                }
+                QQC2.ComboBox {
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    textRole: "text"
+                    valueRole: "value"
+                    model: page.nodes.map(n => ({ value: n.addr, text: page.nodeLabel(n.addr) }))
+                    currentIndex: page.nodes.findIndex(n => n.addr === page.node)
+                    onActivated: page.selectNode(currentValue)
+                    Accessible.name: qsTr("Node")
+                }
+                Item {
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: page.fw !== null && page.offline
+            type: Kirigami.MessageType.Information
+            text: qsTr("This node is offline: its firewall can be changed once it reconnects.")
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: page.fw !== null && page.outdated
+            type: Kirigami.MessageType.Warning
+            text: qsTr("The firewall configuration of this node is outdated: update it to the new format to configure it from here.")
+            actions: [
+                Kirigami.Action {
+                    text: qsTr("Learn More")
+                    icon.name: "help-contents"
+                    onTriggered: Qt.openUrlExternally(page.upgradeHelpUrl)
+                }
+            ]
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: page.iptables
+            type: Kirigami.MessageType.Warning
+            text: qsTr("This node's daemon uses iptables: configuring firewall rules from here needs nftables.")
+            actions: [
+                Kirigami.Action {
+                    text: qsTr("Switch to nftables…")
+                    icon.name: "configure"
+                    enabled: !page.offline
+                    onTriggered: migrateDialog.open()
+                }
+            ]
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: page.errorText.length > 0
+            type: Kirigami.MessageType.Error
+            showCloseButton: true
+            text: Object.keys(page.errorUuids).length > 0
+                ? qsTr("The daemon reported errors for the highlighted rules: %1").arg(page.errorText)
+                : qsTr("The daemon reported an error: %1").arg(page.errorText)
+            onVisibleChanged: {
+                // closed with its button (which breaks the binding)
+                if (!visible && page.visible && page.errorText.length > 0) {
+                    page.errorText = ""
+                    page.errorUuids = {}
+                    visible = Qt.binding(() => page.errorText.length > 0)
+                }
+            }
+        }
+    }
+
+    // ---- profiles -------------------------------------------------------------------
+
+    // OpenSnitch's policy profiles: the drop profiles add helper rules, with
+    // fixed UUIDs, so that applying them again changes nothing.
+    function profileRule(uuid, description, statement) {
+        return {
+            Table: "", Chain: "", UUID: uuid, Enabled: true, Position: "0", Description: description,
+            Parameters: "", Expressions: [{ Statement: statement }], Target: "accept", TargetParameters: ""
+        }
+    }
+    function profile(name, type, hook, policy, rules) {
+        return { Name: name, Table: "opensnitch", Family: "inet", Priority: "", Type: type, Hook: hook, Policy: policy, Rules: rules }
+    }
+    readonly property var profileAcceptInput: page.profile("accept-filter-input", "filter", "input", "accept", [])
+    readonly property var profileDropInput: page.profile("drop-filter-input", "filter", "input", "drop", [
+        page.profileRule("profile-drop-inbound-2d7e6fe4-c21d-11ec-99a6-3c970e298b0c",
+            "[profile-drop-inbound] allow localhost connections",
+            { Op: "", Name: "iifname", Values: [{ Key: "lo", Value: "" }] }),
+        page.profileRule("profile-drop-inbound-e1fc1a1c-c21c-11ec-9a2a-3c970e298b0c",
+            "[profile-drop-inbound] allow established,related connections",
+            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "related" }, { Key: "state", Value: "established" }] })
+    ])
+    readonly property var profileAcceptOutput: page.profile("accept-mangle-output", "mangle", "output", "accept", [])
+    readonly property var profileDropOutput: page.profile("drop-mangle-output", "mangle", "output", "drop", [
+        page.profileRule("profile-drop-outbound-e1fc1a1c-c21c-11ec-9a2a-3c970e298b0c",
+            "[profile-drop-outbound] allow established,related connections",
+            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "established,related" }] })
+    ])
+
+    // ---- configuration helpers ------------------------------------------------------
+
+    function lower(s) {
+        return String(s || "").toLowerCase()
+    }
+
+    function allChains(cfg) {
+        const out = []
+        const groups = cfg && cfg.SystemRules ? cfg.SystemRules : []
+        for (let g = 0; g < groups.length; g++) {
+            const chains = groups[g].Chains || []
+            for (let c = 0; c < chains.length; c++) {
+                if (!chains[c].Rules) {
+                    chains[c].Rules = []
+                }
+                out.push({ group: g, chainIndex: c, chain: chains[c] })
+            }
+        }
+        return out
+    }
+
+    /// Policy of the first inet chain with this hook and type ("" if none).
+    function policyOf(cfg, hook, type) {
+        const c = page.allChains(cfg).find(x => page.lower(x.chain.Hook) === hook && page.lower(x.chain.Type) === type
+            && page.lower(x.chain.Family) === "inet")
+        return c ? page.lower(c.chain.Policy) : ""
+    }
+
+    /// The chain a profile applies to (first match, case insensitive).
+    function profileChain(cfg, p) {
+        const c = page.allChains(cfg).find(x => page.lower(x.chain.Hook) === p.Hook && page.lower(x.chain.Type) === p.Type
+            && page.lower(x.chain.Family) === p.Family && page.lower(x.chain.Table) === p.Table)
+        return c ? c.chain : null
+    }
+
+    /// The chain with exactly the same identity as `like`.
+    function sameChain(cfg, like) {
+        const c = page.allChains(cfg).find(x => x.chain.Name === like.Name && x.chain.Hook === like.Hook
+            && x.chain.Table === like.Table && x.chain.Family === like.Family && x.chain.Type === like.Type)
+        return c ? c.chain : null
+    }
+
+    /// A rule without its UUID, to compare rules.
+    function ruleContent(r) {
+        return JSON.stringify([r.Table || "", r.Chain || "", r.Enabled === true, String(Number(r.Position) || 0),
+            r.Description || "", r.Parameters || "",
+            (r.Expressions || []).map(e => {
+                const s = e.Statement || {}
+                return [s.Op || "", s.Name || "", (s.Values || []).map(v => [v.Key || "", v.Value || ""])]
+            }),
+            r.Target || "", r.TargetParameters || ""])
+    }
+
+    /// Whether `chain` has `rule` already: same UUID, or same content.
+    function isDuplicated(chain, rule) {
+        const content = page.ruleContent(rule)
+        return chain.Rules.some(r => (rule.UUID && r.UUID === rule.UUID) || page.ruleContent(r) === content)
+    }
+
+    /// Sets the profile's policy on its chain and appends its rules.
+    function applyProfile(cfg, p) {
+        const chain = page.profileChain(cfg, p)
+        if (!chain) {
+            return false
+        }
+        chain.Policy = p.Policy
+        for (const r of p.Rules) {
+            if (!page.isDuplicated(chain, r)) {
+                chain.Rules.push(JSON.parse(JSON.stringify(r)))
+            }
+        }
+        return true
+    }
+
+    /// Removes the profile's rules (by UUID) from its chain.
+    function deleteProfile(cfg, p) {
+        const chain = page.profileChain(cfg, p)
+        if (chain) {
+            chain.Rules = chain.Rules.filter(r => !p.Rules.some(x => x.UUID === r.UUID))
+        }
+    }
+
+    /// A fresh copy of the node's configuration, to change.
+    function config(node) {
+        const cfg = node ? Api.call("firewall.get", { node: node }) : null
+        return cfg && typeof cfg === "object" ? cfg : null
+    }
+
+    /// {chain, index} of a rule ({uuid, group, chainIndex, ruleIndex}).
+    function ruleAt(cfg, ref) {
+        const chains = page.allChains(cfg)
+        if (ref.uuid) {
+            for (const c of chains) {
+                const i = c.chain.Rules.findIndex(r => r.UUID === ref.uuid)
+                if (i >= 0) {
+                    return { chain: c.chain, index: i }
+                }
+            }
+            return null
+        }
+        const c = chains.find(x => x.group === ref.group && x.chainIndex === ref.chainIndex)
+        return c && ref.ruleIndex >= 0 && ref.ruleIndex < c.chain.Rules.length ? { chain: c.chain, index: ref.ruleIndex } : null
+    }
+
+    /// OpenSnitch's "copy rule" format (protobuf JSON: defaults omitted,
+    /// Position as a string, two spaces indentation).
+    function ruleJson(r) {
+        const o = {}
+        const str = (k, v) => {
+            if (v !== undefined && v !== null && String(v).length > 0) {
+                o[k] = String(v)
+            }
+        }
+        str("Table", r.Table)
+        str("Chain", r.Chain)
+        str("UUID", r.UUID)
+        if (r.Enabled === true) {
+            o.Enabled = true
+        }
+        if (Number(r.Position) > 0) {
+            o.Position = String(r.Position)
+        }
+        str("Description", r.Description)
+        str("Parameters", r.Parameters)
+        const exprs = (r.Expressions || []).map(e => {
+            const s = e.Statement || {}
+            const st = {}
+            if (s.Op) {
+                st.Op = s.Op
+            }
+            if (s.Name) {
+                st.Name = s.Name
+            }
+            const vals = (s.Values || []).map(v => {
+                const kv = {}
+                if (v.Key) {
+                    kv.Key = v.Key
+                }
+                if (v.Value) {
+                    kv.Value = v.Value
+                }
+                return kv
+            })
+            if (vals.length > 0) {
+                st.Values = vals
+            }
+            return { Statement: st }
+        })
+        if (exprs.length > 0) {
+            o.Expressions = exprs
+        }
+        str("Target", r.Target)
+        str("TargetParameters", r.TargetParameters)
+        return JSON.stringify(o, null, 2)
+    }
+
+    // ---- data -----------------------------------------------------------------------
+
+    SentryListModel {
+        id: nodesModel
+        source: "nodes"
+    }
+
+    SentryListModel {
+        id: fwModel
+        source: page.node.length > 0 ? "firewall" : ""
+        params: JSON.stringify({ node: page.node })
+    }
+
+    Connections {
+        target: nodesModel
+        function onModelReset() {
+            page.syncNodes()
+        }
+    }
+
+    Connections {
+        target: fwModel
+        function onModelReset() {
+            page.reload()
+        }
+    }
+
+    /// Rules shown (the list keeps its delegates and position across
+    /// refreshes).
+    ListModel {
+        id: view
+    }
+
+    function rowsOf(model) {
+        const rows = []
+        for (let i = 0; ; i++) {
+            const r = model.get(i)
+            if (!r) {
+                break
+            }
+            rows.push(r)
+        }
+        return rows
+    }
+
+    function syncNodes() {
+        const list = page.rowsOf(nodesModel).map(n => ({
+            addr: n.addr,
+            name: n.name || "",
+            online: n.online === true,
+            firewallType: n.firewallType || "",
+            config: n.config || null
+        }))
+        if (JSON.stringify(list) === JSON.stringify(page.nodes)) {
+            return
+        }
+        page.nodes = list
+        if (!list.some(n => n.addr === page.node)) {
+            const online = list.find(n => n.online)
+            page.selectNode(online ? online.addr : (list.length > 0 ? list[0].addr : ""))
+        }
+    }
+
+    function selectNode(addr) {
+        if (addr === page.node) {
+            return
+        }
+        page.node = addr
+        page.errorText = ""
+        page.errorUuids = {}
+        page.pendingEnabled = null
+        page.pendingIn = ""
+        page.pendingOut = ""
+        view.clear()
+        page.reload()
+    }
+
+    function nodeLabel(addr) {
+        const n = page.nodes.find(x => x.addr === addr)
+        if (!n) {
+            return addr
+        }
+        const label = n.name && n.name !== addr ? qsTr("%1 (%2)").arg(n.name).arg(addr) : addr
+        return n.online ? label : qsTr("%1, offline").arg(label)
+    }
+
+    /// Reloads the configuration and the rows.
+    function reload() {
+        const cfg = page.config(page.node)
+        page.fw = cfg
+        page.chains = page.allChains(cfg).map(c => ({
+            key: c.group + ":" + c.chainIndex,
+            group: c.group,
+            chainIndex: c.chainIndex,
+            Name: c.chain.Name || "",
+            Table: c.chain.Table || "",
+            Family: c.chain.Family || "",
+            Type: c.chain.Type || "",
+            Hook: c.chain.Hook || "",
+            Policy: c.chain.Policy || "",
+            count: c.chain.Rules.length
+        }))
+        // legacy iptables rules (chainIndex -1) are not shown, like upstream
+        const rows = page.node.length > 0 ? page.rowsOf(fwModel).filter(r => r.chainIndex >= 0) : []
+        const counts = {}
+        for (const c of page.chains) {
+            counts[c.key] = c.count
+        }
+        for (let i = 0; i < rows.length; i++) {
+            const r = rows[i]
+            const section = r.group + ":" + r.chainIndex
+            const item = {
+                key: r.uuid ? r.uuid : section + ":" + r.ruleIndex,
+                section: section,
+                uuid: r.uuid || "",
+                group: r.group,
+                chainIndex: r.chainIndex,
+                ruleIndex: r.ruleIndex,
+                ruleEnabled: r.enabled === true,
+                description: r.description || "",
+                expressions: r.expressions || "",
+                target: r.target || "",
+                targetParameters: r.targetParameters || "",
+                first: r.ruleIndex === 0,
+                last: r.ruleIndex >= (counts[section] || 0) - 1
+            }
+            item.sig = JSON.stringify(item)
+            if (i < view.count) {
+                if (view.get(i).sig !== item.sig) {
+                    view.set(i, item)
+                }
+            } else {
+                view.append(item)
+            }
+        }
+        if (view.count > rows.length) {
+            view.remove(rows.length, view.count - rows.length)
+        }
+        if (list.currentIndex >= view.count) {
+            list.currentIndex = view.count - 1
+        }
+        if (page._focusKey.length > 0) {
+            for (let i = 0; i < view.count; i++) {
+                if (view.get(i).key === page._focusKey) {
+                    page._focusKey = ""
+                    list.currentIndex = i
+                    list.positionViewAtIndex(i, ListView.Contain)
+                    break
+                }
+            }
+        }
+    }
+
+    function chainOf(section) {
+        return page.chains.find(c => c.key === section) || null
+    }
+
+    function hookText(hook) {
+        switch (page.lower(hook)) {
+        case "input": return qsTr("Inbound")
+        case "output": return qsTr("Outbound")
+        case "forward": return qsTr("Forwarded")
+        case "prerouting": return qsTr("Prerouting")
+        case "postrouting": return qsTr("Postrouting")
+        }
+        return hook
+    }
+
+    function targetColor(t) {
+        switch (page.lower(t)) {
+        case "accept": return Kirigami.Theme.positiveTextColor
+        case "drop":
+        case "reject": return Kirigami.Theme.negativeTextColor
+        case "": return Kirigami.Theme.disabledTextColor
+        }
+        return Kirigami.Theme.neutralTextColor
+    }
+
+    function targetIcon(t) {
+        switch (page.lower(t)) {
+        case "accept": return "dialog-ok-apply"
+        case "drop": return "dialog-cancel"
+        case "reject": return "process-stop"
+        }
+        return "go-next"
+    }
+
+    function targetText(t) {
+        switch (page.lower(t)) {
+        case "accept": return qsTr("Accept")
+        case "drop": return qsTr("Drop")
+        case "reject": return qsTr("Reject")
+        case "return": return qsTr("Return")
+        case "jump": return qsTr("Jump")
+        case "goto": return qsTr("Go to")
+        case "queue": return qsTr("Queue")
+        case "masquerade": return qsTr("Masquerade")
+        case "snat": return qsTr("SNAT")
+        case "dnat": return qsTr("DNAT")
+        case "redirect": return qsTr("Redirect")
+        case "tproxy": return qsTr("TProxy")
+        case "stop": return qsTr("Stop")
+        case "": return qsTr("Continue")
+        }
+        return t
+    }
+
+    function notify(text) {
+        applicationWindow().showPassiveNotification(text)
+    }
+
+    // ---- changes ---------------------------------------------------------------------
+
+    /// Records the daemon's error and the rules it names.
+    function showError(text, cfg) {
+        const uuids = {}
+        for (const c of page.allChains(cfg)) {
+            for (const r of c.chain.Rules) {
+                if (r.UUID && text.indexOf(r.UUID) >= 0) {
+                    uuids[r.UUID] = true
+                }
+            }
+        }
+        page.errorUuids = uuids
+        // "<node>: err (uuid),err (uuid)," -> one error per line
+        const prefix = page.node + ": "
+        page.errorText = text.split("\n").map(l => l.startsWith(prefix) ? l.substring(prefix.length) : l)
+            .join("\n").replace(/\),\s*/g, ")\n").replace(/[,\s]+$/, "")
+    }
+
+    /// Sends the node's whole configuration `cfg`; `done(ok, error)`.
+    function commit(cfg, success, done) {
+        const node = page.node
+        const life = page._life
+        page.busy++
+        Api.request("firewall.save", { node: node, firewall: cfg }, (ok, res) => {
+            if (!life.alive) {
+                return
+            }
+            page.busy--
+            if (node === page.node) {
+                if (ok) {
+                    page.errorText = ""
+                    page.errorUuids = {}
+                } else {
+                    page.showError(String(res), cfg)
+                }
+            }
+            if (ok && success) {
+                page.notify(success)
+            }
+            if (done) {
+                done(ok, res)
+            }
+        })
+    }
+
+    /// Changes the rule of `row` with `change(rule, chain, index)` (false:
+    /// nothing to send), then sends the configuration.
+    function changeRule(row, change, success) {
+        const cfg = page.config(page.node)
+        const at = cfg ? page.ruleAt(cfg, row) : null
+        if (!at) {
+            page.stale()
+            return
+        }
+        if (change(at.chain.Rules[at.index], at.chain, at.index) === false) {
+            return
+        }
+        page.commit(cfg, success)
+    }
+
+    function stale() {
+        page.notify(qsTr("This rule changed meanwhile: try again."))
+        fwModel.refresh()
+    }
+
+    function setRuleEnabled(row, enabled) {
+        const i = page.indexOfKey(row.key)
+        if (i >= 0) {
+            view.setProperty(i, "ruleEnabled", enabled)
+        }
+        page.changeRule(row, r => {
+            r.Enabled = enabled
+        }, enabled ? qsTr("Rule enabled") : qsTr("Rule disabled"))
+    }
+
+    function setTarget(row, target) {
+        page.changeRule(row, r => {
+            if (page.lower(r.Target) === target) {
+                return false
+            }
+            // like upstream, the parameters are kept
+            r.Target = target
+        }, qsTr("Rule action changed to “%1”").arg(page.targetText(target)))
+    }
+
+    /// Swaps the rule with the previous (-1) or next (+1) one of its chain.
+    function move(row, delta) {
+        page.changeRule(row, (r, chain, index) => {
+            const j = index + delta
+            if (j < 0 || j >= chain.Rules.length) {
+                return false
+            }
+            chain.Rules[index] = chain.Rules[j]
+            chain.Rules[j] = r
+            page._focusKey = row.uuid ? row.uuid : row.section + ":" + j
+        }, "")
+    }
+
+    function deleteRule(row) {
+        page.changeRule(row, (r, chain, index) => {
+            chain.Rules.splice(index, 1)
+        }, qsTr("Rule deleted"))
+    }
+
+    function confirmDelete(row) {
+        deleteDialog.row = row
+        deleteDialog.open()
+    }
+
+    function copyRule(row) {
+        const cfg = page.config(page.node)
+        const at = cfg ? page.ruleAt(cfg, row) : null
+        if (!at) {
+            page.stale()
+            return
+        }
+        clipboard.text = page.ruleJson(at.chain.Rules[at.index])
+        clipboard.selectAll()
+        clipboard.copy()
+        clipboard.text = ""
+        page.notify(qsTr("Rule copied to the clipboard"))
+    }
+
+    function newRule(chainKey) {
+        if (!ruleDialog.opened) {
+            ruleDialog.nodeLabel = page.nodeLabel(page.node)
+            ruleDialog.openNew(page.node, page.chains, null, chainKey)
+        }
+    }
+
+    function edit(row) {
+        const cfg = page.config(page.node)
+        const at = cfg ? page.ruleAt(cfg, row) : null
+        if (!at) {
+            page.stale()
+            return
+        }
+        ruleDialog.nodeLabel = page.nodeLabel(page.node)
+        ruleDialog.openEdit(page.node, page.chains,
+            { group: row.group, chainIndex: row.chainIndex, ruleIndex: row.ruleIndex }, at.chain.Rules[at.index])
+    }
+
+    function duplicate(row) {
+        const cfg = page.config(page.node)
+        const at = cfg ? page.ruleAt(cfg, row) : null
+        if (!at) {
+            page.stale()
+            return
+        }
+        ruleDialog.nodeLabel = page.nodeLabel(page.node)
+        ruleDialog.openNew(page.node, page.chains, at.chain.Rules[at.index], row.section)
+    }
+
+    /// The editor's rule: inserted at the top of its chain (new) or
+    /// replacing the edited one, then the whole configuration is sent.
+    function saveRule(req) {
+        const cfg = page.config(req.node)
+        if (!cfg || req.node !== page.node) {
+            ruleDialog.finish(false, qsTr("The firewall configuration of this node is not available."), "local")
+            return
+        }
+        const isNew = req.mode === "new"
+        if (isNew) {
+            const c = page.allChains(cfg).find(x => x.group + ":" + x.chainIndex === req.chainKey)
+            if (!c) {
+                ruleDialog.finish(false, qsTr("The chain of the rule is not configured on this node."), "local")
+                return
+            }
+            if (page.isDuplicated(c.chain, req.rule)) {
+                ruleDialog.finish(false, qsTr("This rule already exists in the chain %1.").arg(c.chain.Name), "local")
+                return
+            }
+            c.chain.Rules.splice(0, 0, req.rule)
+        } else {
+            const ref = req.uuid ? { uuid: req.uuid } : req.location
+            const at = ref ? page.ruleAt(cfg, ref) : null
+            if (!at) {
+                ruleDialog.finish(false, qsTr("The rule was changed or deleted meanwhile."), "local")
+                return
+            }
+            at.chain.Rules[at.index] = req.rule
+        }
+        page._focusKey = req.rule.UUID
+        page.commit(cfg, "", (ok, res) => {
+            if (ok) {
+                ruleDialog.finish(true, "", "")
+                return
+            }
+            const text = String(res)
+            const kind = text.indexOf(req.rule.UUID) >= 0 ? "rule"
+                : Object.keys(page.errorUuids).length > 0 ? "others" : "general"
+            ruleDialog.finish(false, text, kind)
+        })
+    }
+
+    /// Adds the rule to the same chain of other nodes (appended, same UUID;
+    /// nodes having it already are skipped).
+    function applyTo(row, targets) {
+        const src = page.config(page.node)
+        const at = src ? page.ruleAt(src, row) : null
+        if (!at) {
+            page.stale()
+            return
+        }
+        const rule = at.chain.Rules[at.index]
+        const errors = []
+        let skipped = 0
+        let pending = 0
+        let applied = 0
+        const life = page._life
+        const finished = () => {
+            if (pending > 0 || !life.alive) {
+                return
+            }
+            if (applied > 0) {
+                page.notify(qsTr("Rule applied to %n node(s)", "", applied))
+            } else if (skipped > 0 && errors.length === 0) {
+                page.notify(qsTr("The rule is already there"))
+            }
+        }
+        for (const t of targets) {
+            const n = page.nodes.find(x => x.addr === t)
+            const cfg = page.config(t)
+            let error = ""
+            let dst = null
+            if (n && page.lower(n.firewallType) === "iptables") {
+                error = qsTr("the node uses iptables")
+            } else if (!cfg) {
+                error = qsTr("the node has no firewall configuration")
+            } else if (Number(cfg.Version || 0) === 0) {
+                error = qsTr("the firewall configuration of the node is outdated")
+            } else {
+                dst = page.sameChain(cfg, at.chain)
+                if (!dst) {
+                    error = qsTr("firewall table/chain not properly configured.")
+                }
+            }
+            if (error) {
+                errors.push(qsTr("%1: %2").arg(page.nodeLabel(t)).arg(error))
+                continue
+            }
+            if (page.isDuplicated(dst, rule)) {
+                skipped++
+                continue
+            }
+            dst.Rules.push(JSON.parse(JSON.stringify(rule)))
+            pending++
+            Api.request("firewall.save", { node: t, firewall: cfg }, ok => {
+                pending--
+                if (ok) {
+                    applied++
+                }
+                finished()
+            })
+        }
+        if (errors.length > 0) {
+            applicationWindow().showPassiveNotification(qsTr("Error adding rule %1 to %2").arg(rule.UUID || rule.Description)
+                .arg(errors.join("; ")), "long")
+        }
+        finished()
+    }
+
+    function setFirewallEnabled(enable) {
+        const node = page.node
+        const life = page._life
+        page.pendingEnabled = enable
+        page.busy++
+        Api.request("firewall.setEnabled", { node: node, enable: enable }, (ok, res) => {
+            if (!life.alive) {
+                return
+            }
+            page.busy--
+            page.pendingEnabled = null
+            if (node !== page.node) {
+                return
+            }
+            if (ok) {
+                page.errorText = ""
+                page.errorUuids = {}
+                page.notify(enable ? qsTr("Firewall enabled") : qsTr("Firewall disabled"))
+            } else {
+                page.showError(String(res), page.fw)
+            }
+        })
+    }
+
+    /// Inbound ("in") or outbound ("out") policy: "accept" or "drop".
+    function setPolicy(dir, policy) {
+        const cfg = page.config(page.node)
+        if (!cfg) {
+            return
+        }
+        const inbound = dir === "in"
+        const drop = inbound ? page.profileDropInput : page.profileDropOutput
+        const wanted = policy === "drop" ? drop : (inbound ? page.profileAcceptInput : page.profileAcceptOutput)
+        if (policy === "accept") {
+            page.deleteProfile(cfg, drop)
+        }
+        if (!page.applyProfile(cfg, wanted)) {
+            page.errorUuids = {}
+            page.errorText = qsTr("Policy not applied: the node has no %1 chain (%2, %3).")
+                .arg(inbound ? qsTr("inbound") : qsTr("outbound")).arg(wanted.Type).arg(wanted.Hook)
+            return
+        }
+        if (inbound) {
+            page.pendingIn = policy
+        } else {
+            page.pendingOut = policy
+        }
+        page.commit(cfg, policy === "drop"
+            ? (inbound ? qsTr("Inbound connections are now denied") : qsTr("Outbound connections are now denied"))
+            : (inbound ? qsTr("Inbound connections are now allowed") : qsTr("Outbound connections are now allowed")), () => {
+            if (inbound) {
+                page.pendingIn = ""
+            } else {
+                page.pendingOut = ""
+            }
+        })
+    }
+
+    function requestPolicy(dir, policy) {
+        if (dir === "out" && policy === "drop") {
+            outboundDialog.open()
+        } else {
+            page.setPolicy(dir, policy)
+        }
+    }
+
+    /// Switches the node's daemon to nftables (CHANGE_CONFIG), keeping the
+    /// rest of its configuration; like upstream, the firewall is enabled
+    /// first.
+    function migrate() {
+        const n = page.nodeInfo
+        // never send a partial daemon configuration
+        if (!n || !n.config || typeof n.config !== "object" || Object.keys(n.config).length === 0) {
+            page.errorUuids = {}
+            page.errorText = qsTr("The configuration of this node's daemon is not known: it cannot be changed from here.")
+            return
+        }
+        const cfg = JSON.parse(JSON.stringify(n.config))
+        cfg.Firewall = "nftables"
+        const node = page.node
+        const label = page.nodeLabel(node)
+        const life = page._life
+        const change = () => {
+            Api.request("node.setConfig", { node: node, config: cfg }, ok => {
+                if (life.alive) {
+                    nodesModel.refresh()
+                    if (ok) {
+                        page.notify(qsTr("%1 now uses nftables").arg(label))
+                    }
+                }
+            })
+            // the core has the new configuration already
+            if (life.alive) {
+                nodesModel.refresh()
+            }
+        }
+        if (page.fw) {
+            Api.request("firewall.setEnabled", { node: node, enable: true }, () => change())
+        } else {
+            change()
+        }
+    }
+
+    /// A copy of row `i` (list items change with the list).
+    function rowAt(i) {
+        const v = view.get(i)
+        return {
+            key: v.key, section: v.section, uuid: v.uuid, group: v.group, chainIndex: v.chainIndex,
+            ruleIndex: v.ruleIndex, ruleEnabled: v.ruleEnabled, description: v.description, target: v.target,
+            first: v.first, last: v.last
+        }
+    }
+
+    function indexOfKey(key) {
+        for (let i = 0; i < view.count; i++) {
+            if (view.get(i).key === key) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    function openMenu(index, item, x, y) {
+        if (index < 0 || index >= view.count) {
+            return
+        }
+        list.currentIndex = index
+        ruleMenu.row = page.rowAt(index)
+        ruleMenu.popup(item, x, y)
+    }
+
+    function handleKey(event) {
+        const i = list.currentIndex
+        if (i < 0 || i >= view.count) {
+            return
+        }
+        const row = page.rowAt(i)
+        const alt = (event.modifiers & Qt.AltModifier) !== 0
+        switch (event.key) {
+        case Qt.Key_Up:
+        case Qt.Key_Down:
+            if (alt) {
+                if (!page.readOnly && !(event.key === Qt.Key_Up ? row.first : row.last)) {
+                    page.move(row, event.key === Qt.Key_Up ? -1 : 1)
+                }
+                event.accepted = true
+            }
+            return
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+            if (!page.readOnly) {
+                page.edit(row)
+            }
+            event.accepted = true
+            return
+        case Qt.Key_Space:
+            if (!page.readOnly) {
+                page.setRuleEnabled(row, !row.ruleEnabled)
+            }
+            event.accepted = true
+            return
+        case Qt.Key_Delete:
+            if (!page.readOnly) {
+                page.confirmDelete(row)
+            }
+            event.accepted = true
+            return
+        case Qt.Key_Menu:
+            if (list.currentItem) {
+                page.openMenu(i, list.currentItem, Kirigami.Units.gridUnit * 2, list.currentItem.height / 2)
+            }
+            event.accepted = true
+            return
+        case Qt.Key_F10:
+            if ((event.modifiers & Qt.ShiftModifier) && list.currentItem) {
+                page.openMenu(i, list.currentItem, Kirigami.Units.gridUnit * 2, list.currentItem.height / 2)
+                event.accepted = true
+            }
+            return
+        }
+    }
+
+    // ---- view -----------------------------------------------------------------------
+
+    ListView {
+        id: list
+
+        model: view
+        currentIndex: -1
+        reuseItems: false
+        activeFocusOnTab: true
+        Accessible.name: qsTr("Firewall rules")
+        Keys.onPressed: event => page.handleKey(event)
+
+        header: ColumnLayout {
+            width: list.width
+            spacing: Kirigami.Units.largeSpacing
+
+            Item {
+                Layout.preferredHeight: Kirigami.Units.smallSpacing
+            }
+
+            Kirigami.AbstractCard {
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.largeSpacing
+                Layout.rightMargin: Kirigami.Units.largeSpacing
+                visible: page.fw !== null
+
+                contentItem: ColumnLayout {
+                    spacing: Kirigami.Units.largeSpacing
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.largeSpacing
+
+                        Kirigami.Icon {
+                            source: page.fwEnabled ? "security-high" : "security-low"
+                            implicitWidth: Kirigami.Units.iconSizes.large
+                            implicitHeight: Kirigami.Units.iconSizes.large
+                            opacity: page.fwEnabled ? 1 : 0.6
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            Kirigami.Heading {
+                                Layout.fillWidth: true
+                                level: 2
+                                text: qsTr("System Firewall")
+                                elide: Text.ElideRight
+                            }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                text: {
+                                    const what = qsTr("%n rule(s)", "", page.ruleCount) + " · "
+                                        + qsTr("%n chain(s)", "", page.chains.length)
+                                    const type = page.nodeInfo && page.nodeInfo.firewallType ? page.nodeInfo.firewallType + " · " : ""
+                                    return (page.fwEnabled ? qsTr("Enabled") : qsTr("Disabled")) + " · " + type + what
+                                }
+                                color: Kirigami.Theme.disabledTextColor
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        QQC2.BusyIndicator {
+                            running: page.busy > 0
+                            visible: running
+                            implicitWidth: Kirigami.Units.iconSizes.medium
+                            implicitHeight: Kirigami.Units.iconSizes.medium
+                        }
+
+                        QQC2.Switch {
+                            id: enableSwitch
+                            text: qsTr("Enabled")
+                            enabled: !page.readOnly && page.pendingEnabled === null
+                            checked: page.pendingEnabled !== null ? page.pendingEnabled : page.fwEnabled
+                            onToggled: {
+                                page.setFirewallEnabled(checked)
+                                checked = Qt.binding(() => page.pendingEnabled !== null ? page.pendingEnabled : page.fwEnabled)
+                            }
+                            Accessible.name: qsTr("System firewall enabled")
+                        }
+                    }
+
+                    Kirigami.Separator {
+                        Layout.fillWidth: true
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: width > Kirigami.Units.gridUnit * 34 ? 2 : 1
+                        columnSpacing: Kirigami.Units.gridUnit * 2
+                        rowSpacing: Kirigami.Units.largeSpacing
+
+                        PolicyBox {
+                            title: qsTr("Inbound connections")
+                            explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed.")
+                            missing: qsTr("Error getting the INPUT chain policy: the node has no inbound filter chain.")
+                            policy: page.pendingIn || page.inPolicy
+                            editable: !page.readOnly && page.fwEnabled && page.pendingIn.length === 0
+                            onChosen: policy => page.requestPolicy("in", policy)
+                        }
+                        PolicyBox {
+                            title: qsTr("Outbound connections")
+                            explanation: qsTr("Connections this host opens. The application firewall decides for each application while they are allowed.")
+                            missing: qsTr("Error getting the OUTPUT chain policy: the node has no outbound mangle chain.")
+                            policy: page.pendingOut || page.outPolicy
+                            editable: !page.readOnly && page.fwEnabled && page.pendingOut.length === 0
+                            onChosen: policy => page.requestPolicy("out", policy)
+                        }
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        visible: page.outPolicy === "drop"
+                        text: qsTr("Outbound connections are denied: if the daemon stops, outbound network traffic stays blocked.")
+                        color: Kirigami.Theme.neutralTextColor
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
+            Item {
+                Layout.preferredHeight: Kirigami.Units.smallSpacing
+            }
+        }
+
+        section.property: "section"
+        section.criteria: ViewSection.FullString
+        section.delegate: Kirigami.ListSectionHeader {
+            id: sectionHeader
+            required property string section
+            readonly property var chain: page.chainOf(section)
+            width: ListView.view.width
+            text: chain ? qsTr("%1: %2").arg(page.hookText(chain.Hook)).arg(chain.Name) : section
+
+            QQC2.Label {
+                text: sectionHeader.chain
+                    ? qsTr("%1 %2 · %3 · policy %4").arg(sectionHeader.chain.Family).arg(sectionHeader.chain.Table)
+                        .arg(sectionHeader.chain.Type).arg(sectionHeader.chain.Policy || qsTr("none"))
+                    : ""
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
+            }
+            QQC2.ToolButton {
+                icon.name: "list-add"
+                text: qsTr("Add a rule to %1").arg(sectionHeader.chain ? sectionHeader.chain.Name : "")
+                display: QQC2.AbstractButton.IconOnly
+                enabled: !page.readOnly
+                focusPolicy: Qt.NoFocus
+                onClicked: page.newRule(sectionHeader.section)
+                QQC2.ToolTip.text: text
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+        }
+
+        delegate: Item {
+            id: d
+
+            required property int index
+            required property string key
+            required property string section
+            required property string uuid
+            required property int group
+            required property int chainIndex
+            required property int ruleIndex
+            required property bool ruleEnabled
+            required property string description
+            required property string expressions
+            required property string target
+            required property string targetParameters
+            required property bool first
+            required property bool last
+
+            readonly property bool failed: d.uuid.length > 0 && page.errorUuids[d.uuid] === true
+            readonly property bool isCurrent: ListView.isCurrentItem
+            readonly property var row: ({
+                key: d.key, section: d.section, uuid: d.uuid, group: d.group, chainIndex: d.chainIndex,
+                ruleIndex: d.ruleIndex, ruleEnabled: d.ruleEnabled, description: d.description, target: d.target,
+                first: d.first, last: d.last
+            })
+
+            width: ListView.view.width
+            implicitHeight: content.implicitHeight + Kirigami.Units.largeSpacing * 2
+
+            Accessible.role: Accessible.ListItem
+            Accessible.name: qsTr("%1, %2").arg(d.description || d.expressions).arg(page.targetText(d.target))
+            Accessible.description: d.expressions
+
+            Rectangle {
+                anchors.fill: parent
+                color: d.failed
+                    ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.negativeTextColor, 0.15)
+                    : d.isCurrent && list.activeFocus
+                        ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.2)
+                        : mouse.containsMouse
+                            ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.1)
+                            : "transparent"
+                border.width: d.isCurrent && list.activeFocus ? 1 : 0
+                border.color: Kirigami.Theme.highlightColor
+            }
+
+            MouseArea {
+                id: mouse
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: m => {
+                    list.forceActiveFocus()
+                    list.currentIndex = d.index
+                    if (m.button === Qt.RightButton) {
+                        page.openMenu(d.index, d, m.x, m.y)
+                    }
+                }
+                onDoubleClicked: m => {
+                    if (m.button === Qt.LeftButton && !page.readOnly) {
+                        page.edit(d.row)
+                    }
+                }
+                onPressAndHold: m => page.openMenu(d.index, d, m.x, m.y)
+            }
+
+            RowLayout {
+                id: content
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    verticalCenter: parent.verticalCenter
+                    leftMargin: Kirigami.Units.largeSpacing
+                    rightMargin: Kirigami.Units.smallSpacing
+                }
+                spacing: Kirigami.Units.largeSpacing
+
+                QQC2.Switch {
+                    // keyboard: Space, or the context menu
+                    focusPolicy: Qt.NoFocus
+                    enabled: !page.readOnly
+                    checked: d.ruleEnabled
+                    Accessible.name: qsTr("Rule enabled")
+                    QQC2.ToolTip.text: d.ruleEnabled ? qsTr("Enabled") : qsTr("Disabled")
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                    onToggled: {
+                        page.setRuleEnabled(d.row, checked)
+                        checked = Qt.binding(() => d.ruleEnabled)
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+                    opacity: d.ruleEnabled ? 1 : 0.6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+                        Kirigami.Icon {
+                            visible: d.failed
+                            source: "dialog-error"
+                            implicitWidth: Kirigami.Units.iconSizes.small
+                            implicitHeight: Kirigami.Units.iconSizes.small
+                            QQC2.ToolTip.text: page.errorText
+                            QQC2.ToolTip.visible: errorHover.hovered
+                            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                            HoverHandler {
+                                id: errorHover
+                            }
+                        }
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            text: d.description.length > 0 ? d.description : qsTr("No description")
+                            font.weight: Font.DemiBold
+                            font.italic: d.description.length === 0
+                            color: d.description.length > 0 ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
+                            elide: Text.ElideRight
+                        }
+                    }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: d.expressions.length > 0 ? d.expressions : qsTr("Every packet")
+                        color: Kirigami.Theme.disabledTextColor
+                        font.family: Kirigami.Theme.fixedWidthFont.family
+                        font.pointSize: Kirigami.Theme.smallFont.pointSize
+                        elide: Text.ElideRight
+                    }
+                }
+
+                RowLayout {
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 9
+                    Layout.minimumWidth: Kirigami.Units.gridUnit * 9
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 9
+                    spacing: Kirigami.Units.smallSpacing
+                    opacity: d.ruleEnabled ? 1 : 0.6
+
+                    HoverHandler {
+                        id: targetHover
+                    }
+                    QQC2.ToolTip.text: (d.target + " " + d.targetParameters).trim()
+                    QQC2.ToolTip.visible: targetHover.hovered && d.targetParameters.length > 0
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+
+                    Kirigami.Icon {
+                        source: page.targetIcon(d.target)
+                        color: page.targetColor(d.target)
+                        isMask: true
+                        implicitWidth: Kirigami.Units.iconSizes.small
+                        implicitHeight: Kirigami.Units.iconSizes.small
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            text: page.targetText(d.target)
+                            color: page.targetColor(d.target)
+                            elide: Text.ElideRight
+                        }
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            visible: d.targetParameters.length > 0
+                            text: d.targetParameters
+                            color: Kirigami.Theme.disabledTextColor
+                            font.family: Kirigami.Theme.fixedWidthFont.family
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+
+                QQC2.ToolButton {
+                    focusPolicy: Qt.NoFocus
+                    icon.name: "go-up"
+                    text: qsTr("Move up")
+                    display: QQC2.AbstractButton.IconOnly
+                    enabled: !page.readOnly && !d.first
+                    onClicked: page.move(d.row, -1)
+                    QQC2.ToolTip.text: qsTr("Move up (Alt+Up)")
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                }
+                QQC2.ToolButton {
+                    focusPolicy: Qt.NoFocus
+                    icon.name: "go-down"
+                    text: qsTr("Move down")
+                    display: QQC2.AbstractButton.IconOnly
+                    enabled: !page.readOnly && !d.last
+                    onClicked: page.move(d.row, 1)
+                    QQC2.ToolTip.text: qsTr("Move down (Alt+Down)")
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                }
+                QQC2.ToolButton {
+                    id: menuButton
+                    focusPolicy: Qt.NoFocus
+                    icon.name: "overflow-menu"
+                    text: qsTr("Actions")
+                    display: QQC2.AbstractButton.IconOnly
+                    onClicked: page.openMenu(d.index, menuButton, 0, menuButton.height)
+                    QQC2.ToolTip.text: text
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                }
+            }
+
+            Kirigami.Separator {
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    bottom: parent.bottom
+                    leftMargin: Kirigami.Units.largeSpacing
+                    rightMargin: Kirigami.Units.largeSpacing
+                }
+                visible: !d.last
+                opacity: 0.5
+            }
+        }
+
+        Kirigami.PlaceholderMessage {
+            // below the header (the list is empty: it shows whole)
+            parent: list
+            x: Kirigami.Units.gridUnit * 2
+            y: (list.headerItem ? list.headerItem.height : 0)
+                + Math.max(0, (list.height - (list.headerItem ? list.headerItem.height : 0) - height) / 2)
+            width: list.width - Kirigami.Units.gridUnit * 4
+            visible: list.count === 0
+            icon.name: page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low" : "view-filter"
+            text: page.nodes.length === 0 ? qsTr("No node connected")
+                : page.fw === null ? qsTr("No firewall configuration")
+                : qsTr("No firewall rules")
+            explanation: page.nodes.length === 0
+                ? qsTr("The system firewall of nodes can be configured here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
+                : page.fw === null ? qsTr("This node did not send a system firewall configuration.")
+                : qsTr("Rules added to the system firewall chains appear here.")
+            helpfulAction: page.fw !== null && !page.readOnly ? newRuleAction : null
+        }
+    }
+
+    /// A policy (accept, drop) and its explanation.
+    component PolicyBox: ColumnLayout {
+        id: box
+        property string title
+        property string explanation
+        /// Shown when there is no policy (no such chain).
+        property string missing
+        property string policy
+        property bool editable
+
+        signal chosen(string policy)
+
+        readonly property var choices: [
+            { value: "accept", text: qsTr("Allow") },
+            { value: "drop", text: qsTr("Deny") }
+        ]
+
+        Layout.fillWidth: true
+        Layout.alignment: Qt.AlignTop
+        spacing: Kirigami.Units.smallSpacing
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.largeSpacing
+            QQC2.Label {
+                Layout.fillWidth: true
+                text: box.title
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+            QQC2.ComboBox {
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                enabled: box.editable && box.policy.length > 0
+                model: box.choices
+                textRole: "text"
+                valueRole: "value"
+                currentIndex: box.choices.findIndex(c => c.value === box.policy)
+                displayText: currentIndex < 0 ? (box.policy.length > 0 ? box.policy : qsTr("Unknown")) : currentText
+                onActivated: {
+                    const wanted = currentValue
+                    // shows the actual policy until it changes
+                    currentIndex = Qt.binding(() => box.choices.findIndex(c => c.value === box.policy))
+                    if (wanted !== box.policy) {
+                        box.chosen(wanted)
+                    }
+                }
+                Accessible.name: box.title
+            }
+        }
+        QQC2.Label {
+            Layout.fillWidth: true
+            text: box.policy.length === 0 ? box.missing : box.explanation
+            color: box.policy.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.disabledTextColor
+            font: Kirigami.Theme.smallFont
+            wrapMode: Text.Wrap
+        }
+    }
+
+    // ---- menus and dialogs -------------------------------------------------------------
+
+    QQC2.Menu {
+        id: ruleMenu
+
+        property var row: null
+        readonly property bool basicTarget: row !== null && ["accept", "drop", "reject", "return"].includes(page.lower(row.target))
+
+        QQC2.MenuItem {
+            text: qsTr("Edit…")
+            icon.name: "document-edit"
+            enabled: !page.readOnly
+            onTriggered: page.edit(ruleMenu.row)
+        }
+        QQC2.MenuItem {
+            text: ruleMenu.row && ruleMenu.row.ruleEnabled ? qsTr("Disable") : qsTr("Enable")
+            icon.name: ruleMenu.row && ruleMenu.row.ruleEnabled ? "media-playback-pause" : "media-playback-start"
+            enabled: !page.readOnly
+            onTriggered: page.setRuleEnabled(ruleMenu.row, !ruleMenu.row.ruleEnabled)
+        }
+        QQC2.MenuItem {
+            text: qsTr("Move Up")
+            icon.name: "go-up"
+            enabled: !page.readOnly && ruleMenu.row !== null && !ruleMenu.row.first
+            onTriggered: page.move(ruleMenu.row, -1)
+        }
+        QQC2.MenuItem {
+            text: qsTr("Move Down")
+            icon.name: "go-down"
+            enabled: !page.readOnly && ruleMenu.row !== null && !ruleMenu.row.last
+            onTriggered: page.move(ruleMenu.row, 1)
+        }
+        QQC2.MenuSeparator {}
+        QQC2.Menu {
+            id: actionMenu
+            title: qsTr("Action")
+            // like upstream, only between these verdicts
+            enabled: !page.readOnly && ruleMenu.basicTarget
+            Instantiator {
+                model: ["accept", "drop", "reject", "return"]
+                delegate: QQC2.MenuItem {
+                    required property string modelData
+                    text: page.targetText(modelData)
+                    checkable: true
+                    checked: ruleMenu.row !== null && page.lower(ruleMenu.row.target) === modelData
+                    onTriggered: page.setTarget(ruleMenu.row, modelData)
+                }
+                onObjectAdded: (index, object) => actionMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => actionMenu.removeItem(object)
+            }
+        }
+        QQC2.MenuItem {
+            text: qsTr("Duplicate…")
+            icon.name: "edit-duplicate"
+            enabled: !page.readOnly
+            onTriggered: page.duplicate(ruleMenu.row)
+        }
+        QQC2.MenuItem {
+            text: qsTr("Apply to Other Nodes…")
+            icon.name: "document-send"
+            visible: page.multiNode
+            height: visible ? implicitHeight : 0
+            enabled: page.otherNodes.length > 0
+            onTriggered: {
+                applyDialog.row = ruleMenu.row
+                applyDialog.open()
+            }
+        }
+        QQC2.MenuItem {
+            text: qsTr("Copy as JSON")
+            icon.name: "edit-copy"
+            onTriggered: page.copyRule(ruleMenu.row)
+        }
+        QQC2.MenuSeparator {}
+        QQC2.MenuItem {
+            text: qsTr("Delete…")
+            icon.name: "edit-delete"
+            enabled: !page.readOnly
+            onTriggered: page.confirmDelete(ruleMenu.row)
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: deleteDialog
+
+        property var row: null
+
+        title: qsTr("Delete Firewall Rule?")
+        subtitle: row && row.description
+            ? qsTr("“%1” will be removed from the system firewall of %2.").arg(row.description).arg(page.nodeLabel(page.node))
+            : qsTr("You are about to delete this rule from the system firewall of %1.").arg(page.nodeLabel(page.node))
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 24
+        dialogType: Kirigami.PromptDialog.Warning
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Delete")
+                icon.name: "edit-delete"
+                onTriggered: {
+                    page.deleteRule(deleteDialog.row)
+                    deleteDialog.close()
+                }
+            }
+        ]
+    }
+
+    Kirigami.PromptDialog {
+        id: applyDialog
+
+        property var row: null
+        readonly property var choices: [{ value: "", text: qsTr("All other nodes") }].concat(page.otherNodes.map(n => ({
+            value: n.addr,
+            text: page.nodeLabel(n.addr)
+        })))
+
+        title: qsTr("Apply Rule to Other Nodes")
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 24
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Apply")
+                icon.name: "dialog-ok-apply"
+                onTriggered: {
+                    const t = applyTarget.currentValue
+                    page.applyTo(applyDialog.row, t ? [t] : page.otherNodes.map(n => n.addr))
+                    applyDialog.close()
+                }
+            }
+        ]
+
+        ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+            QQC2.Label {
+                Layout.fillWidth: true
+                text: qsTr("The rule is added at the end of the same chain, with the same identifier. Nodes having it already are skipped.")
+                wrapMode: Text.Wrap
+            }
+            QQC2.ComboBox {
+                id: applyTarget
+                Layout.fillWidth: true
+                model: applyDialog.choices
+                textRole: "text"
+                valueRole: "value"
+                Accessible.name: qsTr("Nodes")
+            }
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: outboundDialog
+
+        title: qsTr("Deny Outbound Connections?")
+        subtitle: qsTr("Only connections allowed by firewall rules (and established ones) will leave this host. If the daemon stops, outbound network traffic will be blocked.")
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 24
+        dialogType: Kirigami.PromptDialog.Warning
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Deny")
+                icon.name: "dialog-cancel"
+                onTriggered: {
+                    page.setPolicy("out", "drop")
+                    outboundDialog.close()
+                }
+            }
+        ]
+    }
+
+    Kirigami.PromptDialog {
+        id: migrateDialog
+
+        title: qsTr("Switch to nftables?")
+        subtitle: qsTr("Configuring firewall rules from here needs nftables instead of iptables. Change the default firewall of %1 to nftables? Its other settings are kept, and its system firewall is enabled.").arg(page.nodeLabel(page.node))
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 24
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Switch to nftables")
+                icon.name: "dialog-ok-apply"
+                onTriggered: {
+                    page.migrate()
+                    migrateDialog.close()
+                }
+            }
+        ]
+    }
+
+    FirewallRuleDialog {
+        id: ruleDialog
+        multiNode: page.multiNode
+        onSubmitted: req => page.saveRule(req)
+        onDeleteRequested: (location, uuid) => {
+            page.confirmDelete({
+                uuid: uuid, group: location.group, chainIndex: location.chainIndex, ruleIndex: location.ruleIndex,
+                description: ruleDialog.origRule ? ruleDialog.origRule.Description : ""
+            })
+        }
+    }
+
+    // copies text to the clipboard
+    TextEdit {
+        id: clipboard
+        visible: false
+    }
+
+    Component.onCompleted: {
+        page.syncNodes()
+        page.reload()
+        if (page.selftest) {
+            Qt.callLater(() => page.newRule(""))
+        }
+    }
 }
