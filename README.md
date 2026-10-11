@@ -79,6 +79,27 @@ cargo build --release -p sentry-ui
 ./target/release/sentry-ui             # listens on unix:///tmp/osui.sock by default
 ```
 
+On Plasma, the GUI uses the Plasma style when `qqc2-desktop-style` (KF6) is
+installed, and Kirigami's own style otherwise. The `/opt/qt6` prefix made by
+`scripts/setup-qt6-env.sh` doesn't see your distribution's copy, so a build
+run from it always uses Kirigami's style.
+
+To install the GUI with its launcher entry, icon and AppStream metadata (build
+it against your distribution's Qt: a binary built in the `/opt/qt6`
+environment only runs with that environment loaded):
+
+```sh
+sudo install -Dm755 target/release/sentry-ui /usr/local/bin/sentry-ui
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.desktop /usr/local/share/applications/io.github.nsptfr.sentry-ui.desktop
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml /usr/local/share/metainfo/io.github.nsptfr.sentry-ui.metainfo.xml
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.svg /usr/local/share/icons/hicolor/scalable/apps/io.github.nsptfr.sentry-ui.svg
+```
+
+The desktop file gives the window its icon in the task manager and lets you
+configure Sentry's notifications in System Settings. "Start automatically"
+(in the tray menu or the settings) then starts the installed `sentry-ui` at
+login.
+
 Only root (the daemons) and your user can connect to the GUI's unix socket.
 `--socket ADDRESS` listens elsewhere for one run, without changing the
 settings. The GUI keeps its settings in `~/.config/sentry-ui/settings.json`. Its
@@ -128,7 +149,8 @@ sudo cp data/init/sentryd.service /etc/systemd/system/
 sudo systemctl enable --now sentryd
 ```
 
-Then start the OpenSnitch GUI (`opensnitch-ui`). By default it listens on
+Then start the GUI: `sentry-ui` (see [The GUI](#the-gui-sentry-ui)), or the
+OpenSnitch GUI `opensnitch-ui`. By default both listen on
 `unix:///tmp/osui.sock`, which is the address in `default-config.json`.
 
 Requirements: Linux with `CONFIG_NETFILTER_NETLINK_QUEUE`, `CONFIG_INET_DIAG`

@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QIcon>
 #include <QStandardPaths>
 #include <QQmlApplicationEngine>
@@ -31,15 +32,19 @@ static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const 
     }
 }
 
-extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
+// Whether a QML module (e.g. "org/kde/desktop") is in the engine's import path.
+static bool hasImport(const QQmlEngine &engine, const QString &dir)
 {
-    // Follow Plasma's look when available; otherwise Kirigami's own style.
-    if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
-        const QByteArray desktop = qgetenv("XDG_CURRENT_DESKTOP");
-        if (desktop.contains("KDE") || qEnvironmentVariableIsSet("KDE_FULL_SESSION")) {
-            QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+    for (const QString &path : engine.importPathList()) {
+        if (QFile::exists(path + QLatin1Char('/') + dir + QStringLiteral("/qmldir"))) {
+            return true;
         }
     }
+    return false;
+}
+
+extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
+{
     bool selftest = false;
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--selftest") == 0) {
@@ -68,10 +73,26 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
         QIcon::setThemeName(QStringLiteral("breeze"));
     }
     QIcon::setFallbackThemeName(QStringLiteral("breeze"));
-    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("security-high")));
+    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.nsptfr.sentry-ui"),
+                                                 QIcon::fromTheme(QStringLiteral("security-high"))));
     QApplication::setQuitOnLastWindowClosed(false);
 
     QQmlApplicationEngine engine;
+    // Follow Plasma's look when its style (qqc2-desktop-style) is installed;
+    // otherwise Kirigami's own style. A missing style would make every
+    // QtQuick.Controls import fail, so check the engine's import paths
+    // before any QML is loaded.
+    if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
+        const QByteArray desktop = qgetenv("XDG_CURRENT_DESKTOP");
+        if (desktop.contains("KDE") || qEnvironmentVariableIsSet("KDE_FULL_SESSION")) {
+            if (hasImport(engine, QStringLiteral("org/kde/desktop"))) {
+                QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+            } else {
+                fprintf(stderr, "sentry-ui: the Plasma style is not installed (qqc2-desktop-style, KF6): "
+                                "using Kirigami's default style\n");
+            }
+        }
+    }
     Screenshot screenshot;
     engine.rootContext()->setContextProperty(QStringLiteral("screenshot"), &screenshot);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,

@@ -2,9 +2,12 @@
 # Provisions a self-contained Qt 6 + Kirigami (KF6) toolchain for building and
 # testing sentry-ui on systems whose distribution doesn't ship them (e.g.
 # Ubuntu 24.04). On Plasma 6 distributions just install the packages instead:
-#   Arch:     qt6-base qt6-declarative kirigami
-#   Fedora:   qt6-qtbase-devel qt6-qtdeclarative-devel kf6-kirigami
-#   openSUSE: qt6-base-devel qt6-declarative-devel kf6-kirigami-devel
+#   Arch:     qt6-base qt6-declarative kirigami (optional: qqc2-desktop-style)
+#   Fedora:   qt6-qtbase-devel qt6-qtdeclarative-devel kf6-kirigami (optional: kf6-qqc2-desktop-style)
+#   openSUSE: qt6-base-devel qt6-declarative-devel kf6-kirigami-devel (optional: kf6-qqc2-desktop-style)
+# qqc2-desktop-style gives the app the Plasma look; without it (and always in
+# this prefix, which doesn't see the distribution's copy) Kirigami's own style
+# is used.
 #
 # Usage: scripts/setup-qt6-env.sh [prefix]   (default prefix: /opt/qt6)
 # Then:  source <prefix>/env.sh && cargo build -p sentry-ui

@@ -5,6 +5,9 @@
   <project_license>GPL-3.0-or-later</project_license>
   <name>Sentry</name>
   <summary>Interactive application firewall for KDE Plasma</summary>
+  <developer id="io.github.nsptfr">
+    <name>nsptfr</name>
+  </developer>
   <description>
     <p>
       Sentry asks you what to do whenever an application tries to connect to the network,
@@ -20,12 +23,17 @@
   </description>
   <launchable type="desktop-id">io.github.nsptfr.sentry-ui.desktop</launchable>
   <url type="homepage">https://github.com/nsptfr/sentry</url>
+  <url type="bugtracker">https://github.com/nsptfr/sentry/issues</url>
+  <url type="vcs-browser">https://github.com/nsptfr/sentry</url>
   <categories>
-    <category>Network</category>
+    <category>System</category>
     <category>Security</category>
   </categories>
   <provides>
     <binary>sentry-ui</binary>
   </provides>
   <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.9.0" date="2026-10-11"/>
+  </releases>
 </component>
