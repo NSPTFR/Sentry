@@ -3,7 +3,7 @@
 //! signals.
 
 use ksni::TrayMethods;
-use sentry_ui_core::Core;
+use sentry_ui_core::{nodes, Core};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -221,9 +221,9 @@ impl ksni::Tray for SentryTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         let state = match (self.online, self.intercepting) {
             _ if self.failed() => self.error.clone(),
-            (0, _) => "No daemon connected".to_string(),
-            (n, true) => format!("{} connected, filtering connections", plural(n, "daemon", "daemons")),
-            (n, false) => format!("{} connected, interception paused", plural(n, "daemon", "daemons")),
+            (0, _) => "No node connected".to_string(),
+            (n, true) => format!("{} connected, filtering connections", plural(n, "node", "nodes")),
+            (n, false) => format!("{} connected, interception paused", plural(n, "node", "nodes")),
         };
         let pending = if self.pending > 0 {
             format!("\n{} waiting", plural(self.pending, "question", "questions"))
@@ -514,7 +514,8 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
         "status"
             if ui.notify_nodes
                 && p["event"] == "disconnected"
-                && !p["node"].as_str().unwrap_or("unix").starts_with("unix") =>
+                // like "New node connected": remote nodes only
+                && !nodes::is_local(p["node"].as_str().unwrap_or(nodes::LOCAL_ADDR)) =>
         {
             Note {
                 summary: "Node disconnected".into(),
