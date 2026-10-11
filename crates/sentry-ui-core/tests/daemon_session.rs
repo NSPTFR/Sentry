@@ -296,6 +296,29 @@ async fn full_daemon_session() {
 
     // Invalid rules are refused before reaching the daemon.
     assert!(core.call("rules.save", json!({"node": node, "rule": {"name": "x", "action": "allow", "duration": "once", "operator": {"type": "regexp", "operand": "dest.host", "data": "("}}})).is_err());
+    // The editor validates as it goes, with the daemon's (RE2) regexp syntax.
+    let check = |op: Value| {
+        core.call(
+            "rules.validate",
+            json!({"rule": {"name": "x", "action": "allow", "duration": "once", "operator": op}}),
+        )
+        .unwrap()
+    };
+    let bad = check(json!({"type": "regexp", "operand": "dest.host", "data": "("}));
+    assert_eq!(bad["valid"], false);
+    assert!(bad["error"].as_str().unwrap().contains("dest.host"));
+    assert_eq!(
+        check(json!({"type": "regexp", "operand": "process.path", "data": "(?i)^/usr/bin/.*$"}))["valid"],
+        true
+    );
+    assert_eq!(
+        check(json!({"type": "regexp", "operand": "dest.host", "data": "(?<=a)b"}))["valid"],
+        false
+    );
+    assert_eq!(
+        check(json!({"type": "network", "operand": "dest.network", "data": "10.0.0.0/33x"}))["valid"],
+        false
+    );
 
     // Config changes.
     let r = core

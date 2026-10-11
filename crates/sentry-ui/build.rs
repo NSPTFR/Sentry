@@ -20,6 +20,7 @@ const QML_FILES: &[&str] = &[
     "qml/dialogs/FirewallRuleDialog.qml",
     "qml/components/EventsDetailsDialog.qml",
     "qml/components/EventsRuleDialog.qml",
+    "qml/components/RulesConditionRow.qml",
 ];
 
 fn main() {
