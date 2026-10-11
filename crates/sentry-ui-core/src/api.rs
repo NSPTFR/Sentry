@@ -111,7 +111,7 @@ impl Core {
         let me = Arc::downgrade(self);
         self.rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
-            let mut purge_at = 0;
+            let mut purge_at: u32 = 0;
             loop {
                 tick.tick().await;
                 let Some(core) = me.upgrade() else { break };
