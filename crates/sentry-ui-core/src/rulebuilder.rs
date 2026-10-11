@@ -664,7 +664,7 @@ fn target_operator(key: &str, c: &pb::Connection) -> Option<pb::Operator> {
 }
 
 /// JSON of a list operator's children, as upstream stores it in `data`.
-fn list_data(ops: &[pb::Operator]) -> String {
+pub(crate) fn list_data(ops: &[pb::Operator]) -> String {
     let items: Vec<String> = ops
         .iter()
         .map(|o| {
@@ -817,6 +817,65 @@ pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeM
         rule.name = unique_name(&name, existing);
     }
     rule
+}
+
+/// A rule of the node pinning the executable of a connection to another
+/// checksum (upstream "bad checksum" warning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChecksumMismatch {
+    pub name: String,
+    /// The MD5 the rule expects.
+    pub expected: String,
+    /// The rule with the connection's MD5 instead, for CHANGE_RULE.
+    pub updated: pb::Rule,
+}
+
+/// Enabled, non-`once` list rules matching the executable of `c` (a simple
+/// `process.path` condition) whose simple `process.hash.md5` condition
+/// differs from the checksum of the connection; newest first. None when
+/// the daemon sent no checksum.
+pub fn checksum_mismatches(
+    c: &pb::Connection,
+    rules: &std::collections::BTreeMap<String, pb::Rule>,
+) -> Vec<ChecksumMismatch> {
+    let Some(md5) = c.process_checksums.get("process.hash.md5").filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let simple = |o: &pb::Operator, operand: &str| o.r#type == "simple" && o.operand == operand;
+    let mut found: Vec<(&pb::Rule, String)> = rules
+        .values()
+        .filter(|r| r.enabled && r.duration != "once" && !c.process_path.is_empty())
+        .filter_map(|r| {
+            let o = r.operator.as_ref().filter(|o| o.r#type == "list")?;
+            o.list
+                .iter()
+                .any(|x| simple(x, "process.path") && x.data == c.process_path)
+                .then_some(())?;
+            let expected = o
+                .list
+                .iter()
+                .find(|x| simple(x, "process.hash.md5") && x.data != *md5)?;
+            Some((r, expected.data.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(r, _)| std::cmp::Reverse(r.created));
+    found
+        .into_iter()
+        .map(|(r, expected)| {
+            let mut updated = r.clone();
+            if let Some(o) = updated.operator.as_mut() {
+                for x in o.list.iter_mut().filter(|x| simple(x, "process.hash.md5")) {
+                    x.data = md5.clone();
+                }
+                o.data = list_data(&o.list);
+            }
+            ChecksumMismatch {
+                name: r.name.clone(),
+                expected,
+                updated,
+            }
+        })
+        .collect()
 }
 
 /// `name`, or `name-0` .. `name-99` if taken.
@@ -1015,6 +1074,43 @@ mod tests {
         assert_eq!(slugify("/home/alice/Bob's Files/app"), "home-alice-bob-s-files-app");
         assert_eq!(slugify("Bob\u{2019}s"), "bobs");
         assert_eq!(slugify("it''s"), "it-s");
+    }
+
+    #[test]
+    fn checksum_mismatches_of_pinned_rules() {
+        let mut c = conn();
+        c.process_checksums.insert("process.hash.md5".into(), "new".into());
+        let mut a = ans("allow", "always", "process_path");
+        a.check_sum = true;
+        let mut old = c.clone();
+        old.process_checksums.insert("process.hash.md5".into(), "old".into());
+        let pinned = build(&old, &a, &BTreeMap::new());
+        let mut rules = BTreeMap::new();
+        rules.insert(pinned.name.clone(), pinned.clone());
+        // the first rule too (upstream skips it), and only pinned rules
+        let other = build(&old, &ans("allow", "always", "process_path"), &BTreeMap::new());
+        rules.insert("other".into(), other);
+        let m = checksum_mismatches(&c, &rules);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            (m[0].name.as_str(), m[0].expected.as_str()),
+            (pinned.name.as_str(), "old")
+        );
+        let o = m[0].updated.operator.as_ref().unwrap();
+        assert_eq!(o.list[0].operand, "process.hash.md5");
+        assert_eq!(o.list[0].data, "new");
+        assert!(o.data.contains("\"data\": \"new\""), "{}", o.data);
+        assert_eq!(m[0].updated.name, pinned.name);
+        // same checksum, disabled or once rules, unknown checksum: nothing
+        assert!(checksum_mismatches(&old, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().enabled = false;
+        assert!(checksum_mismatches(&c, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().enabled = true;
+        rules.get_mut(&pinned.name).unwrap().duration = "once".into();
+        assert!(checksum_mismatches(&c, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().duration = "12h".into();
+        c.process_checksums.insert("process.hash.md5".into(), String::new());
+        assert!(checksum_mismatches(&c, &rules).is_empty());
     }
 
     /// The rule applied on timeout (raw settings defaults) is the one the

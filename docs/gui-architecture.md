@@ -42,8 +42,8 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 | `settings.get` / `settings.set` | settings object | see `Settings` below |
 | `prompt.current` | | the prompt to show or `null` (see Prompt) |
 | `prompt.pause` | `{id}` | stops the countdown (user interacting) |
-| `prompt.preview` | answer | `{rule, summary}` |
-| `prompt.answer` | answer | the rule sent to the daemon |
+| `prompt.preview` | answer | `{rule, summary}` (`summary` made display-safe); the answer is kept for the timeout |
+| `prompt.answer` | answer | the rule sent to the daemon; when the daemon stopped waiting, an error and a `warning` event |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config |
 | `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause) |
@@ -129,14 +129,36 @@ source. Set `live: false` to freeze it, and call `refresh()` to reload by hand.
 `prompt.current` returns:
 
 ```
-{id, node, local, received, queued, timeout, remaining, paused, user,
+{id, node, local, received, queued, timeout, remaining, deadline, paused, user,
  app: {name, icon, desktop_file},
  connection: {protocol, srcIp, srcPort, dstIp, dstHost, dstPort, userId, processId, processPath,
               processCwd, processArgs[], processEnv{}, processChecksums{}, processTree[{path, pid}]},
+ display:   connection,                            // the same, display-safe
  targets:   [{key, label, type, operand, data}],   // "What": main target
  ipTargets: [{key, label, type, operand, data}],   // advanced "Destination IP" choices
- defaults:  answer}
+ defaults:  answer,
+ checksumMismatch: [{name, expected, rule}]}
 ```
+
+- `local`: the daemon runs on this host: a unix socket, or TCP from a
+  loopback address or an address of this host's interfaces
+  (`nodes::is_local`). `user` (the uid's name on this host) is only set then.
+- `deadline`: seconds before the core answers anyway (the daemon gives up
+  after 120 s), counted from the question, also while paused or queued.
+  `remaining` (the countdown, 0 when paused or without timeout) never
+  exceeds it.
+- `display` and the `label`s of the targets are for display: control and
+  format characters (newlines, bidi overrides such as U+202E, zero-width
+  and tag characters) are replaced by a visible `‹U+202E›`, so a process
+  cannot make the prompt show something else than what the rule matches.
+  `app.name` and `user` are display-safe too. Rules use the raw values.
+- `checksumMismatch`: enabled, non-`once` list rules of the node matching
+  this executable (`process.path`) whose `process.hash.md5` differs from
+  the connection's, newest first, with `rule`: that rule expecting the
+  current MD5, to send with `rules.save` ("Update rule"; the prompt stays
+  pending).
+- A prompt whose AskRule call is cancelled (daemon restarted or gone, link
+  down) leaves the queue at once, and the next one is shown.
 
 An answer is:
 
@@ -145,8 +167,13 @@ An answer is:
 ```
 
 Rule construction mirrors OpenSnitch exactly: same targets, same operators,
-same rule names. The countdown is `timeout` seconds (0 = none). When it
-expires, the core answers with `defaults`.
+same rule names. Conditions that would add nothing are left out (one
+repeating the main target, the port of a port-less connection, an unknown
+checksum), a target with nothing to match falls back to the port, and an
+unidentified process (pid 0) has no "from this PID" target. The countdown is
+`timeout` seconds (0 = none). When it expires, or at the `deadline`, the
+core answers with the default action and the choices last sent to
+`prompt.preview` (what the window shows), or `defaults` when none were.
 
 ### Settings
 

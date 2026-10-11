@@ -102,6 +102,67 @@ pub fn node_key(remote: Option<std::net::SocketAddr>) -> String {
     }
 }
 
+/// Whether node `key` is a daemon on this host (upstream
+/// `_is_local_request`): a unix socket, or a TCP peer whose address is a
+/// loopback address or one of this host's interface addresses.
+pub fn is_local(key: &str) -> bool {
+    if key.starts_with("unix") {
+        return true;
+    }
+    let addr = match key.split_once(':') {
+        Some(("ipv4", a)) => a,
+        Some(("ipv6", a)) => a.trim_start_matches('[').trim_end_matches(']'),
+        _ => return false,
+    };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    ip.is_loopback() || local_addresses().contains(&ip)
+}
+
+/// This host's interface addresses, read again at most every 10 seconds.
+fn local_addresses() -> Vec<std::net::IpAddr> {
+    type Cache = (Option<std::time::Instant>, Vec<std::net::IpAddr>);
+    static CACHE: std::sync::LazyLock<parking_lot::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+    let mut c = CACHE.lock();
+    if c.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(10)) {
+        *c = (Some(std::time::Instant::now()), interface_addresses());
+    }
+    c.1.clone()
+}
+
+fn interface_addresses() -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills a linked list that is only read while
+    // walking it, each address according to its family, then freed once.
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let sa = (*p).ifa_addr;
+            if !sa.is_null() {
+                match i32::from((*sa).sa_family) {
+                    libc::AF_INET => {
+                        let sin = &*(sa as *const libc::sockaddr_in);
+                        out.push(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into());
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = &*(sa as *const libc::sockaddr_in6);
+                        out.push(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).into());
+                    }
+                    _ => {}
+                }
+            }
+            p = (*p).ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -370,6 +431,27 @@ mod tests {
             "ipv4:10.0.0.2"
         );
         assert_eq!(node_key(Some("[fe80::1]:5555".parse().unwrap())), "ipv6:[fe80::1]");
+    }
+
+    #[test]
+    fn local_nodes() {
+        assert!(is_local(LOCAL_ADDR));
+        assert!(is_local("unix-abstract:x"));
+        assert!(is_local("ipv4:127.0.0.1"));
+        assert!(is_local("ipv6:[::1]"));
+        // TEST-NET-1 and TEST-NET-3 (RFC 5737): never a local address
+        assert!(!is_local("ipv4:192.0.2.1"));
+        assert!(!is_local("ipv4:203.0.113.9"));
+        assert!(!is_local("ipv4:"));
+        assert!(!is_local("tcp:1.2.3.4"));
+        // an address of one of this host's interfaces
+        if let Some(ip) = interface_addresses().into_iter().find(|ip| !ip.is_loopback()) {
+            let key = match ip {
+                std::net::IpAddr::V4(v4) => format!("ipv4:{v4}"),
+                std::net::IpAddr::V6(v6) => format!("ipv6:[{v6}]"),
+            };
+            assert!(is_local(&key), "{key}");
+        }
     }
 
     #[tokio::test]

@@ -814,3 +814,168 @@ async fn settings_validation() {
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(validate(&s)["warnings"].get("server.serverKey").is_none());
 }
+
+/// A daemon that stops waiting (restart, crash, its own deadline) takes its
+/// question away: the next one is shown at once, not after 110 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_prompt_leaves_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.prompt.timeout_secs = 1;
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let ask = |mut client: UiClient<Channel>, path: &'static str| {
+        tokio::spawn(async move {
+            client
+                .ask_rule(pb::Connection {
+                    protocol: "tcp".into(),
+                    process_path: path.into(),
+                    dst_ip: "1.1.1.1".into(),
+                    dst_port: 443,
+                    ..Default::default()
+                })
+                .await
+                .map(|r| r.into_inner())
+        })
+    };
+    let current = |c: &Arc<Core>| c.call("prompt.current", json!({})).unwrap();
+    let first = ask(connect(sock.clone()).await, "/usr/bin/first");
+    let id = wait_for("first prompt", || current(&core)["id"].as_u64()).await;
+    // the daemon goes away while its question is shown
+    first.abort();
+    wait_for("first prompt removed", || current(&core).is_null().then_some(())).await;
+    assert_eq!(core.call("status", json!({})).unwrap()["pendingPrompts"], 0);
+    // the next question gets the configured timeout
+    let start = std::time::Instant::now();
+    let second = ask(connect(sock).await, "/usr/bin/second");
+    let p = wait_for("second prompt", || {
+        let p = current(&core);
+        p["id"].as_u64().is_some_and(|i| i != id).then_some(p)
+    })
+    .await;
+    assert_eq!(p["connection"]["processPath"], "/usr/bin/second");
+    let rule = second.await.unwrap().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    assert_eq!(rule.operator.unwrap().data, "/usr/bin/second");
+    core.stop();
+}
+
+/// prompt.current: the daemon's deadline, text made safe for display, the
+/// rules expecting another checksum; on timeout, the choices previewed in
+/// the window are applied with the default action.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_display_deadline_checksums_and_previewed_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.prompt.timeout_secs = 2;
+    settings.prompt.default_action = "deny".into();
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut client = connect(sock).await;
+    let pinned = pb::Rule {
+        name: "allow-always-list-usr-bin-curl-process-hash-md5".into(),
+        action: "allow".into(),
+        duration: "always".into(),
+        enabled: true,
+        created: 1,
+        operator: Some(pb::Operator {
+            r#type: "list".into(),
+            operand: "list".into(),
+            list: vec![
+                pb::Operator {
+                    r#type: "simple".into(),
+                    operand: "process.hash.md5".into(),
+                    data: "0ld".into(),
+                    ..Default::default()
+                },
+                pb::Operator {
+                    r#type: "simple".into(),
+                    operand: "process.path".into(),
+                    data: "/usr/bin/curl".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client
+        .subscribe(pb::ClientConfig {
+            name: "host".into(),
+            config: "{}".into(),
+            rules: vec![pinned.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ask = tokio::spawn(async move {
+        client
+            .ask_rule(pb::Connection {
+                protocol: "tcp".into(),
+                process_id: 7,
+                process_path: "/usr/bin/curl".into(),
+                process_args: vec!["curl".into(), "x\u{202E}y\nz".into()],
+                dst_ip: "1.1.1.1".into(),
+                dst_host: "one.one\u{200B}.example".into(),
+                dst_port: 443,
+                process_checksums: [("process.hash.md5".to_string(), "n3w".to_string())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    let p = wait_for("prompt", || {
+        let p = core.call("prompt.current", json!({})).unwrap();
+        (!p.is_null()).then_some(p)
+    })
+    .await;
+    let deadline = p["deadline"].as_u64().unwrap();
+    assert!((100..=110).contains(&deadline), "{deadline}");
+    assert!(p["remaining"].as_u64().unwrap() <= 2);
+    assert_eq!(p["local"], true);
+    // raw for rules, made visible for display
+    assert_eq!(p["connection"]["processArgs"][1], "x\u{202E}y\nz");
+    assert_eq!(
+        p["display"]["processArgs"][1],
+        "x\u{2039}U+202E\u{203A}y\u{2039}U+000A\u{203A}z"
+    );
+    let host = p["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "simple_host")
+        .unwrap();
+    assert_eq!(host["label"], "one.one\u{2039}U+200B\u{203A}.example");
+    assert_eq!(host["data"], "one.one\u{200B}.example");
+    // the pinned rule expects another checksum
+    let m = &p["checksumMismatch"];
+    assert_eq!(m.as_array().unwrap().len(), 1, "{m}");
+    assert_eq!((&m[0]["name"], &m[0]["expected"]), (&json!(pinned.name), &json!("0ld")));
+    assert_eq!(m[0]["rule"]["operator"]["list"][0]["data"], "n3w");
+    assert_eq!(m[0]["rule"]["operator"]["list"][1]["data"], "/usr/bin/curl");
+
+    // The window previews the user's choices (with the default action),
+    // then nobody answers.
+    let id = p["id"].as_u64().unwrap();
+    let preview = core
+        .call(
+            "prompt.preview",
+            json!({"id": id, "action": "allow", "duration": "5m", "target": "dst_port", "checkUid": true}),
+        )
+        .unwrap();
+    assert!(preview["summary"].as_str().unwrap().contains("dest.port is 443"));
+    let rule = ask.await.unwrap();
+    assert_eq!((rule.action.as_str(), rule.duration.as_str()), ("deny", "5m"));
+    let o = rule.operator.unwrap();
+    assert_eq!(o.r#type, "list");
+    assert_eq!(
+        o.list.iter().map(|x| x.operand.as_str()).collect::<Vec<_>>(),
+        vec!["user.id", "dest.port"]
+    );
+    core.stop();
+}

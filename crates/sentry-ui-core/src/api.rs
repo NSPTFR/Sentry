@@ -239,7 +239,7 @@ impl Core {
     }
 
     pub(crate) fn on_subscribe(&self, addr: &str, cfg: pb::ClientConfig) -> pb::ClientConfig {
-        let new_remote = !addr.starts_with("unix") && self.nodes.get(addr).is_none_or(|n| !n.online);
+        let new_remote = !crate::nodes::is_local(addr) && self.nodes.get(addr).is_none_or(|n| !n.online);
         self.nodes.subscribe(addr, &cfg);
         if new_remote {
             self.bus
@@ -306,7 +306,7 @@ impl Core {
         } else {
             text
         };
-        if !addr.starts_with("unix") {
+        if !crate::nodes::is_local(addr) {
             body = format!("node: {addr}\n\n{body}");
         }
         if a.action == pb::alert::Action::None as i32 {
@@ -499,7 +499,8 @@ impl Core {
                 let ans: Answer = serde_json::from_value(args).map_err(err)?;
                 if method == "prompt.preview" {
                     let r = self.prompts.preview(id, &ans).ok_or("prompt not pending")?;
-                    return Ok(json!({"rule": rulebuilder::rule_to_json(&r), "summary": rulebuilder::describe(&r)}));
+                    let summary = crate::prompt::display_safe(&rulebuilder::describe(&r));
+                    return Ok(json!({"rule": rulebuilder::rule_to_json(&r), "summary": summary}));
                 }
                 let r = self.prompts.answer(id, &ans).map_err(err)?;
                 Ok(rulebuilder::rule_to_json(&r))
@@ -1140,6 +1141,7 @@ fn validate_settings(s: &Settings) -> Value {
     let body = crate::prompt::missed_prompt_text(
         &s.ui.missed_prompt_template,
         "ipv4:192.168.1.20",
+        false,
         "laptop",
         &conn,
         &rule,
