@@ -43,7 +43,7 @@ fn proc_pids() -> Vec<i64> {
             Some((pid, mtime))
         })
         .collect();
-    pids.sort_by(|a, b| b.1.cmp(&a.1));
+    pids.sort_by_key(|p| std::cmp::Reverse(p.1));
     pids.into_iter().map(|(p, _)| p).collect()
 }
 

@@ -1,0 +1,232 @@
+//! End-to-end test of the GUI client against a fake UI gRPC server listening
+//! on a unix socket.
+
+use sentry_proto::protocol as pb;
+use sentry_proto::protocol::ui_server::{Ui, UiServer};
+use sentryd::conman::Connection;
+use sentryd::loggers::LoggerManager;
+use sentryd::procmon::Process;
+use sentryd::rule::Loader;
+use sentryd::statistics::Statistics;
+use sentryd::ui::Client;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tokio_stream::{Stream, StreamExt};
+use tonic::{Request, Response, Status, Streaming};
+
+#[derive(Default)]
+struct State {
+    pings: usize,
+    subscribed: Option<pb::ClientConfig>,
+    asked: Vec<pb::Connection>,
+    replies: Vec<pb::NotificationReply>,
+    alerts: Vec<pb::Alert>,
+}
+
+type NotificationTx = mpsc::Sender<Result<pb::Notification, Status>>;
+
+#[derive(Clone)]
+struct FakeUi {
+    state: Arc<Mutex<State>>,
+    to_daemon: Arc<Mutex<Option<NotificationTx>>>,
+}
+
+#[tonic::async_trait]
+impl Ui for FakeUi {
+    async fn ping(&self, req: Request<pb::PingRequest>) -> Result<Response<pb::PingReply>, Status> {
+        self.state.lock().unwrap().pings += 1;
+        Ok(Response::new(pb::PingReply { id: req.get_ref().id }))
+    }
+
+    async fn ask_rule(&self, req: Request<pb::Connection>) -> Result<Response<pb::Rule>, Status> {
+        let con = req.into_inner();
+        let rule = pb::Rule {
+            name: format!("allow-{}", con.process_path.replace('/', "-")),
+            enabled: true,
+            action: "allow".into(),
+            duration: "until restart".into(),
+            operator: Some(pb::Operator {
+                r#type: "simple".into(),
+                operand: "process.path".into(),
+                data: con.process_path.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.state.lock().unwrap().asked.push(con);
+        Ok(Response::new(rule))
+    }
+
+    async fn subscribe(&self, req: Request<pb::ClientConfig>) -> Result<Response<pb::ClientConfig>, Status> {
+        self.state.lock().unwrap().subscribed = Some(req.into_inner());
+        Ok(Response::new(pb::ClientConfig {
+            config: r#"{"DefaultAction":"deny"}"#.into(),
+            ..Default::default()
+        }))
+    }
+
+    type NotificationsStream = Pin<Box<dyn Stream<Item = Result<pb::Notification, Status>> + Send>>;
+
+    async fn notifications(
+        &self,
+        req: Request<Streaming<pb::NotificationReply>>,
+    ) -> Result<Response<Self::NotificationsStream>, Status> {
+        let mut incoming = req.into_inner();
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(r)) = incoming.next().await {
+                state.lock().unwrap().replies.push(r);
+            }
+        });
+        let (tx, rx) = mpsc::channel(8);
+        *self.to_daemon.lock().unwrap() = Some(tx);
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn post_alert(&self, req: Request<pb::Alert>) -> Result<Response<pb::MsgResponse>, Status> {
+        let a = req.into_inner();
+        let id = a.id;
+        self.state.lock().unwrap().alerts.push(a);
+        Ok(Response::new(pb::MsgResponse { id }))
+    }
+}
+
+async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_talks_to_gui() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ui.sock");
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(
+        &cfg_file,
+        serde_json::json!({
+            "Server": {"Address": format!("unix://{}", sock.display()), "Authentication": {"Type": "simple"}},
+            "DefaultAction": "allow",
+            "DefaultDuration": "once",
+            "ProcMonitorMethod": "proc",
+            "LogLevel": 3,
+            "Firewall": "none",
+            "Rules": {"Path": rules_dir.to_str().unwrap()},
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ui = FakeUi {
+        state: Arc::default(),
+        to_daemon: Arc::default(),
+    };
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let server = UiServer::new(ui.clone()).accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(server)
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+
+    let rules = Loader::new(false);
+    let loggers = Arc::new(LoggerManager::new());
+    let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
+    let handle = tokio::runtime::Handle::current();
+    let client = {
+        let (rules, stats) = (rules.clone(), stats.clone());
+        let cfg = cfg_file.to_str().unwrap().to_string();
+        tokio::task::spawn_blocking(move || Client::new(handle, "", &cfg, stats, rules, loggers))
+            .await
+            .unwrap()
+    };
+    assert_eq!(client.default_action(), "allow");
+    client.send_warning_alert("queued before connecting");
+    client.connect();
+
+    wait_for("subscription", || ui.state.lock().unwrap().subscribed.is_some()).await;
+    wait_for("connected", || client.connected()).await;
+    wait_for("pings", || ui.state.lock().unwrap().pings >= 2).await;
+    wait_for("queued alert", || !ui.state.lock().unwrap().alerts.is_empty()).await;
+    let sub = ui.state.lock().unwrap().subscribed.clone().unwrap();
+    assert!(sub.config.contains("DefaultAction"));
+    // connected: the GUI's default action applies
+    assert_eq!(client.default_action(), "deny");
+
+    // AskRule: the daemon blocks a worker thread while the user answers.
+    let mut p = Process::empty(4242, "curl");
+    p.path = "/usr/bin/curl".into();
+    let con = Connection::new("tcp", "10.0.0.2".parse().unwrap(), 40000, "1.1.1.1".parse().unwrap(), 443, Arc::new(p));
+    let c2 = client.clone();
+    let rule = tokio::task::spawn_blocking(move || c2.ask(&con)).await.unwrap().unwrap();
+    assert_eq!(rule.action, "allow");
+    assert_eq!(rule.operator.data, "/usr/bin/curl");
+    assert_eq!(ui.state.lock().unwrap().asked[0].dst_port, 443);
+
+    // Notifications: add a rule, then delete it.
+    wait_for("notification stream", || ui.to_daemon.lock().unwrap().is_some()).await;
+    let tx = ui.to_daemon.lock().unwrap().clone().unwrap();
+    let new_rule = pb::Rule {
+        name: "000-from-gui".into(),
+        enabled: true,
+        action: "deny".into(),
+        duration: "always".into(),
+        operator: Some(pb::Operator {
+            r#type: "simple".into(),
+            operand: "dest.port".into(),
+            data: "23".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    tx.send(Ok(pb::Notification {
+        id: 11,
+        r#type: pb::Action::ChangeRule as i32,
+        rules: vec![new_rule.clone()],
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for("change rule reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 11)).await;
+    assert!(rules.get("000-from-gui").is_some());
+    assert!(rules_dir.join("000-from-gui.json").exists());
+
+    tx.send(Ok(pb::Notification {
+        id: 12,
+        r#type: pb::Action::DeleteRule as i32,
+        rules: vec![new_rule],
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for("delete rule reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 12)).await;
+    assert!(rules.get("000-from-gui").is_none());
+    assert!(!rules_dir.join("000-from-gui.json").exists());
+
+    let replies = ui.state.lock().unwrap().replies.clone();
+    assert!(replies.iter().filter(|r| r.id >= 11).all(|r| r.code == pb::NotificationReplyCode::Ok as i32));
+
+    // CHANGE_CONFIG is applied and persisted.
+    tx.send(Ok(pb::Notification {
+        id: 13,
+        r#type: pb::Action::ChangeConfig as i32,
+        data: std::fs::read_to_string(&cfg_file).unwrap().replace("\"once\"", "\"until restart\""),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for("change config reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 13)).await;
+    assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
+    assert_eq!(client.default_duration(), "until restart");
+
+    client.close();
+}

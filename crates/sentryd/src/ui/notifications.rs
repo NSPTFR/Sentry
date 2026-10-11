@@ -1,0 +1,244 @@
+//! Subscription and the bidirectional notifications stream.
+
+use super::Client;
+use crate::config::Config;
+use crate::rule::{Rule, ALWAYS};
+use crate::{firewall, tasks};
+use sentry_proto::protocol as pb;
+use pb::Action;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
+
+type Replies = mpsc::Sender<pb::NotificationReply>;
+
+fn reply(id: u64, data: String, err: Option<String>) -> pb::NotificationReply {
+    match err {
+        Some(e) => pb::NotificationReply {
+            id,
+            code: pb::NotificationReplyCode::Error as i32,
+            data: e,
+        },
+        None => pb::NotificationReply {
+            id,
+            code: pb::NotificationReplyCode::Ok as i32,
+            data,
+        },
+    }
+}
+
+async fn send(tx: &Replies, id: u64, err: Option<String>) {
+    let _ = tx.send(reply(id, String::new(), err)).await;
+}
+
+impl Client {
+    fn current_generation(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    pub(super) async fn subscribe(self: Arc<Self>, generation: u64) {
+        let Some(mut client) = self.grpc() else { return };
+        let cfg = {
+            let me = self.clone();
+            tokio::task::spawn_blocking(move || me.client_config()).await.unwrap_or_default()
+        };
+        let mut req = tonic::Request::new(cfg);
+        req.set_timeout(Duration::from_secs(10));
+        match client.subscribe(req).await {
+            Ok(r) => {
+                if let Ok(gui) = Config::parse(&r.get_ref().config) {
+                    if !gui.default_action.is_empty() {
+                        self.defaults.write().connected_action = gui.default_action;
+                    }
+                }
+            }
+            Err(e) => {
+                crate::error!("Subscribing to GUI {}", e);
+                self.disconnect();
+                return;
+            }
+        }
+        self.listen_for_notifications(client, generation).await;
+    }
+
+    async fn listen_for_notifications(self: Arc<Self>, mut client: pb::ui_client::UiClient<tonic::transport::Channel>, generation: u64) {
+        let (tx, rx) = mpsc::channel::<pb::NotificationReply>(64);
+        let _ = tx.send(reply(0, String::new(), None)).await;
+        let mut stream = match client.notifications(ReceiverStream::new(rx)).await {
+            Ok(s) => s.into_inner(),
+            Err(e) => {
+                crate::error!("establishing notifications channel {}", e);
+                return;
+            }
+        };
+        crate::info!("Start receiving notifications");
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let msg = tokio::select! {
+                m = stream.next() => m,
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    if self.current_generation() != generation {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            match msg {
+                None => {
+                    crate::warning!("notification channel closed by the server");
+                    break;
+                }
+                Some(Err(e)) => {
+                    crate::error!("getting notifications: {}", e);
+                    break;
+                }
+                Some(Ok(ntf)) => {
+                    if ntf.r#type <= Action::None as i32 {
+                        crate::debug!("Server ordered to close notifications");
+                        break;
+                    }
+                    let me = self.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move { me.handle_notification(ntf, tx).await });
+                }
+            }
+        }
+        crate::info!("Stop receiving notifications");
+        if self.current_generation() == generation {
+            self.disconnect();
+        }
+    }
+
+    async fn handle_notification(self: Arc<Self>, ntf: pb::Notification, tx: Replies) {
+        let id = ntf.id;
+        let action = Action::try_from(ntf.r#type).unwrap_or(Action::None);
+        crate::debug!("[notification] {:?}, id: {}", action, id);
+        match action {
+            Action::TaskStart => self.task_start(ntf, tx).await,
+            Action::TaskStop => {
+                let res = tasks::parse_notification(&ntf.data).map(|(name, data)| {
+                    if let Some(key) = tasks::task_key_for_stop(&name, &data) {
+                        self.tasks.remove_task(&key);
+                    }
+                });
+                send(&tx, id, res.err().map(|e| format!("Error stopping task: {e}"))).await;
+            }
+            Action::ReloadFwRules => {
+                crate::info!("[notification] reloading firewall");
+                let res = match ntf.sys_firewall {
+                    Some(fw) => tokio::task::spawn_blocking(move || firewall::save_configuration(&fw))
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e))
+                        .and_then(|r| r),
+                    None => Err(anyhow::anyhow!("Error reloading firewall, invalid rules")),
+                };
+                send(&tx, id, res.err().map(|e| e.to_string())).await;
+            }
+            _ => {
+                let me = self.clone();
+                let err = tokio::task::spawn_blocking(move || me.handle_sync(action, &ntf))
+                    .await
+                    .unwrap_or_else(|e| Some(e.to_string()));
+                send(&tx, id, err).await;
+            }
+        }
+    }
+
+    /// Notifications that only touch local state (may block on disk/fw).
+    fn handle_sync(&self, action: Action, ntf: &pb::Notification) -> Option<String> {
+        match action {
+            Action::ChangeConfig => {
+                crate::info!("[notification] Reloading configuration");
+                let cfg = match Config::parse(&ntf.data) {
+                    Ok(c) => c,
+                    Err(e) => return Some(e.to_string()),
+                };
+                if let Err(e) = self.apply_configuration(true, cfg) {
+                    return Some(e);
+                }
+                crate::config::save(&self.config_file, &ntf.data).err().map(|e| e.to_string())
+            }
+            Action::EnableInterception => {
+                crate::info!("[notification] starting interception");
+                firewall::enable_interception().err().map(|e| e.to_string())
+            }
+            Action::DisableInterception => {
+                crate::info!("[notification] stopping interception");
+                firewall::disable_interception().err().map(|e| e.to_string())
+            }
+            Action::EnableRule | Action::DisableRule | Action::ChangeRule => {
+                let mut err = None;
+                for pr in &ntf.rules {
+                    let mut r = match Rule::deserialize(pr) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            err = Some(format!("Invalid rule, {e}"));
+                            continue;
+                        }
+                    };
+                    match action {
+                        Action::EnableRule => r.enabled = true,
+                        Action::DisableRule => r.enabled = false,
+                        _ => {}
+                    }
+                    crate::info!("[notification] {:?}: {}", action, r);
+                    let save = r.duration == ALWAYS;
+                    if let Err(e) = self.rules.replace(r, save) {
+                        crate::warning!("[notification] Error changing rule: {}", e);
+                        err = Some(e.to_string());
+                    }
+                }
+                err
+            }
+            Action::DeleteRule => {
+                let mut err = None;
+                for r in &ntf.rules {
+                    crate::info!("[notification] delete rule: {}", r.name);
+                    if let Err(e) = self.rules.delete(&r.name) {
+                        crate::error!("[notification] Error deleting rule: {}", e);
+                        err = Some(e.to_string());
+                    }
+                }
+                err
+            }
+            Action::LogLevel => match ntf.data.trim().parse::<i32>() {
+                Ok(l) => {
+                    crate::log::set_log_level(l);
+                    None
+                }
+                Err(e) => Some(format!("invalid log level: {e}")),
+            },
+            _ => {
+                crate::debug!("unhandled notification: {:?}", action);
+                None
+            }
+        }
+    }
+
+    async fn task_start(&self, ntf: pb::Notification, tx: Replies) {
+        let id = ntf.id;
+        let started = tasks::parse_notification(&ntf.data)
+            .and_then(|(name, data)| tasks::from_notification(&name, &data))
+            .and_then(|(key, task)| self.tasks.add_task(key, task, true));
+        let mut outputs = match started {
+            Ok(rx) => rx,
+            Err(e) => {
+                crate::error!("TaskStart error: {}, {}", e, ntf.data);
+                send(&tx, id, Some(e.to_string())).await;
+                return;
+            }
+        };
+        while let Some(out) = outputs.recv().await {
+            let r = match out {
+                tasks::TaskOutput::Data(d) => reply(id, d, None),
+                tasks::TaskOutput::Error(e) => reply(id, String::new(), Some(e)),
+            };
+            if tx.send(r).await.is_err() {
+                break;
+            }
+        }
+    }
+}

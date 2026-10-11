@@ -154,13 +154,17 @@ pub fn get_socket_info(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, d
     let (family, ipproto) = proto_params(proto);
     let mut uid: i64 = -1;
     let mut inodes = Vec::new();
-    let socks = match get(family, ipproto, src_port) {
+    let mut socks = match get(family, ipproto, src_port) {
         Ok(s) => s,
         Err(e) => {
             crate::debug!("netlink socket error: {} - {}:{} -> {}:{}", e, src_port, src, dst, dst_port);
             return (uid, inodes);
         }
     };
+    // IPv4 traffic of dual-stack (AF_INET6) sockets is only listed there.
+    if socks.is_empty() && family == libc::AF_INET as u8 && crate::core::ipv6_enabled() {
+        socks = get(libc::AF_INET6 as u8, ipproto, src_port).unwrap_or_default();
+    }
     for s in &socks {
         if s.uid != u32::MAX {
             uid = s.uid as i64;

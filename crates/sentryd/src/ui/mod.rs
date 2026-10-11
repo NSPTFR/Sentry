@@ -1,0 +1,474 @@
+//! gRPC client towards the GUI (port of `daemon/ui`). The daemon is the
+//! gRPC *client*: it connects to the UI server, pings it with statistics,
+//! asks it what to do with unknown connections and listens for
+//! notifications (rule / config / firewall changes, tasks).
+
+mod alerts;
+mod notifications;
+pub mod transport;
+
+use crate::config::{self, Config};
+use crate::conman::Connection;
+use crate::loggers::LoggerManager;
+use crate::rule::{Loader, Rule, ALLOW, DENY, ONCE};
+use crate::statistics::Statistics;
+use crate::tasks::TaskManager;
+use crate::{firewall, netlink, procmon};
+use notify::Watcher;
+use parking_lot::{Mutex, RwLock};
+use sentry_proto::protocol as pb;
+use sentry_proto::protocol::ui_client::UiClient;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tonic::transport::Channel;
+
+pub use alerts::{new_alert, AlertData};
+
+const MAX_QUEUED_ALERTS: usize = 1024;
+/// `"Firewall": "none"` leaves the system firewall alone: the NFQUEUE rules
+/// must then be set up by the administrator.
+pub const FIREWALL_NONE: &str = "none";
+const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Defaults {
+    /// Applied when the GUI is not connected (from the daemon config).
+    disconnected_action: String,
+    disconnected_duration: String,
+    /// Applied when the GUI is connected but busy (from the GUI config).
+    connected_action: String,
+}
+
+pub struct Client {
+    me: Weak<Client>,
+    rt: tokio::runtime::Handle,
+    config_file: String,
+    config: RwLock<Config>,
+    address: RwLock<String>,
+    rules: Arc<Loader>,
+    stats: Arc<Statistics>,
+    loggers: Arc<LoggerManager>,
+    pub tasks: Arc<TaskManager>,
+    grpc: RwLock<Option<UiClient<Channel>>>,
+    connected: AtomicBool,
+    is_asking: AtomicBool,
+    defaults: RwLock<Defaults>,
+    alerts_tx: mpsc::Sender<pb::Alert>,
+    connected_tx: tokio::sync::watch::Sender<bool>,
+    /// Bumped on every (re)connection so stale notification loops exit.
+    generation: Mutex<u64>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    config_watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    polling: AtomicBool,
+}
+
+impl Client {
+    /// Creates the client and applies the on-disk configuration (which also
+    /// initializes the firewall), like upstream's `ui.NewClient`.
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        socket_path: &str,
+        config_file: &str,
+        stats: Arc<Statistics>,
+        rules: Arc<Loader>,
+        loggers: Arc<LoggerManager>,
+    ) -> Arc<Client> {
+        let (alerts_tx, alerts_rx) = mpsc::channel(MAX_QUEUED_ALERTS);
+        let (connected_tx, _) = tokio::sync::watch::channel(false);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let mut cfg = Config::default();
+        cfg.rules.path = rules.path();
+        let c = Arc::new_cyclic(|me| Client {
+            me: me.clone(),
+            rt: rt.clone(),
+            config_file: if config_file.is_empty() { config::DEFAULT_CONFIG_FILE.into() } else { config_file.into() },
+            config: RwLock::new(cfg),
+            address: RwLock::new(String::new()),
+            rules,
+            stats,
+            loggers,
+            tasks: {
+                let _g = rt.enter();
+                TaskManager::new()
+            },
+            grpc: RwLock::new(None),
+            connected: AtomicBool::new(false),
+            is_asking: AtomicBool::new(false),
+            defaults: RwLock::new(Defaults {
+                disconnected_action: ALLOW.into(),
+                disconnected_duration: ONCE.into(),
+                connected_action: DENY.into(),
+            }),
+            alerts_tx,
+            connected_tx,
+            generation: Mutex::new(0),
+            shutdown,
+            config_watcher: Mutex::new(None),
+            polling: AtomicBool::new(false),
+        });
+        rt.spawn(alerts::dispatcher(c.clone(), alerts_rx));
+        c.load_disk_configuration(false);
+        if !socket_path.is_empty() {
+            *c.address.write() = socket_path.to_string();
+        }
+        let tasks_path = c.config.read().tasks.config_path.clone();
+        if let Err(e) = c.tasks.load_task_file(&tasks_path) {
+            crate::warning!("error loading tasks file {}: {}", tasks_path, e);
+        }
+        c
+    }
+
+    fn arc(&self) -> Arc<Client> {
+        self.me.upgrade().expect("client alive")
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.read().clone()
+    }
+
+    pub fn intercept_unknown(&self) -> bool {
+        self.config.read().intercept_unknown
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn default_action(&self) -> String {
+        let d = self.defaults.read();
+        if self.connected() {
+            d.connected_action.clone()
+        } else {
+            d.disconnected_action.clone()
+        }
+    }
+
+    pub fn default_duration(&self) -> String {
+        self.defaults.read().disconnected_duration.clone()
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.is_asking.load(Ordering::Relaxed)
+    }
+
+    /// Marks the client as busy asking; returns false if it already was.
+    pub fn try_start_asking(&self) -> bool {
+        self.is_asking
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub fn stop_asking(&self) {
+        self.is_asking.store(false, Ordering::Release);
+    }
+
+    /// Starts the background connection poller.
+    pub fn connect(&self) {
+        if self.polling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.rt.spawn(self.arc().poller());
+    }
+
+    pub fn close(&self) {
+        let _ = self.shutdown.send(true);
+        self.tasks.stop_all();
+    }
+
+    async fn poller(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        crate::debug!("UI service poller started for socket {}", self.address.read());
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let address = self.address.read().clone();
+            if address.is_empty() {
+                crate::error!("client.Server address not set, exiting");
+                break;
+            }
+            if !self.connected() {
+                let auth = self.config.read().server.authentication.clone();
+                match transport::connect(&address, &auth).await {
+                    Ok(ch) => {
+                        *self.grpc.write() = Some(UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+                        if self.ping().await.is_ok() {
+                            self.on_status_change(true);
+                        } else {
+                            *self.grpc.write() = None;
+                        }
+                    }
+                    Err(e) => crate::debug!("Error while connecting to UI service: {}", e),
+                }
+            } else if let Err(e) = self.ping().await {
+                crate::debug!("Error while pinging UI service: {}", e);
+                self.on_status_change(false);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+        self.polling.store(false, Ordering::SeqCst);
+        crate::info!("uiClient exit");
+    }
+
+    fn on_status_change(&self, connected: bool) {
+        if connected == self.connected.swap(connected, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.connected_tx.send(connected);
+        if connected {
+            crate::info!("Connected to the UI service on {}", self.address.read());
+            let generation = {
+                let mut g = self.generation.lock();
+                *g += 1;
+                *g
+            };
+            self.rt.spawn(self.arc().subscribe(generation));
+        } else {
+            crate::error!("Connection to the UI service lost.");
+            self.disconnect();
+        }
+    }
+
+    fn disconnect(&self) {
+        *self.grpc.write() = None;
+        *self.generation.lock() += 1;
+        if self.connected.swap(false, Ordering::SeqCst) {
+            let _ = self.connected_tx.send(false);
+        }
+        self.tasks.stop_temp_tasks();
+    }
+
+    fn grpc(&self) -> Option<UiClient<Channel>> {
+        self.grpc.read().clone()
+    }
+
+    async fn ping(&self) -> anyhow::Result<()> {
+        let mut client = self.grpc().ok_or_else(|| anyhow::anyhow!("service is not connected"))?;
+        let id = crate::core::unix_nanos();
+        let req = pb::PingRequest {
+            id,
+            stats: Some(self.stats.serialize()),
+        };
+        let mut req = tonic::Request::new(req);
+        req.set_timeout(Duration::from_secs(1));
+        let pong = tokio::time::timeout(Duration::from_secs(2), client.ping(req)).await??;
+        if pong.get_ref().id != id {
+            anyhow::bail!("Expected pong with id 0x{:x}, got 0x{:x}", id, pong.get_ref().id);
+        }
+        Ok(())
+    }
+
+    /// Asks the user what to do with `con` (blocking the calling thread).
+    pub fn ask(&self, con: &Connection) -> Option<Rule> {
+        let mut client = self.grpc()?;
+        let req = con.serialize();
+        let res = self.rt.block_on(async move {
+            let mut r = tonic::Request::new(req);
+            r.set_timeout(ASK_TIMEOUT);
+            tokio::time::timeout(ASK_TIMEOUT, client.ask_rule(r)).await
+        });
+        match res {
+            Ok(Ok(reply)) => match Rule::deserialize(reply.get_ref()) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    crate::warning!("Invalid rule received: {}", e);
+                    None
+                }
+            },
+            Ok(Err(e)) => {
+                crate::warning!("Error while asking for rule: {} - {}", e, con);
+                None
+            }
+            Err(_) => {
+                crate::warning!("Timeout while asking for rule: {}", con);
+                None
+            }
+        }
+    }
+
+    pub fn post_alert(&self, atype: pb::alert::Type, what: pb::alert::What, action: pb::alert::Action, prio: pb::alert::Priority, data: AlertData) {
+        let alert = new_alert(atype, what, action, prio, data);
+        if self.alerts_tx.try_send(alert).is_err() {
+            crate::debug!("PostAlert() queue full, dropping alert");
+        }
+    }
+
+    pub fn send_info_alert(&self, msg: &str) {
+        self.post_alert(pb::alert::Type::Info, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::Low, AlertData::Text(msg.into()));
+    }
+
+    pub fn send_warning_alert(&self, msg: &str) {
+        self.post_alert(pb::alert::Type::Warning, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::Medium, AlertData::Text(msg.into()));
+    }
+
+    pub fn send_error_alert(&self, msg: &str) {
+        self.post_alert(pb::alert::Type::Error, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::High, AlertData::Text(msg.into()));
+    }
+
+    fn client_config(&self) -> pb::ClientConfig {
+        let raw = std::fs::read_to_string(&self.config_file).unwrap_or_default();
+        let sysfw = match firewall::serialize() {
+            Ok(fw) => Some(fw),
+            Err(e) => {
+                crate::warning!("firewall.Serialize() error: {}", e);
+                None
+            }
+        };
+        pb::ClientConfig {
+            id: 0,
+            name: crate::core::hostname(),
+            version: crate::core::kernel_version(),
+            is_firewall_running: firewall::is_running(),
+            config: raw.replace('\n', ""),
+            log_level: crate::log::get_log_level().max(0) as u32,
+            rules: self.rules.get_all().iter().map(|r| r.serialize()).collect(),
+            system_firewall: sysfw,
+        }
+    }
+
+    // ---- configuration -------------------------------------------------
+
+    fn load_disk_configuration(&self, reload: bool) {
+        match Config::load(&self.config_file) {
+            Ok((cfg, _)) => {
+                if let Err(e) = self.apply_configuration(reload, cfg) {
+                    crate::error!("[client] error loading config file: {}", e);
+                    self.send_warning_alert(&e);
+                }
+            }
+            Err(e) => crate::warning!("[config] Error loading configuration from disk {}: {}", self.config_file, e),
+        }
+        if !reload {
+            self.watch_config_file();
+        }
+    }
+
+    fn watch_config_file(&self) {
+        let me = self.me.clone();
+        let file = std::path::PathBuf::from(&self.config_file);
+        let watched = file.clone();
+        let handler = move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if !ev.paths.iter().any(|p| p.file_name() == watched.file_name()) {
+                return;
+            }
+            if matches!(ev.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
+                if let Some(c) = me.upgrade() {
+                    crate::info!("[config] configuration file changed, reloading");
+                    c.load_disk_configuration(true);
+                }
+            }
+        };
+        let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ".".into());
+        match notify::recommended_watcher(handler) {
+            Ok(mut w) => match w.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => *self.config_watcher.lock() = Some(w),
+                Err(e) => crate::error!("[config] Could not watch path: {}", e),
+            },
+            Err(e) => crate::error!("[config] Could not watch path: {}", e),
+        }
+    }
+
+    /// Applies a new configuration, reloading only what changed.
+    pub fn apply_configuration(&self, reload: bool, mut new: Config) -> Result<(), String> {
+        let old = self.config.read().clone();
+        let mut err = None;
+
+        if let Some(level) = new.log_level {
+            crate::log::set_log_level(level);
+        }
+        crate::log::set_log_utc(new.log_utc);
+        crate::log::set_log_micro(new.log_micro);
+        if !new.server.log_file.is_empty() && new.server.log_file != old.server.log_file {
+            crate::debug!("[config] using config.server.logfile: {}", new.server.log_file);
+            if let Err(e) = crate::log::open_file(&new.server.log_file) {
+                crate::error!("Error opening log file {}: {}", new.server.log_file, e);
+            }
+        }
+        if new.server.loggers != old.server.loggers || !reload {
+            self.loggers.stop();
+            self.loggers.load(&new.server.loggers);
+        }
+        if new.stats != old.stats || !reload {
+            self.stats.set_limits(&new.stats);
+        }
+
+        let auth_changed = new.server.authentication != old.server.authentication;
+        if new.server.address.is_empty() {
+            self.address.write().clear();
+        } else if new.server.address != old.server.address || auth_changed {
+            let was_empty = self.address.read().is_empty();
+            *self.address.write() = new.server.address.clone();
+            if reload {
+                self.disconnect();
+                if was_empty {
+                    self.connect();
+                }
+            }
+        }
+
+        {
+            let mut d = self.defaults.write();
+            if !new.default_action.is_empty() {
+                d.disconnected_action = new.default_action.clone();
+            }
+            if !new.default_duration.is_empty() {
+                d.disconnected_duration = new.default_duration.clone();
+            }
+        }
+
+        self.rules.enable_checksums(new.rules.enable_checksums);
+        if new.rules.path.is_empty() || old.rules.path != new.rules.path || !reload {
+            if let Err(e) = self.rules.reload(&new.rules.path) {
+                crate::error!("[config] error loading rules from {}: {}", new.rules.path, e);
+            }
+        }
+
+        let reload_proc = old.proc_monitor_method.is_empty() || new.proc_monitor_method != old.proc_monitor_method;
+        if reload_proc {
+            if let Err(e) = procmon::set_monitor_method(&new.proc_monitor_method) {
+                crate::warning!("{}", e);
+                new.proc_monitor_method = procmon::METHOD_PROC.into();
+                err = Some(e);
+            }
+        }
+
+        let old_fw = if old.firewall.is_empty() { "iptables" } else { old.firewall.as_str() };
+        let fw_disabled = new.firewall == FIREWALL_NONE;
+        let reload_fw = !fw_disabled
+            && (!firewall::is_running() || old_fw != new.firewall || new.fw_options != old.fw_options);
+        if fw_disabled && firewall::is_running() {
+            firewall::stop();
+        }
+        if reload_fw {
+            crate::debug!("[config] reloading config.firewall");
+            if let Err(e) = firewall::reload(
+                &new.firewall,
+                &new.fw_options.config_path,
+                &new.fw_options.monitor_interval,
+                new.fw_options.queue_bypass,
+                new.fw_options.queue_num,
+            ) {
+                crate::error!("[config] firewall reload error: {}", e);
+                err = Some(format!("firewall error: {e}"));
+            }
+        }
+        if (reload_proc || reload_fw) && new.internal.flush_conns_on_start {
+            crate::debug!("[config] flushing established connections");
+            netlink::flush_connections();
+        }
+
+        if reload && new.tasks.config_path != old.tasks.config_path {
+            if let Err(e) = self.tasks.load_task_file(&new.tasks.config_path) {
+                crate::debug!("[config] config.TasksOptions reload error: {}", e);
+            }
+        }
+
+        *self.config.write() = new;
+        err.map_or(Ok(()), Err)
+    }
+}
