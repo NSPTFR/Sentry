@@ -18,6 +18,8 @@ use tokio::sync::oneshot;
 
 /// How long to wait for a daemon to acknowledge a notification.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stopped server may wait for its connections to close.
+const SERVER_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ServerState {
@@ -36,7 +38,8 @@ pub struct Core {
     db: RwLock<Arc<Db>>,
     rt: tokio::runtime::Handle,
     server: RwLock<ServerState>,
-    server_stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// Stops the running server; its task ends once the socket is released.
+    server_stop: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     tokens: AtomicU64,
     seen_events: Mutex<std::collections::HashMap<String, std::collections::HashSet<i64>>>,
     version_warned: std::sync::atomic::AtomicBool,
@@ -132,19 +135,33 @@ impl Core {
 
     fn start_server(self: &Arc<Self>) {
         let (tx, rx) = oneshot::channel::<()>();
-        if let Some(old) = self.server_stop.lock().replace(tx) {
-            let _ = old.send(());
-        }
+        let mut slot = self.server_stop.lock();
+        let previous = slot.take();
         let core = self.clone();
-        self.rt.spawn(async move {
-            // Give a previous server time to release the socket.
+        let task = self.rt.spawn(async move {
+            // Wait for a previous server to release its socket.
+            if let Some((stop, task)) = previous {
+                let _ = stop.send(());
+                let _ = task.await;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
             let addr = core.settings.read().server.address.clone();
-            if let Err(e) = crate::server::serve(core.clone(), async {
-                let _ = rx.await;
-            })
-            .await
-            {
+            let (graceful_tx, graceful_rx) = oneshot::channel::<()>();
+            let serve = crate::server::serve(core.clone(), async {
+                let _ = graceful_rx.await;
+            });
+            tokio::pin!(serve);
+            let res = tokio::select! {
+                res = &mut serve => res,
+                _ = rx => {
+                    // A graceful shutdown waits for the daemons' streams to
+                    // end, which they don't: bound it, then drop the server
+                    // (and its listener). Open connections finish on their own.
+                    let _ = graceful_tx.send(());
+                    tokio::time::timeout(SERVER_GRACE, &mut serve).await.unwrap_or(Ok(()))
+                }
+            };
+            if let Err(e) = res {
                 let msg = format!("unable to listen on {addr}: {e}");
                 eprintln!("{msg}");
                 {
@@ -156,10 +173,11 @@ impl Core {
                 core.bus.publish(bus::TOPIC_STATUS, json!({"listening": false}));
             }
         });
+        *slot = Some((tx, task));
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.server_stop.lock().take() {
+        if let Some((tx, _)) = self.server_stop.lock().take() {
             let _ = tx.send(());
         }
     }
@@ -454,6 +472,10 @@ impl Core {
                 }
                 self.bus.publish(bus::TOPIC_SETTINGS, Value::Null);
                 Ok(Value::Null)
+            }
+            "settings.validate" => {
+                let s: Settings = serde_json::from_value(args).map_err(err)?;
+                Ok(validate_settings(&s))
             }
             "prompt.current" => Ok(self.prompts.current().unwrap_or(Value::Null)),
             "prompt.pause" => {
@@ -865,6 +887,176 @@ impl Core {
             other => Err(format!("unknown method {other}")),
         }
     }
+}
+
+/// Checks settings before they are applied. Returns `settings` (completed
+/// with the defaults: `{}` gives the default settings), `errors` and
+/// `warnings` (messages keyed by field, e.g. "server.address") and
+/// `missedPrompt` (`{title, body}`: the missed-prompt notification for a
+/// sample connection).
+fn validate_settings(s: &Settings) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let mut errors = serde_json::Map::new();
+    let mut warnings = serde_json::Map::new();
+    let mut error = |k: &str, m: String| {
+        errors.entry(k).or_insert(Value::String(m));
+    };
+    let io_text = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => "file not found".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        _ => e.to_string(),
+    };
+
+    let mut unix = false;
+    match crate::server::parse_address(s.server.address.trim()) {
+        Ok(crate::server::Listen::Unix(path)) => {
+            unix = true;
+            let p = Path::new(&path);
+            match p.parent() {
+                _ if !p.is_absolute() => {
+                    error("server.address", "the socket path must be absolute".into());
+                }
+                Some(dir) if !dir.is_dir() => {
+                    error("server.address", format!("directory {} does not exist", dir.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(crate::server::Listen::Abstract(name)) => {
+            unix = true;
+            if name.is_empty() {
+                error("server.address", "the socket name is empty".into());
+            }
+        }
+        Ok(crate::server::Listen::Tcp(_)) => {}
+        Err(e) => {
+            error("server.address", e.to_string());
+        }
+    }
+    let mutual = s.server.auth_type == "tls-mutual";
+    match s.server.auth_type.as_str() {
+        "" | "simple" => {}
+        "tls-simple" | "tls-mutual" if unix => {
+            warnings.insert(
+                "server.authType".into(),
+                "TLS only applies to TCP addresses: unix sockets are not encrypted".into(),
+            );
+        }
+        "tls-simple" | "tls-mutual" => {
+            let files = [
+                ("server.serverCert", &s.server.server_cert, true, false),
+                ("server.serverKey", &s.server.server_key, true, true),
+                ("server.caCert", &s.server.ca_cert, mutual, false),
+            ];
+            for (key, path, needed, secret) in files {
+                if !needed {
+                    continue;
+                }
+                if path.trim().is_empty() {
+                    error(key, "required for TLS".into());
+                    continue;
+                }
+                match std::fs::metadata(path) {
+                    Err(e) => {
+                        error(key, io_text(e));
+                    }
+                    Ok(m) if !m.is_file() => {
+                        error(key, "not a file".into());
+                    }
+                    Ok(m) => {
+                        if let Err(e) = std::fs::File::open(path) {
+                            error(key, io_text(e));
+                        } else if secret && m.permissions().mode() & 0o077 != 0 {
+                            warnings.insert(
+                                key.into(),
+                                format!(
+                                    "other users can read it (mode {:04o}): it should be 0600",
+                                    m.permissions().mode() & 0o7777
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            error("server.authType", format!("unknown authentication type \"{other}\""));
+        }
+    }
+
+    let db = s.db.file.trim();
+    if !db.is_empty() {
+        let p = Path::new(db);
+        match p.parent() {
+            _ if !p.is_absolute() => {
+                error("db.file", "the database path must be absolute".into());
+            }
+            _ if p.is_dir() => {
+                error("db.file", "this is a directory".into());
+            }
+            Some(dir) if !dir.is_dir() => {
+                error("db.file", format!("directory {} does not exist", dir.display()));
+            }
+            _ => {}
+        }
+    }
+
+    let p = &s.prompt;
+    if !rulebuilder::ACTIONS.contains(&p.default_action.as_str()) {
+        error(
+            "prompt.defaultAction",
+            format!("invalid action \"{}\"", p.default_action),
+        );
+    }
+    if !rulebuilder::DURATIONS.contains(&p.default_duration.as_str()) {
+        error(
+            "prompt.defaultDuration",
+            format!("invalid duration \"{}\"", p.default_duration),
+        );
+    }
+    if !rulebuilder::DEFAULT_TARGETS.contains(&p.default_target.as_str()) {
+        error(
+            "prompt.defaultTarget",
+            format!("invalid target \"{}\"", p.default_target),
+        );
+    }
+    if !["center", "top-right", "bottom-right", "top-left", "bottom-left"].contains(&p.position.as_str()) {
+        error("prompt.position", format!("invalid position \"{}\"", p.position));
+    }
+
+    let conn = pb::Connection {
+        protocol: "tcp".into(),
+        src_ip: "192.168.1.20".into(),
+        src_port: 43512,
+        dst_ip: "198.51.100.7".into(),
+        dst_host: "kde.org".into(),
+        dst_port: 443,
+        user_id: 1000,
+        process_id: 4242,
+        process_path: "/usr/bin/curl".into(),
+        process_cwd: "/home/user".into(),
+        process_args: vec!["curl".into(), "https://kde.org".into()],
+        ..Default::default()
+    };
+    let rule = pb::Rule {
+        action: p.default_action.clone(),
+        ..Default::default()
+    };
+    let body = crate::prompt::missed_prompt_text(
+        &s.ui.missed_prompt_template,
+        "ipv4:192.168.1.20",
+        "laptop",
+        &conn,
+        &rule,
+    );
+    json!({
+        "settings": s,
+        "errors": errors,
+        "warnings": warnings,
+        "missedPrompt": {"title": conn.process_path, "body": body},
+    })
 }
 
 /// JSON with 4-space indentation, as upstream sends daemon configs.

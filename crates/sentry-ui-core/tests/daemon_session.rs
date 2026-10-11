@@ -461,3 +461,125 @@ async fn prompt_times_out_with_defaults() {
     assert_eq!(rule.operator.unwrap().data, "/bin/nc");
     core.stop();
 }
+
+/// Changing a server setting restarts the server on the same socket, even
+/// though a daemon keeps its notifications stream open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_restarts_with_a_daemon_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(
+        settings.clone(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    core.start();
+    let mut client = connect(sock.clone()).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "testhost".into(),
+            config: "{}".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(pb::NotificationReply::default()).await.unwrap();
+    let _stream = client
+        .notifications(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+
+    settings.server.node_timeout_secs = 30;
+    core.call("settings.set", serde_json::to_value(&settings).unwrap())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let state = core.server_state();
+    assert!(state.listening && state.error.is_empty(), "{state:?}");
+    let mut again = connect(sock).await;
+    again
+        .subscribe(pb::ClientConfig {
+            name: "testhost".into(),
+            config: "{}".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_validation() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let core: Arc<Core> = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let validate = |s: &Settings| {
+        core.call("settings.validate", serde_json::to_value(s).unwrap())
+            .unwrap()
+    };
+
+    let ok = validate(&Settings::default());
+    assert_eq!((&ok["errors"], &ok["warnings"]), (&json!({}), &json!({})));
+    // An empty object gives the defaults.
+    let defaults = core.call("settings.validate", json!({})).unwrap();
+    assert_eq!(defaults["settings"], serde_json::to_value(Settings::default()).unwrap());
+    // The default template, rendered for a sample remote connection.
+    assert_eq!(
+        ok["missedPrompt"]["body"],
+        "deny action applied on node ipv4:192.168.1.20\nCommand line: curl https://kde.org"
+    );
+
+    let mut s = Settings::default();
+    s.server.address = "localhost:50051".into();
+    s.db.file = "events.db".into();
+    s.prompt.default_target = "dst_host".into();
+    s.ui.missed_prompt_template = "%conn.dstport% %conn.process% %node.hostname%".into();
+    let r = validate(&s);
+    for key in ["server.address", "db.file", "prompt.defaultTarget"] {
+        assert!(r["errors"][key].is_string(), "{key}: {r}");
+    }
+    assert_eq!(r["missedPrompt"]["body"], "443 /usr/bin/curl laptop");
+
+    s = Settings::default();
+    s.server.address = format!("unix://{}/missing/osui.sock", dir.path().display());
+    s.server.auth_type = "tls-simple".into();
+    s.db.file = format!("{}/missing/events.db", dir.path().display());
+    let r = validate(&s);
+    assert!(r["errors"]["server.address"]
+        .as_str()
+        .unwrap()
+        .contains("does not exist"));
+    assert!(r["errors"]["db.file"].as_str().unwrap().contains("does not exist"));
+    // TLS is ignored on unix sockets: a warning, no certificate checks.
+    assert!(r["warnings"]["server.authType"].is_string());
+    assert!(r["errors"].get("server.serverCert").is_none());
+
+    let key = dir.path().join("server.key");
+    std::fs::write(&key, "key").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    s = Settings::default();
+    s.server.address = "127.0.0.1:50051".into();
+    s.server.auth_type = "tls-mutual".into();
+    s.server.server_cert = dir.path().join("missing.pem").display().to_string();
+    s.server.server_key = key.display().to_string();
+    s.db.file = dir.path().join("events.db").display().to_string();
+    let r = validate(&s);
+    assert_eq!(r["errors"]["server.serverCert"], "file not found");
+    assert_eq!(r["errors"]["server.caCert"], "required for TLS");
+    assert!(r["errors"].get("server.serverKey").is_none());
+    assert!(r["errors"].get("server.address").is_none());
+    assert!(r["errors"].get("db.file").is_none());
+    assert!(r["warnings"]["server.serverKey"].as_str().unwrap().contains("0600"));
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(validate(&s)["warnings"].get("server.serverKey").is_none());
+}
