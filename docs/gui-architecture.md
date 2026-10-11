@@ -272,9 +272,10 @@ core answers with the default action and the choices last sent to
 - `desktopInfo.cursorScreen()` (context property, `cpp/desktopinfo.h`) gives `{name, x, y, width, height}`: the screen under the mouse pointer and its available area (without panels), in virtual desktop coordinates. The prompt opens there.
 - Pages remember their filters with `state.get`/`state.set` (EventsPage
   under `events`: `limit, action, search, node, sort, desc, columns`;
-  StatsPage under `stats`: `tab, limit, action, search, node`). Drill-down
+  StatsPage under `stats`: `tab, limit, action, search, node`; NetstatPage
+  under `netstat`: `proto, family, state, sort, desc`). Drill-down
   pages (opened with a `filterColumn`) don't. An EventsPage opened with a
-  `nodeFilter` shows that node.
+  `nodeFilter` (a node card's "Show Events") shows that node.
 - `ProcessDetailsPage {node, pid, expectedPath?, pids?}`: with `expectedPath` (the
   executable of an event), a warning says when the PID now belongs to
   another program. `pids` (`[{node, pid}]`, e.g. the processes of an

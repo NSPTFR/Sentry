@@ -41,6 +41,8 @@ Kirigami.ScrollablePage {
         return w ? w.visible : false
     }
     readonly property string guiVersion: (Api.call("app.info") || {}).version || ""
+    /// Replies may arrive after the page is gone.
+    property var _life: ({ alive: true })
 
     title: qsTr("Nodes")
 
@@ -146,7 +148,13 @@ Kirigami.ScrollablePage {
         const req = Object.assign({}, page.interceptionRequests)
         req[addr] = enable
         page.interceptionRequests = req
+        const life = page._life
         Api.request("node.interception", { node: addr, enable: enable }, (ok, result) => {
+            if (!life.alive) {
+                return
+            }
+            // the node changed once its daemon replied: show that state
+            nodesModel.refresh()
             const done = Object.assign({}, page.interceptionRequests)
             delete done[addr]
             page.interceptionRequests = done
@@ -276,11 +284,18 @@ Kirigami.ScrollablePage {
         page.monitorData = data
     }
 
+    /// The node went away: the core forgot its tasks, and its last system
+    /// information is stale. Monitoring starts again when it comes back.
     function forgetTasks(addr) {
         if (page.monitorTasks[addr]) {
             const tasks = Object.assign({}, page.monitorTasks)
             delete tasks[addr]
             page.monitorTasks = tasks
+        }
+        if (page.monitorData[addr]) {
+            const data = Object.assign({}, page.monitorData)
+            delete data[addr]
+            page.monitorData = data
         }
     }
 
@@ -293,6 +308,25 @@ Kirigami.ScrollablePage {
     function exportRules(addr) {
         exportDialog.node = addr
         exportDialog.open()
+    }
+
+    function importRules(addr) {
+        importDialog.node = addr
+        importDialog.open()
+    }
+
+    function confirmForget(addr) {
+        forgetDialog.node = addr
+        forgetDialog.open()
+    }
+
+    function forget(addr) {
+        if (Api.call("node.forget", { node: addr }) !== undefined) {
+            if (page.monitored[addr]) {
+                page.setMonitored(addr, false)
+            }
+            applicationWindow().showPassiveNotification(qsTr("%1 removed from the list").arg(page.nodeTitle(addr)))
+        }
     }
 
     function localPath(url) {
@@ -348,6 +382,41 @@ Kirigami.ScrollablePage {
     }
 
     FolderDialog {
+        id: importDialog
+        property string node
+        title: qsTr("Import Rules to %1").arg(page.nodeTitle(node))
+        onAccepted: {
+            const dir = page.localPath(selectedFolder)
+            const addr = importDialog.node
+            const life = page._life
+            Api.request("rules.import", { dir: dir, node: addr }, (ok, res) => {
+                if (ok && life.alive) {
+                    applicationWindow().showPassiveNotification(
+                        qsTr("%n rule(s) imported to %1", "", res.rules).arg(page.nodeTitle(addr)))
+                }
+            })
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: forgetDialog
+        property string node
+        title: qsTr("Remove %1?").arg(page.nodeTitle(node))
+        subtitle: qsTr("This node is offline. It is removed from the list until it connects again; its events are kept.")
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Remove")
+                icon.name: "edit-delete-remove"
+                onTriggered: {
+                    forgetDialog.close()
+                    page.forget(forgetDialog.node)
+                }
+            }
+        ]
+    }
+
+    FolderDialog {
         id: exportDialog
         property string node
         title: qsTr("Export the Rules of %1").arg(page.nodeTitle(node))
@@ -388,7 +457,9 @@ Kirigami.ScrollablePage {
             }
         }
 
-        delegate: Kirigami.Card {
+        // An AbstractCard: Kirigami.Card's empty banner header has a
+        // negative height, which draws the content over the top border.
+        delegate: Kirigami.AbstractCard {
             id: card
 
             required property string modelData
@@ -406,46 +477,79 @@ Kirigami.ScrollablePage {
             width: ListView.view.width - ListView.view.leftMargin - ListView.view.rightMargin
             padding: Kirigami.Units.largeSpacing * 2
 
-            actions: [
-                Kirigami.Action {
-                    text: qsTr("Configure…")
-                    icon.name: "configure"
-                    tooltip: qsTr("Edit the configuration of this daemon")
-                    enabled: card.online
-                    onTriggered: page.configure(card.addr)
-                },
-                Kirigami.Action {
-                    text: qsTr("System Monitor")
-                    icon.name: "utilities-system-monitor"
-                    tooltip: qsTr("Show the memory, load and uptime of this node, updated every 5 seconds")
-                    checkable: true
-                    checked: card.monitoring
-                    enabled: card.online
-                    onTriggered: {
-                        page.setMonitored(card.addr, !card.monitoring)
-                        checked = Qt.binding(() => card.monitoring)
+            footer: Kirigami.ActionToolBar {
+                position: QQC2.ToolBar.Footer
+                actions: [
+                    Kirigami.Action {
+                        text: qsTr("Configure…")
+                        icon.name: "configure"
+                        tooltip: qsTr("Edit the configuration of this daemon")
+                        enabled: card.online
+                        onTriggered: page.configure(card.addr)
+                    },
+                    Kirigami.Action {
+                        text: qsTr("System Monitor")
+                        icon.name: "utilities-system-monitor"
+                        tooltip: qsTr("Show the memory, load and uptime of this node, updated every 5 seconds")
+                        checkable: true
+                        checked: card.monitoring
+                        // it can be switched off while the node is offline
+                        enabled: card.online || card.monitoring
+                        onTriggered: {
+                            page.setMonitored(card.addr, !card.monitoring)
+                            checked = Qt.binding(() => card.monitoring)
+                        }
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Sockets")
+                        icon.name: "network-connect"
+                        tooltip: qsTr("List the open sockets of this node")
+                        enabled: card.online
+                        onTriggered: applicationWindow().pushPage("NetstatPage", { node: card.addr })
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Show Events")
+                        icon.name: "view-list-details"
+                        tooltip: qsTr("Show the connections of this node")
+                        onTriggered: applicationWindow().showPage("EventsPage", { nodeFilter: card.addr })
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Show Rules")
+                        icon.name: "view-filter"
+                        onTriggered: applicationWindow().showPage("RulesPage", { nodeFilter: card.addr })
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Firewall")
+                        icon.name: "firewall-config"
+                        tooltip: qsTr("Show the system firewall rules of this node")
+                        onTriggered: applicationWindow().showPage("FirewallPage", { node: card.addr })
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Import Rules…")
+                        icon.name: "document-import"
+                        tooltip: qsTr("Send the rules saved as files in a folder to this node")
+                        displayHint: Kirigami.DisplayHint.AlwaysHide
+                        enabled: card.online
+                        onTriggered: page.importRules(card.addr)
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Export Rules…")
+                        icon.name: "document-export"
+                        tooltip: qsTr("Save the rules of this node as files in a folder")
+                        displayHint: Kirigami.DisplayHint.AlwaysHide
+                        enabled: (card.node.rules || 0) > 0
+                        onTriggered: page.exportRules(card.addr)
+                    },
+                    Kirigami.Action {
+                        text: qsTr("Remove from List…")
+                        icon.name: "edit-delete-remove"
+                        tooltip: qsTr("Forget this offline node until it connects again")
+                        displayHint: Kirigami.DisplayHint.AlwaysHide
+                        visible: !card.online
+                        onTriggered: page.confirmForget(card.addr)
                     }
-                },
-                Kirigami.Action {
-                    text: qsTr("Sockets")
-                    icon.name: "network-connect"
-                    tooltip: qsTr("List the open sockets of this node")
-                    enabled: card.online
-                    onTriggered: applicationWindow().pushPage("NetstatPage", { node: card.addr })
-                },
-                Kirigami.Action {
-                    text: qsTr("Show Rules")
-                    icon.name: "view-filter"
-                    onTriggered: applicationWindow().showPage("RulesPage", { nodeFilter: card.addr })
-                },
-                Kirigami.Action {
-                    text: qsTr("Export Rules…")
-                    icon.name: "document-export"
-                    tooltip: qsTr("Save the rules of this node as files in a folder")
-                    enabled: (card.node.rules || 0) > 0
-                    onTriggered: page.exportRules(card.addr)
-                }
-            ]
+                ]
+            }
 
             contentItem: ColumnLayout {
                 spacing: Kirigami.Units.largeSpacing
@@ -457,6 +561,10 @@ Kirigami.ScrollablePage {
 
                     Kirigami.Icon {
                         source: card.addr.startsWith("unix") ? "computer" : "network-server"
+                        // Rendered on its own: otherwise this large icon can
+                        // show through a dialog's message (seen with an
+                        // InlineMessage of NodeConfigDialog over it).
+                        layer.enabled: true
                         opacity: card.online ? 1 : 0.5
                         Layout.preferredWidth: Kirigami.Units.iconSizes.large
                         Layout.preferredHeight: Kirigami.Units.iconSizes.large
@@ -551,9 +659,15 @@ Kirigami.ScrollablePage {
                             source: "data-warning"
                             Layout.preferredWidth: Kirigami.Units.iconSizes.small
                             Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Version mismatch")
+                            Accessible.description: versionTip.text
                             HoverHandler { id: versionHover }
-                            QQC2.ToolTip.visible: versionHover.hovered
-                            QQC2.ToolTip.text: qsTr("The daemon and the GUI versions differ: they might not be fully compatible.")
+                            QQC2.ToolTip {
+                                id: versionTip
+                                visible: versionHover.hovered
+                                text: qsTr("The daemon and the GUI versions differ: they might not be fully compatible.")
+                            }
                         }
                     }
                     Key { text: qsTr("Kernel:") }
@@ -632,8 +746,16 @@ Kirigami.ScrollablePage {
                         Layout.fillWidth: true
                     }
 
+                    QQC2.Label {
+                        visible: !card.online
+                        text: qsTr("Paused while the node is offline.")
+                        color: Kirigami.Theme.disabledTextColor
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+
                     Kirigami.InlineMessage {
-                        visible: card.mon !== null && card.mon.error.length > 0
+                        visible: card.online && card.mon !== null && card.mon.error.length > 0
                         type: Kirigami.MessageType.Warning
                         text: card.mon ? qsTr("Unable to read the system information: %1").arg(card.mon.error) : ""
                         Layout.fillWidth: true
@@ -641,6 +763,7 @@ Kirigami.ScrollablePage {
 
                     GridLayout {
                         readonly property bool loaded: card.mon !== null && card.mon.totalRam !== undefined
+                        visible: card.online
                         columns: card.wide ? 4 : 2
                         rowSpacing: Kirigami.Units.smallSpacing
                         columnSpacing: Kirigami.Units.largeSpacing
@@ -722,6 +845,7 @@ Kirigami.ScrollablePage {
     }
 
     Component.onDestruction: {
+        page._life.alive = false
         for (const addr of Object.keys(page.monitorTasks)) {
             page.stopMonitorTask(addr, page.monitorTasks[addr])
         }
