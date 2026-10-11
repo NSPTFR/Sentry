@@ -459,6 +459,36 @@ Kirigami.Page {
                 .arg(page.pid).arg(page.path).arg(page.expectedPath)
         }
 
+        // the processes of an application (several PIDs): shown whatever
+        // the chosen one's state, so an exited PID never traps the user
+        RowLayout {
+            visible: page.pids.length > 1
+            spacing: Kirigami.Units.smallSpacing
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing * 2
+            Layout.rightMargin: Kirigami.Units.largeSpacing * 2
+            Layout.topMargin: Kirigami.Units.largeSpacing
+
+            QQC2.Label {
+                text: qsTr("Process:")
+            }
+            QQC2.ComboBox {
+                id: pidCombo
+                readonly property bool severalNodes: page.pids.some(p => p.node !== page.pids[0].node)
+                model: page.pids.map(p => pidCombo.severalNodes
+                    ? qsTr("PID %1 on %2").arg(p.pid).arg(p.node) : qsTr("PID %1").arg(p.pid))
+                currentIndex: page.pids.findIndex(p => p.pid === page.pid && p.node === page.node)
+                onActivated: index => page.choose(index)
+                Accessible.name: qsTr("Process")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("The processes of this application: choose the one to inspect")
+            }
+            Item {
+                Layout.fillWidth: true
+            }
+        }
+
         // header: icon, name, command line
         RowLayout {
             visible: page.proc !== null
@@ -485,19 +515,6 @@ Kirigami.Page {
                         text: Format.basename(page.path) || qsTr("Process %1").arg(page.pid)
                         elide: Text.ElideRight
                         Layout.fillWidth: true
-                    }
-                    QQC2.ComboBox {
-                        id: pidCombo
-                        readonly property bool severalNodes: page.pids.some(p => p.node !== page.pids[0].node)
-                        visible: page.pids.length > 1
-                        model: page.pids.map(p => pidCombo.severalNodes
-                            ? qsTr("PID %1 on %2").arg(p.pid).arg(p.node) : qsTr("PID %1").arg(p.pid))
-                        currentIndex: page.pids.findIndex(p => p.pid === page.pid && p.node === page.node)
-                        onActivated: index => page.choose(index)
-                        Accessible.name: qsTr("Process")
-                        QQC2.ToolTip.visible: hovered
-                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                        QQC2.ToolTip.text: qsTr("The processes of this application: choose the one to inspect")
                     }
                     QQC2.Label {
                         text: page.exited ? qsTr("Exited")
