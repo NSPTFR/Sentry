@@ -99,9 +99,10 @@ QQC2.ApplicationWindow {
     }
 
     /// "What" choices: targets with something to match (an empty path
-    /// would match every path-less connection).
+    /// would match every path-less connection), even when it is the
+    /// default target (see showPrompt).
     readonly property var whatModel: prompt
-        ? (prompt.targets || []).filter(t => t.data !== "" || t.key === defaults.target)
+        ? (prompt.targets || []).filter(t => t.data !== "")
             .map(t => ({ key: t.key, text: targetText(t) }))
         : []
     readonly property var ipModel: prompt
@@ -150,7 +151,11 @@ QQC2.ApplicationWindow {
         const d = p.defaults || {}
         detailsButton.checked = false
         advancedButton.checked = promptSettings.showAdvanced === true
-        whatCombo.currentIndex = Math.max(0, indexOfKey(whatModel, d.target))
+        // A default target with nothing to match (e.g. the executable of a
+        // process whose path is unknown) falls back to the port, as
+        // upstream does for path-less connections.
+        const target = indexOfKey(whatModel, d.target)
+        whatCombo.currentIndex = Math.max(0, target >= 0 ? target : indexOfKey(whatModel, "dst_port"))
         durationCombo.currentIndex = Format.indexOfValue(Format.durations, d.duration)
         ipCombo.currentIndex = Math.max(0, indexOfKey(ipModel, d.dstIpTarget))
         dstIpCheck.checked = d.checkDstIp === true
@@ -260,8 +265,20 @@ QQC2.ApplicationWindow {
         return list.findIndex(i => i.key === key)
     }
 
+    /// Button labels with explicit mnemonics (Alt+A / Alt+D / Alt+R): the
+    /// buttons handle them, and the Plasma style then assigns no automatic
+    /// mnemonic that a separate Shortcut would make ambiguous.
     function actionText(action) {
-        return Format.actions[Format.indexOfValue(Format.actions, action)].text
+        switch (action) {
+        case "allow": return qsTr("&Allow")
+        case "reject": return qsTr("&Reject")
+        default: return qsTr("&Deny")
+        }
+    }
+
+    /// "&Deny" -> "Deny" (screen readers).
+    function withoutMnemonic(text) {
+        return text.replace(/&(.)/g, "$1")
     }
 
     /// "Deny (12)" on the button of the default action while counting.
@@ -331,10 +348,15 @@ QQC2.ApplicationWindow {
         if (!r) {
             return
         }
-        // "deny 12h: a AND b": the action is picked with the buttons.
+        // "deny 12h: a AND b": the action is picked with the buttons. One
+        // condition per line, unless a value contains " AND " itself.
         const s = r.summary || ""
         const i = s.indexOf(": ")
-        previewText = (i >= 0 ? s.substring(i + 2) : s).split(" AND ").join("\n")
+        const conditions = i >= 0 ? s.substring(i + 2) : s
+        const op = r.rule ? r.rule.operator : null
+        const count = op && op.type === "list" ? (op.list || []).length : 1
+        const lines = conditions.split(" AND ")
+        previewText = lines.length === count ? lines.join("\n") : conditions
     }
 
     /// The preview of the sample prompt, which the core does not know.
@@ -462,22 +484,6 @@ QQC2.ApplicationWindow {
                 win.counting = false
             }
         }
-    }
-
-    Shortcut {
-        sequence: "Alt+A"
-        enabled: win.prompt !== null
-        onActivated: win.answerWith("allow")
-    }
-    Shortcut {
-        sequence: "Alt+D"
-        enabled: win.prompt !== null
-        onActivated: win.answerWith("deny")
-    }
-    Shortcut {
-        sequence: "Alt+R"
-        enabled: win.prompt !== null
-        onActivated: win.answerWith("reject")
     }
 
     // ---- content -----------------------------------------------------------------
@@ -812,6 +818,7 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("reject")
+                Accessible.name: win.withoutMnemonic(text)
                 icon.name: Format.actionIcon("reject")
                 onClicked: win.answerWith("reject")
                 Keys.onReturnPressed: clicked()
@@ -822,6 +829,7 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("deny")
+                Accessible.name: win.withoutMnemonic(text)
                 icon.name: Format.actionIcon("deny")
                 onClicked: win.answerWith("deny")
                 Keys.onReturnPressed: clicked()
@@ -832,6 +840,7 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("allow")
+                Accessible.name: win.withoutMnemonic(text)
                 icon.name: Format.actionIcon("allow")
                 onClicked: win.answerWith("allow")
                 Keys.onReturnPressed: clicked()
