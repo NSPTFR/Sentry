@@ -592,13 +592,17 @@ Kirigami.Dialog {
 
     /// The page's answer to submission `token`. `kind`: "local" (nothing
     /// changed), "rule" (the daemon rejected this rule), "others" (it
-    /// rejected other rules) or "general".
+    /// rejected other rules), "general", or "cancelled" (the page's
+    /// question was cancelled: back to editing).
     function finish(token, ok, error, kind) {
         if (token !== root._token || !root.opened) {
             return
         }
         root._token = -1
         root.busy = false
+        if (kind === "cancelled") {
+            return
+        }
         const rule = root._submitted
         if (ok || kind === "others") {
             applicationWindow().showPassiveNotification(kind === "others"

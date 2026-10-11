@@ -8,6 +8,9 @@ import org.sentry.ui
 // table): on/off, inbound and outbound policies, and the rules of every
 // chain. Every change edits the node's whole configuration (firewall.get)
 // and sends it back complete with firewall.save (RELOAD_FW_RULES).
+// With several nodes, "All nodes" (upstream's "All") changes the on/off
+// state, the policies and adds new rules on every node, each with its own
+// configuration, after confirmation.
 Kirigami.ScrollablePage {
     id: page
 
@@ -21,9 +24,17 @@ Kirigami.ScrollablePage {
     property var nodes: []
     /// The node shown.
     property string node: ""
-    readonly property var nodeInfo: page.nodes.find(n => n.addr === page.node) || null
+    /// "All nodes" is chosen instead (no rules are listed then).
+    property bool allNodes: false
+    readonly property var nodeInfo: page.allNodes ? null : page.nodes.find(n => n.addr === page.node) || null
     readonly property bool multiNode: page.nodes.length > 1
     readonly property var otherNodes: page.nodes.filter(n => n.online && n.addr !== page.node)
+    /// "All nodes": the nodes changed, [{addr, cfg}] (online, nftables, a
+    /// configuration in the current format), and the others (labels with
+    /// the reason).
+    property var scope: []
+    property var excluded: []
+    readonly property int enabledCount: page.scope.filter(x => x.cfg.Enabled === true).length
 
     /// The node's firewall configuration (system-fw.json keys), or null.
     property var fw: null
@@ -34,10 +45,16 @@ Kirigami.ScrollablePage {
     readonly property bool iptables: page.nodeInfo !== null && String(page.nodeInfo.firewallType).toLowerCase() === "iptables"
     readonly property bool offline: page.nodeInfo !== null && !page.nodeInfo.online
     /// Changes are not possible (outdated configuration, iptables, offline).
-    readonly property bool readOnly: page.fw === null || page.outdated || page.iptables || page.offline
-    readonly property bool fwEnabled: page.fw !== null && page.fw.Enabled === true
-    readonly property string inPolicy: page.policyOf(page.fw, "input", "filter")
-    readonly property string outPolicy: page.policyOf(page.fw, "output", "mangle")
+    readonly property bool readOnly: page.allNodes ? page.scope.length === 0
+        : page.fw === null || page.outdated || page.iptables || page.offline
+    /// There is a configuration to show (the node's, or "All nodes"').
+    readonly property bool hasConfig: page.allNodes ? page.scope.length > 0 : page.fw !== null
+    readonly property bool fwEnabled: page.allNodes ? page.scope.length > 0 && page.enabledCount === page.scope.length
+        : page.fw !== null && page.fw.Enabled === true
+    readonly property bool policiesEditable: page.allNodes ? page.enabledCount > 0 : page.fwEnabled
+    /// "accept", "drop", "" (no such chain) or, for "All nodes", "mixed".
+    readonly property string inPolicy: page.scopePolicy("input", "filter")
+    readonly property string outPolicy: page.scopePolicy("output", "mangle")
     readonly property int ruleCount: page.chains.reduce((n, c) => n + c.count, 0)
 
     /// Requests in flight.
@@ -110,6 +127,7 @@ Kirigami.ScrollablePage {
                     Layout.fillWidth: true
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 18
                     placeholderText: qsTr("Search rules…")
+                    enabled: !page.allNodes
                     delaySearch: true
                     onAccepted: page.filterText = text.trim()
                 }
@@ -123,15 +141,30 @@ Kirigami.ScrollablePage {
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 16
                     textRole: "text"
                     valueRole: "value"
-                    model: page.nodes.map(n => ({ value: n.addr, text: page.nodeLabel(n.addr) }))
-                    currentIndex: page.nodes.findIndex(n => n.addr === page.node)
-                    onActivated: page.selectNode(currentValue)
+                    // "" is "All nodes"
+                    model: [{ value: "", text: qsTr("All nodes") }].concat(page.nodes.map(n => ({ value: n.addr, text: page.nodeLabel(n.addr) })))
+                    currentIndex: page.allNodes ? 0 : page.nodes.findIndex(n => n.addr === page.node) + 1
+                    onActivated: {
+                        if (currentValue === "") {
+                            page.selectAll()
+                        } else {
+                            page.selectNode(currentValue)
+                        }
+                    }
                     Accessible.name: qsTr("Node")
                 }
                 Item {
                     Layout.fillWidth: true
                 }
             }
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: page.allNodes && page.excluded.length > 0
+            type: Kirigami.MessageType.Information
+            text: qsTr("Changes made here do not apply to: %1.").arg(page.excluded.join(", "))
         }
 
         Kirigami.InlineMessage {
@@ -248,6 +281,16 @@ Kirigami.ScrollablePage {
         const c = page.allChains(cfg).find(x => page.lower(x.chain.Hook) === hook && page.lower(x.chain.Type) === type
             && page.lower(x.chain.Family) === "inet")
         return c ? page.lower(c.chain.Policy) : ""
+    }
+
+    /// The policy shown: the node's, or for "All nodes" the one they have
+    /// in common ("mixed" if they differ).
+    function scopePolicy(hook, type) {
+        if (!page.allNodes) {
+            return page.policyOf(page.fw, hook, type)
+        }
+        const all = page.scope.map(x => page.policyOf(x.cfg, hook, type))
+        return all.length === 0 ? "" : all.every(p => p === all[0]) ? all[0] : "mixed"
     }
 
     /// The chain a profile applies to (first match, case insensitive).
@@ -387,7 +430,7 @@ Kirigami.ScrollablePage {
 
     SentryListModel {
         id: fwModel
-        source: page.node.length > 0 ? "firewall" : ""
+        source: page.node.length > 0 && !page.allNodes ? "firewall" : ""
         params: JSON.stringify({ node: page.node })
     }
 
@@ -402,6 +445,17 @@ Kirigami.ScrollablePage {
         target: fwModel
         function onModelReset() {
             page.reload()
+        }
+    }
+
+    // "All nodes": the configurations of every node
+    Connections {
+        target: Api
+        enabled: page.allNodes
+        function onEvent(topic, payload) {
+            if (topic === "firewall") {
+                page.reload()
+            }
         }
     }
 
@@ -435,23 +489,46 @@ Kirigami.ScrollablePage {
             return
         }
         page.nodes = list
-        if (!list.some(n => n.addr === page.node)) {
-            const online = list.find(n => n.online)
-            page.selectNode(online ? online.addr : (list.length > 0 ? list[0].addr : ""))
+        const known = list.some(n => n.addr === page.node)
+        const online = list.find(n => n.online)
+        const fallback = online ? online.addr : (list.length > 0 ? list[0].addr : "")
+        if (page.allNodes && page.multiNode) {
+            // the node shown when leaving "All nodes"
+            if (!known) {
+                page.node = fallback
+            }
+            page.reload()
+        } else if (!known || page.allNodes) {
+            page.selectNode(known ? page.node : fallback)
         }
     }
 
-    function selectNode(addr) {
-        if (addr === page.node) {
-            return
-        }
-        page.node = addr
+    function resetState() {
         page.errorText = ""
         page.errorUuids = {}
         page.pendingEnabled = null
         page.pendingIn = ""
         page.pendingOut = ""
         view.clear()
+    }
+
+    function selectNode(addr) {
+        if (addr === page.node && !page.allNodes) {
+            return
+        }
+        page.node = addr
+        page.allNodes = false
+        page.resetState()
+        page.reload()
+    }
+
+    /// "All nodes" (several nodes).
+    function selectAll() {
+        if (page.allNodes) {
+            return
+        }
+        page.allNodes = true
+        page.resetState()
         page.reload()
     }
 
@@ -464,11 +541,9 @@ Kirigami.ScrollablePage {
         return n.online ? label : qsTr("%1, offline").arg(label)
     }
 
-    /// Reloads the configuration and the rows.
-    function reload() {
-        const cfg = page.config(page.node)
-        page.fw = cfg
-        page.chains = page.allChains(cfg).map(c => ({
+    /// The chains of `cfg`, for the dialog and the section headers.
+    function chainsOf(cfg) {
+        return page.allChains(cfg).map(c => ({
             key: c.group + ":" + c.chainIndex,
             group: c.group,
             chainIndex: c.chainIndex,
@@ -480,6 +555,48 @@ Kirigami.ScrollablePage {
             Policy: c.chain.Policy || "",
             count: c.chain.Rules.length
         }))
+    }
+
+    /// "All nodes": the nodes changed and the others.
+    function reloadScope() {
+        const scope = []
+        const excluded = []
+        for (const n of page.nodes) {
+            const cfg = n.online && page.lower(n.firewallType) !== "iptables" ? page.config(n.addr) : null
+            const reason = !n.online ? qsTr("offline") : page.lower(n.firewallType) === "iptables" ? qsTr("iptables")
+                : !cfg ? qsTr("no firewall configuration") : Number(cfg.Version || 0) === 0 ? qsTr("outdated configuration") : ""
+            if (reason) {
+                // (the label of an offline node says so)
+                excluded.push(n.online ? qsTr("%1 (%2)").arg(page.nodeLabel(n.addr)).arg(reason) : page.nodeLabel(n.addr))
+            } else {
+                scope.push({ addr: n.addr, cfg: cfg })
+            }
+        }
+        page.scope = scope
+        page.excluded = excluded
+    }
+
+    /// The chains the editor offers: the node's, or for "All nodes" those
+    /// of the first node (a rule goes to the chain with the same identity
+    /// of each node).
+    function editorChains() {
+        return page.allNodes ? (page.scope.length > 0 ? page.chainsOf(page.scope[0].cfg) : []) : page.chains
+    }
+
+    /// Reloads the configuration and the rows.
+    function reload() {
+        if (page.allNodes) {
+            page.fw = null
+            page.chains = []
+            page.reloadScope()
+            view.clear()
+            return
+        }
+        page.scope = []
+        page.excluded = []
+        const cfg = page.config(page.node)
+        page.fw = cfg
+        page.chains = page.chainsOf(cfg)
         // legacy iptables rules (chainIndex -1) are not shown, like upstream
         const rows = page.node.length > 0 ? page.rowsOf(fwModel).filter(r => r.chainIndex >= 0) : []
         const bySection = {}
@@ -756,13 +873,13 @@ Kirigami.ScrollablePage {
 
     function newRule(chainKey) {
         if (!ruleDialog.opened) {
-            ruleDialog.openNew(page.node, page.chains, null, chainKey)
+            ruleDialog.openNew(page.allNodes ? "" : page.node, page.editorChains(), null, chainKey)
         }
     }
 
     function openService(inbound) {
         if (!ruleDialog.opened) {
-            ruleDialog.openService(page.node, page.chains, inbound)
+            ruleDialog.openService(page.allNodes ? "" : page.node, page.editorChains(), inbound)
         }
     }
 
@@ -790,6 +907,13 @@ Kirigami.ScrollablePage {
     /// The editor's rule: inserted at the top of its chain (new) or
     /// replacing the edited one, then the whole configuration is sent.
     function saveRule(req) {
+        if (req.node === "") {
+            page.confirmAll(qsTr("Add the Rule to All Nodes?"),
+                qsTr("The rule will be added first in the chain %1 of %n node(s), with the same identifier.", "", page.scope.length)
+                    .arg(req.chain ? req.chain.Name : ""),
+                qsTr("Add"), () => page.addToAll(req), () => ruleDialog.finish(req.token, false, "", "cancelled"))
+            return
+        }
         const cfg = page.config(req.node)
         if (!cfg || req.node !== page.node) {
             ruleDialog.finish(req.token, false, qsTr("The firewall configuration of this node is not available."), "local")
@@ -830,6 +954,76 @@ Kirigami.ScrollablePage {
                 : Object.keys(page.errorUuids).length > 0 ? "others" : "general"
             ruleDialog.finish(req.token, false, text, kind)
         })
+    }
+
+    /// "All nodes": the editor's new rule goes first in the chain with the
+    /// same identity of every node (same UUID, like upstream); nodes having
+    /// it already are skipped.
+    function addToAll(req) {
+        const errors = []
+        let pending = 0
+        let applied = 0
+        let skipped = 0
+        // answers can come at once (errors)
+        let looping = true
+        const finished = () => {
+            if (pending > 0 || looping) {
+                return
+            }
+            page.errorUuids = {}
+            page.errorText = errors.join("\n")
+            if (errors.length === 0 && applied + skipped > 0) {
+                if (applied === 0) {
+                    ruleDialog.finish(req.token, false, qsTr("Every node has this rule already."), "local")
+                } else {
+                    ruleDialog.finish(req.token, true, "", "")
+                }
+            } else {
+                // "local": the editor stays a new rule; adding it again
+                // skips the nodes having it (same content)
+                ruleDialog.finish(req.token, false, errors.length === 0 ? qsTr("No node can take the rule.")
+                    : applied > 0 ? qsTr("The rule was added to %n node(s), but not to:", "", applied) + "\n" + errors.join("\n")
+                    : qsTr("The rule could not be added:") + "\n" + errors.join("\n"), "local")
+            }
+        }
+        for (const x of page.scope) {
+            const cfg = page.config(x.addr)
+            const chain = cfg && req.chain ? page.sameChain(cfg, req.chain) : null
+            if (!chain) {
+                errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(qsTr("firewall table/chain not properly configured.")))
+                continue
+            }
+            if (page.isDuplicated(chain, req.rule)) {
+                skipped++
+                continue
+            }
+            chain.Rules.splice(0, 0, JSON.parse(JSON.stringify(req.rule)))
+            pending++
+            page.busy++
+            Api.request("firewall.save", { node: x.addr, firewall: cfg }, (ok, res) => {
+                page.busy--
+                pending--
+                if (ok) {
+                    applied++
+                } else {
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                }
+                finished()
+                return true
+            }, page)
+        }
+        looping = false
+        finished()
+    }
+
+    /// Asks before a change of every node: `proceed()`, or `cancelled()`.
+    function confirmAll(title, text, actionText, proceed, cancelled) {
+        allDialog.title = title
+        allDialog.subtitle = text
+        allDialog.actionText = actionText
+        allDialog.proceed = proceed
+        allDialog.cancelled = cancelled || null
+        allDialog.open()
     }
 
     /// Adds the rule to the same chain of other nodes (appended, same UUID;
@@ -900,6 +1094,13 @@ Kirigami.ScrollablePage {
     }
 
     function setFirewallEnabled(enable) {
+        if (page.allNodes) {
+            page.confirmAll(enable ? qsTr("Enable the Firewall of All Nodes?") : qsTr("Disable the Firewall of All Nodes?"),
+                enable ? qsTr("The system firewall of %n node(s) will be enabled.", "", page.scope.length)
+                    : qsTr("The system firewall of %n node(s) will be disabled; deny policies are set to allow first.", "", page.scope.length),
+                enable ? qsTr("Enable") : qsTr("Disable"), () => page.setEnabledAll(enable))
+            return
+        }
         const node = page.node
         const life = page._life
         page.pendingEnabled = enable
@@ -922,6 +1123,92 @@ Kirigami.ScrollablePage {
                 return true
             }
         })
+    }
+
+    /// "All nodes": firewall.setEnabled on each node.
+    function setEnabledAll(enable) {
+        const errors = []
+        let pending = page.scope.length
+        if (pending === 0) {
+            return
+        }
+        page.pendingEnabled = enable
+        for (const x of page.scope) {
+            page.busy++
+            Api.request("firewall.setEnabled", { node: x.addr, enable: enable }, (ok, res) => {
+                page.busy--
+                pending--
+                if (!ok) {
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                }
+                if (pending === 0) {
+                    page.pendingEnabled = null
+                    page.errorUuids = {}
+                    page.errorText = errors.join("\n")
+                    if (errors.length === 0) {
+                        page.notify(enable ? qsTr("Firewall enabled on all nodes") : qsTr("Firewall disabled on all nodes"))
+                    }
+                }
+                return true
+            }, page)
+        }
+    }
+
+    /// "All nodes": the policy profile applied to each node's own
+    /// configuration (not one configuration sent to all, upstream's bug).
+    function setPolicyAll(dir, policy) {
+        const inbound = dir === "in"
+        const drop = inbound ? page.profileDropInput : page.profileDropOutput
+        const wanted = policy === "drop" ? drop : (inbound ? page.profileAcceptInput : page.profileAcceptOutput)
+        const errors = []
+        let pending = 0
+        let looping = true
+        const finished = () => {
+            if (pending > 0 || looping) {
+                return
+            }
+            if (inbound) {
+                page.pendingIn = ""
+            } else {
+                page.pendingOut = ""
+            }
+            page.errorUuids = {}
+            page.errorText = errors.join("\n")
+            if (errors.length === 0) {
+                page.notify(policy === "drop"
+                    ? (inbound ? qsTr("Inbound connections are now denied on all nodes") : qsTr("Outbound connections are now denied on all nodes"))
+                    : (inbound ? qsTr("Inbound connections are now allowed on all nodes") : qsTr("Outbound connections are now allowed on all nodes")))
+            }
+        }
+        if (inbound) {
+            page.pendingIn = policy
+        } else {
+            page.pendingOut = policy
+        }
+        for (const x of page.scope) {
+            const cfg = page.config(x.addr)
+            if (cfg && policy === "accept") {
+                page.deleteProfile(cfg, drop)
+            }
+            if (!cfg || !page.applyProfile(cfg, wanted)) {
+                errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(qsTr("Policy not applied: the node has no %1 chain (%2, %3).")
+                    .arg(inbound ? qsTr("inbound") : qsTr("outbound")).arg(wanted.Type).arg(wanted.Hook)))
+                continue
+            }
+            pending++
+            page.busy++
+            Api.request("firewall.save", { node: x.addr, firewall: cfg }, (ok, res) => {
+                page.busy--
+                pending--
+                if (!ok) {
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                }
+                finished()
+                return true
+            }, page)
+        }
+        looping = false
+        finished()
     }
 
     /// Inbound ("in") or outbound ("out") policy: "accept" or "drop".
@@ -959,7 +1246,15 @@ Kirigami.ScrollablePage {
     }
 
     function requestPolicy(dir, policy) {
-        if (dir === "out" && policy === "drop") {
+        if (page.allNodes) {
+            const allow = policy === "accept"
+            page.confirmAll(dir === "in" ? (allow ? qsTr("Allow Inbound Connections on All Nodes?") : qsTr("Deny Inbound Connections on All Nodes?"))
+                    : (allow ? qsTr("Allow Outbound Connections on All Nodes?") : qsTr("Deny Outbound Connections on All Nodes?")),
+                dir === "out" && !allow
+                    ? qsTr("The outbound policy of %n node(s) will be deny. Only connections allowed by firewall rules (and established ones) will leave them; if a daemon stops, the outbound traffic of its host stays blocked.", "", page.scope.length)
+                    : qsTr("The policy will change on %n node(s).", "", page.scope.length),
+                allow ? qsTr("Allow") : qsTr("Deny"), () => page.setPolicyAll(dir, policy))
+        } else if (dir === "out" && policy === "drop") {
             outboundDialog.open()
         } else {
             page.setPolicy(dir, policy)
@@ -1124,7 +1419,7 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
                 Layout.leftMargin: Kirigami.Units.largeSpacing
                 Layout.rightMargin: Kirigami.Units.largeSpacing
-                visible: page.fw !== null
+                visible: page.hasConfig
 
                 contentItem: ColumnLayout {
                     spacing: Kirigami.Units.largeSpacing
@@ -1152,6 +1447,9 @@ Kirigami.ScrollablePage {
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 text: {
+                                    if (page.allNodes) {
+                                        return qsTr("All nodes · enabled on %1 of %n node(s)", "", page.scope.length).arg(page.enabledCount)
+                                    }
                                     const what = qsTr("%n rule(s)", "", page.ruleCount) + " · "
                                         + qsTr("%n chain(s)", "", page.chains.length)
                                     const type = page.nodeInfo && page.nodeInfo.firewallType ? page.nodeInfo.firewallType + " · " : ""
@@ -1197,7 +1495,7 @@ Kirigami.ScrollablePage {
                             explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed.")
                             missing: qsTr("Error getting the INPUT chain policy: the node has no inbound filter chain.")
                             policy: page.pendingIn || page.inPolicy
-                            editable: !page.readOnly && page.fwEnabled && page.pendingIn.length === 0
+                            editable: !page.readOnly && page.policiesEditable && page.pendingIn.length === 0
                             onChosen: policy => page.requestPolicy("in", policy)
                         }
                         PolicyBox {
@@ -1205,7 +1503,7 @@ Kirigami.ScrollablePage {
                             explanation: qsTr("Connections this host opens. The application firewall decides for each application while they are allowed.")
                             missing: qsTr("Error getting the OUTPUT chain policy: the node has no outbound mangle chain.")
                             policy: page.pendingOut || page.outPolicy
-                            editable: !page.readOnly && page.fwEnabled && page.pendingOut.length === 0
+                            editable: !page.readOnly && page.policiesEditable && page.pendingOut.length === 0
                             onChosen: policy => page.requestPolicy("out", policy)
                         }
                     }
@@ -1213,7 +1511,8 @@ Kirigami.ScrollablePage {
                     QQC2.Label {
                         Layout.fillWidth: true
                         visible: page.outPolicy === "drop"
-                        text: qsTr("Outbound connections are denied: if the daemon stops, outbound network traffic stays blocked.")
+                        text: page.allNodes ? qsTr("Outbound connections are denied: if a daemon stops, the outbound network traffic of its host stays blocked.")
+                            : qsTr("Outbound connections are denied: if the daemon stops, outbound network traffic stays blocked.")
                         color: Kirigami.Theme.neutralTextColor
                         wrapMode: Text.Wrap
                     }
@@ -1522,20 +1821,25 @@ Kirigami.ScrollablePage {
             // the server can't listen: daemons can't connect
             readonly property bool down: page.nodes.length === 0 && Api.serverError.length > 0
             readonly property bool searching: page.fw !== null && page.filterText.length > 0
-            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low"
+            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect"
+                : page.allNodes ? "network-workgroup-symbolic" : page.fw === null ? "security-low"
                 : searching ? "edit-find" : "view-filter"
             text: down ? qsTr("Not listening for daemons") : page.nodes.length === 0 ? qsTr("No node connected")
+                : page.allNodes ? (page.scope.length > 0 ? qsTr("All nodes") : qsTr("No node to configure"))
                 : page.fw === null ? qsTr("No firewall configuration")
                 : searching ? qsTr("No matching rules")
                 : qsTr("No firewall rules")
             explanation: down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("The system firewall of nodes can be configured here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
+                : page.allNodes ? (page.scope.length > 0
+                    ? qsTr("The firewall switch, the policies and new rules apply to every online node using nftables (%n node(s)). Choose a node to see and edit its rules.", "", page.scope.length)
+                    : qsTr("No node is online with an nftables firewall configuration in the current format."))
                 : page.fw === null ? qsTr("This node did not send a system firewall configuration.")
                 : searching ? qsTr("No rule of this node matches “%1”.").arg(page.filterText)
                 : qsTr("Rules added to the system firewall chains appear here.")
             helpfulAction: down ? applicationWindow().serverSettingsAction
                 : searching ? clearSearchAction
-                : page.fw !== null && !page.readOnly ? newRuleAction : null
+                : page.hasConfig && !page.readOnly ? newRuleAction : null
         }
     }
 
@@ -1557,6 +1861,8 @@ Kirigami.ScrollablePage {
         ]
 
         Layout.fillWidth: true
+        // both columns as wide, whatever their texts
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 10
         Layout.alignment: Qt.AlignTop
         spacing: Kirigami.Units.smallSpacing
 
@@ -1576,7 +1882,8 @@ Kirigami.ScrollablePage {
                 textRole: "text"
                 valueRole: "value"
                 currentIndex: box.choices.findIndex(c => c.value === box.policy)
-                displayText: currentIndex < 0 ? (box.policy.length > 0 ? box.policy : qsTr("Unknown")) : currentText
+                displayText: currentIndex >= 0 ? currentText : box.policy === "mixed" ? qsTr("Mixed")
+                    : box.policy.length > 0 ? box.policy : qsTr("Unknown")
                 onActivated: {
                     const wanted = currentValue
                     // shows the actual policy until it changes
@@ -1590,7 +1897,7 @@ Kirigami.ScrollablePage {
         }
         QQC2.Label {
             Layout.fillWidth: true
-            text: box.policy.length === 0 ? box.missing : box.explanation
+            text: box.policy.length === 0 ? box.missing : box.policy === "mixed" ? qsTr("The nodes have different policies.") : box.explanation
             color: box.policy.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
             opacity: box.policy.length === 0 ? 1 : 0.7
             font: Kirigami.Theme.smallFont
@@ -1793,10 +2100,47 @@ Kirigami.ScrollablePage {
         ]
     }
 
+    /// A change of every node (see confirmAll()).
+    Kirigami.PromptDialog {
+        id: allDialog
+
+        property var proceed: null
+        property var cancelled: null
+        property string actionText: ""
+
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 24
+        dialogType: Kirigami.PromptDialog.Warning
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: allDialog.actionText
+                icon.name: "dialog-ok-apply"
+                onTriggered: {
+                    const proceed = allDialog.proceed
+                    allDialog.proceed = null
+                    allDialog.cancelled = null
+                    allDialog.close()
+                    if (proceed) {
+                        proceed()
+                    }
+                }
+            }
+        ]
+        onClosed: {
+            const cancelled = allDialog.cancelled
+            allDialog.proceed = null
+            allDialog.cancelled = null
+            if (cancelled) {
+                cancelled()
+            }
+        }
+    }
+
     FirewallRuleDialog {
         id: ruleDialog
         multiNode: page.multiNode
-        nodeLabel: page.nodeLabel(ruleDialog.node)
+        nodeLabel: ruleDialog.node.length > 0 ? page.nodeLabel(ruleDialog.node) : qsTr("All nodes")
         onSubmitted: req => page.saveRule(req)
         onDeleteRequested: (location, uuid) => {
             page.confirmDelete({
@@ -1828,9 +2172,15 @@ Kirigami.ScrollablePage {
 
     /// --selftest: "discard" (the editor's question about unsaved
     /// changes), "delete" (deleting from the editor asks above it),
-    /// "search" (rules matching "dport 22").
+    /// "search" (rules matching "dport 22"), "all" (with several nodes,
+    /// "All nodes" and its question for a policy change).
     function selftestStep(name) {
-        if (name === "search") {
+        if (name === "all") {
+            if (page.multiNode) {
+                page.selectAll()
+                page.requestPolicy("in", "drop")
+            }
+        } else if (name === "search") {
             searchField.text = "dport 22"
             page.filterText = "dport 22"
         } else if (name === "discard") {
