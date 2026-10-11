@@ -42,6 +42,8 @@ Kirigami.ScrollablePage {
     property var _rows: ({})
     /// key -> enabled state asked for, until the daemon applied it.
     property var pendingEnabled: ({})
+    /// key -> enable requests still running for that rule (plain counters).
+    property var _inflight: ({})
     /// Select this rule once it shows up (after the editor saved it).
     property string _focusName: ""
     property string _focusNode: ""
@@ -92,6 +94,8 @@ Kirigami.ScrollablePage {
 
             QQC2.ComboBox {
                 visible: page.multiNode
+                // as wide as the longest node label (not the current one)
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 14
                 textRole: "text"
                 valueRole: "value"
@@ -278,10 +282,13 @@ Kirigami.ScrollablePage {
         return a ? a.text : action
     }
 
-    /// The rule as rules.save takes it (without the row's extra fields).
+    /// The rule as rules.save takes it (without the row's extra fields), with
+    /// the enabled state asked for if a switch is still pending: saving the
+    /// stale state would undo it.
     function ruleOf(row) {
         return {
-            created: row.created, name: row.name, description: row.description, enabled: row.enabled,
+            created: row.created, name: row.name, description: row.description,
+            enabled: page.shownEnabled(page.keyOf(row.node, row.name), row.enabled === true),
             precedence: row.precedence, nolog: row.nolog, action: row.action, duration: row.duration,
             operator: row.operator
         }
@@ -446,9 +453,8 @@ Kirigami.ScrollablePage {
         }
     }
 
-    /// Runs one request per item of `calls` ({method, args, onDone?});
-    /// `done(okCount)` once they all completed. Failures are reported by
-    /// Api.failed.
+    /// Runs one request per item of `calls` ({method, args}); `done(okCount)`
+    /// once they all completed. Failures are reported by Api.failed.
     function runAll(calls, done) {
         let pending = calls.length
         let ok = 0
@@ -461,25 +467,12 @@ Kirigami.ScrollablePage {
                 if (success) {
                     ok++
                 }
-                if (c.onDone) {
-                    c.onDone(success)
-                }
                 pending--
                 if (pending === 0 && done) {
                     done(ok)
                 }
             })
         }
-    }
-
-    function setPending(key, value) {
-        const p = Object.assign({}, page.pendingEnabled)
-        if (value === undefined) {
-            delete p[key]
-        } else {
-            p[key] = value
-        }
-        page.pendingEnabled = p
     }
 
     /// Enabled state shown for a rule: the one asked for, while pending.
@@ -493,20 +486,30 @@ Kirigami.ScrollablePage {
     }
 
     function setEnabled(rows, enabled) {
-        const calls = rows.map(r => {
-            const key = page.keyOf(r.node, r.name)
-            page.setPending(key, enabled)
-            return {
-                method: "rules.enable",
-                args: { node: r.node, name: r.name, enabled: enabled },
-                onDone: success => {
-                    if (!success) {
-                        page.setPending(key, undefined)
-                    }
+        const keys = rows.map(r => page.keyOf(r.node, r.name))
+        const p = Object.assign({}, page.pendingEnabled)
+        for (const k of keys) {
+            p[k] = enabled
+            page._inflight[k] = (page._inflight[k] || 0) + 1
+        }
+        page.pendingEnabled = p
+        const calls = rows.map(r => ({
+            method: "rules.enable",
+            args: { node: r.node, name: r.name, enabled: enabled }
+        }))
+        page.runAll(calls, ok => {
+            // The core now holds the outcome of each request (applied, failed,
+            // or overridden meanwhile by another change): show the rules' real
+            // state, reloaded at once so that the switches do not flicker.
+            const done = Object.assign({}, page.pendingEnabled)
+            for (const k of keys) {
+                if (--page._inflight[k] <= 0) {
+                    delete page._inflight[k]
+                    delete done[k]
                 }
             }
-        })
-        page.runAll(calls, ok => {
+            page.pendingEnabled = done
+            rulesModel.refresh()
             if (ok > 0) {
                 page.notify(enabled ? qsTr("%n rule(s) enabled", "", ok) : qsTr("%n rule(s) disabled", "", ok))
             }
@@ -1116,7 +1119,9 @@ Kirigami.ScrollablePage {
         page.sync()
         page.updateApplyMenu()
         if (page.selftest) {
-            Qt.callLater(() => editor.openNew(page.onlineNodes.length > 0 ? page.onlineNodes[0].addr : ""))
+            // with a rule using every kind of condition row, so they get loaded too
+            Qt.callLater(() => editor.openNew(page.onlineNodes.length > 0 ? page.onlineNodes[0].addr : "",
+                                              editor.sampleRule()))
         }
     }
 }

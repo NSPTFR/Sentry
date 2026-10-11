@@ -25,6 +25,11 @@ Kirigami.Dialog {
     property string origNode: ""
     property string origName: ""
     property var origRule: null
+    /// The operator of the rule or template loaded: sent as is while the
+    /// conditions are untouched.
+    property var loadedOperator: null
+    /// Bumped on every opening: a save callback of a previous opening is ignored.
+    property int _session: 0
 
     property string node: ""
     property bool applyAll: false
@@ -195,6 +200,7 @@ Kirigami.Dialog {
     // ---- opening ------------------------------------------------------------------
 
     function resetForm() {
+        root._session++
         root.message = ""
         root.ruleError = ""
         root.showErrors = false
@@ -205,6 +211,7 @@ Kirigami.Dialog {
         root.origNode = ""
         root.origName = ""
         root.origRule = null
+        root.loadedOperator = null
         root.applyAll = false
         root.extraDuration = ""
         conditions.clear()
@@ -227,7 +234,8 @@ Kirigami.Dialog {
         const d = rule.duration || "always"
         root.extraDuration = Format.durations.some(x => x.value === d) ? "" : d
         root.duration = d
-        const op = rule.operator
+        const op = rule.operator || null
+        root.loadedOperator = op
         const ops = !op ? [] : (op.type === "list" ? op.list || [] : [op])
         for (const o of ops) {
             conditions.append({ kind: root.kindOf(o), orig: JSON.stringify(o) })
@@ -242,6 +250,26 @@ Kirigami.Dialog {
             root.fill(template)
         }
         root.open()
+    }
+
+    /// A template using every kind of condition row (plain value, presets,
+    /// environment variable, directory, unsupported operand), for --selftest.
+    function sampleRule() {
+        const op = (type, operand, data) => ({ type: type, operand: operand, data: data, sensitive: false, list: [] })
+        return {
+            name: "allow-sample", description: "", enabled: true, precedence: false, nolog: false,
+            action: "allow", duration: "always",
+            operator: {
+                type: "list", operand: "list", data: "", sensitive: false, list: [
+                    op("simple", "process.path", "/usr/bin/curl"),
+                    op("regexp", "dest.host", "^(example\\.org|kde\\.org)$"),
+                    op("network", "dest.network", "LAN"),
+                    op("simple", "process.env.LANG", "C"),
+                    op("lists", "lists.domains", "/etc/opensnitchd/blocklists/domains"),
+                    op("simple", "true", "")
+                ]
+            }
+        }
     }
 
     /// Edits rule `name` of `node`. Returns false if it does not exist.
@@ -334,7 +362,7 @@ Kirigami.Dialog {
             }
             ops.push(row.result.op)
         }
-        if (root.conditionsChanged && ops.some(o => o.operand.startsWith("process.hash."))
+        if (root.conditionsChanged && ops.some(o => String(o.operand || "").startsWith("process.hash."))
                 && !ops.some(o => o.operand === "process.path")) {
             return {
                 error: qsTr("A checksum condition needs a “Process path” condition, to know which file to check."),
@@ -342,8 +370,8 @@ Kirigami.Dialog {
             }
         }
         let operator
-        const orig = root.origRule ? root.origRule.operator : null
-        if (!root.conditionsChanged && root.editing && orig) {
+        const orig = root.loadedOperator
+        if (!root.conditionsChanged && orig) {
             operator = orig
         } else if (ops.length === 1) {
             operator = ops[0]
@@ -406,17 +434,25 @@ Kirigami.Dialog {
         }
         root.busy = true
         const life = root._life
+        const session = root._session
         const target = root.applyAll ? "" : root.node
+        const editing = root.editing
         Api.request("rules.save", args, (ok, res) => {
             if (!life.alive) {
                 return
             }
-            root.busy = false
             if (ok) {
-                applicationWindow().showPassiveNotification(root.editing
+                applicationWindow().showPassiveNotification(editing
                     ? qsTr("Rule “%1” saved").arg(b.rule.name)
                     : qsTr("Rule “%1” created").arg(b.rule.name))
                 root.saved(target, b.rule.name)
+            }
+            // the form may show another rule by now (closed and reopened)
+            if (session !== root._session) {
+                return
+            }
+            root.busy = false
+            if (ok) {
                 root.close()
             } else {
                 root.message = String(res)

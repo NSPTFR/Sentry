@@ -45,6 +45,7 @@ ColumnLayout {
     readonly property bool isEnv: spec !== null && spec.check === "env"
 
     readonly property var aliases: ["LAN", "MULTICAST"]
+    readonly property string regexpHint: qsTr("This looks like a regular expression: turn on “.*” to use one.")
 
     spacing: Kirigami.Units.smallSpacing
     Layout.fillWidth: true
@@ -258,7 +259,11 @@ ColumnLayout {
     function checkValue(v, inList) {
         switch (row.spec.check) {
         case "path":
-            return v.startsWith("/") ? "" : qsTr("Enter an absolute path, or use a regular expression.")
+            if (!v.startsWith("/")) {
+                return qsTr("Enter an absolute path, or use a regular expression.")
+            }
+            // a literal "*" never matches: the user meant a pattern
+            return v.includes("*") ? row.regexpHint : ""
         case "int":
             return /^\d+$/.test(v) ? "" : qsTr("Enter a number, or a list like 1234, 5678.")
         case "uid":
@@ -294,8 +299,13 @@ ColumnLayout {
             }
             return qsTr("Enter an IP address, a network like 192.168.1.0/24, or an alias like LAN.")
         case "word":
-        case "host":
             return /\s/.test(v) ? qsTr("Remove the spaces.") : ""
+        case "host":
+            if (/\s/.test(v)) {
+                return qsTr("Remove the spaces.")
+            }
+            // host names have none of these: the user meant a pattern
+            return /[*?+^$|\\()[\]{}]/.test(v) ? row.regexpHint : ""
         case "proto":
             return /^[A-Za-z0-9]+$/.test(v) ? "" : qsTr("Enter a protocol name like TCP or UDP.")
         case "md5":
