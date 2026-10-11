@@ -7,8 +7,9 @@ import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
 // The rules of every node: filters (node, permanent/temporary, search),
-// per-rule switch and actions (edit, duplicate, action, duration, apply to
-// another node, export, delete), multi-selection, import and export.
+// sorting, per-rule switch and actions (edit, duplicate, action, duration,
+// apply to another node, connections matched, export, delete),
+// multi-selection, import and export.
 Kirigami.ScrollablePage {
     id: page
 
@@ -20,11 +21,25 @@ Kirigami.ScrollablePage {
     /// "all", "permanent" (duration "always") or "temporary".
     property string durationFilter: "all"
     property string searchText: ""
+    /// Sort of the rules query: "name" (the evaluation order), "lastHit",
+    /// "created", "action" or "duration".
+    property string sortKey: "name"
+    readonly property var sortChoices: [
+        { value: "name", text: qsTr("Name"), tip: qsTr("Rules are checked in this order") },
+        { value: "lastHit", text: qsTr("Last match"), tip: qsTr("Most recently matched first") },
+        { value: "created", text: qsTr("Newest"), tip: qsTr("Most recently created first") },
+        { value: "action", text: qsTr("Action"), tip: qsTr("Allow, deny, then reject rules") },
+        { value: "duration", text: qsTr("Duration"), tip: qsTr("Shortest-lived first") }
+    ]
 
-    /// Known nodes [{addr, name, online}]. Only replaced when they change:
-    /// the nodes model refreshes on every ping.
+    /// Known nodes [{addr, name, online, local}]. Only replaced when they
+    /// change: the nodes model refreshes on every ping.
     property var nodes: []
     readonly property var onlineNodes: nodes.filter(n => n.online)
+    /// The nodes whose rules are shown are all offline: the list is their
+    /// last known state.
+    readonly property var shownNodes: nodeFilter ? nodes.filter(n => n.addr === nodeFilter) : nodes
+    readonly property bool allShownOffline: shownNodes.length > 0 && shownNodes.every(n => !n.online)
     readonly property bool multiNode: nodes.length > 1
     readonly property bool grouped: multiNode && nodeFilter === ""
     readonly property bool filtered: searchText.length > 0 || durationFilter !== "all"
@@ -88,6 +103,8 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 18
                 placeholderText: qsTr("Search rules…")
+                // only the page shown claims the shortcuts
+                focusSequences: page.isCurrentPage ? [StandardKey.Find, "/"] : []
                 delaySearch: true
                 onAccepted: page.searchText = text.trim()
             }
@@ -103,6 +120,24 @@ Kirigami.ScrollablePage {
                 currentIndex: Math.max(0, page.nodeFilterChoices.findIndex(m => m.value === page.nodeFilter))
                 onActivated: page.nodeFilter = currentValue
                 Accessible.name: qsTr("Node")
+            }
+
+            QQC2.Label {
+                text: qsTr("Sort:")
+                leftPadding: Kirigami.Units.smallSpacing
+            }
+            QQC2.ComboBox {
+                id: sortBox
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+                textRole: "text"
+                valueRole: "value"
+                model: page.sortChoices
+                currentIndex: Math.max(0, page.sortChoices.findIndex(m => m.value === page.sortKey))
+                onActivated: page.sortKey = currentValue
+                Accessible.name: qsTr("Sort by")
+                QQC2.ToolTip.text: page.sortChoices[currentIndex] ? page.sortChoices[currentIndex].tip : ""
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
 
             Item {
@@ -146,7 +181,23 @@ Kirigami.ScrollablePage {
     SentryListModel {
         id: rulesModel
         source: "rules"
-        params: JSON.stringify({ node: page.nodeFilter, text: page.searchText })
+        params: JSON.stringify({ node: page.nodeFilter, text: page.searchText, sort: page.sortKey })
+    }
+
+    // Sorted by last match: new events change the order and times.
+    Connections {
+        target: Api
+        enabled: page.sortKey === "lastHit"
+        function onEvent(topic, payload) {
+            if (topic === "events") {
+                hitsRefresh.start()
+            }
+        }
+    }
+    Timer {
+        id: hitsRefresh
+        interval: 3000
+        onTriggered: rulesModel.refresh()
     }
 
     SentryListModel {
@@ -187,12 +238,16 @@ Kirigami.ScrollablePage {
     }
 
     function syncNodes() {
-        const list = page.rowsOf(nodesModel).map(n => ({ addr: n.addr, name: n.name || "", online: n.online === true }))
+        const list = page.rowsOf(nodesModel).map(n => ({
+            addr: n.addr, name: n.name || "", online: n.online === true, local: n.local === true
+        }))
         if (JSON.stringify(list) !== JSON.stringify(page.nodes)) {
             page.nodes = list
             if (page.nodeFilter && !list.some(n => n.addr === page.nodeFilter)) {
                 page.nodeFilter = ""
             }
+            // rows show whether their node is online
+            page.sync()
         }
     }
 
@@ -223,7 +278,10 @@ Kirigami.ScrollablePage {
                 duration: r.duration || "",
                 conditions: page.conditionsOf(r.summary || ""),
                 description: r.description || "",
-                sig: JSON.stringify(r)
+                lastHit: r.lastHit || "",
+                hits: r.hits || 0,
+                nodeOnline: page.isOnline(r.node),
+                sig: JSON.stringify(r) + page.isOnline(r.node)
             }
             map[item.key] = r
             if (i < view.count) {
@@ -268,13 +326,36 @@ Kirigami.ScrollablePage {
         }
     }
 
+    function isOnline(addr) {
+        return page.nodes.some(n => n.addr === addr && n.online)
+    }
+
+    /// "Last matched at 10:02:03", or the date; "Never matched".
+    function lastHitText(last, hits) {
+        const s = String(last || "")
+        if (!s.length) {
+            return qsTr("Never matched")
+        }
+        const d = new Date(s.replace(" ", "T"))
+        if (isNaN(d.getTime())) {
+            return qsTr("Last matched %1, %n time(s)", "", hits).arg(s)
+        }
+        const today = new Date()
+        return d.toDateString() === today.toDateString()
+            ? qsTr("Last matched at %1, %n time(s)", "", hits).arg(Qt.formatTime(d, "hh:mm:ss"))
+            : qsTr("Last matched %1, %n time(s)", "", hits).arg(d.toLocaleString(Qt.locale(), Locale.ShortFormat))
+    }
+
+    /// "name (address)", or the address.
+    function nodeName(addr) {
+        const n = page.nodes.find(x => x.addr === addr)
+        return n && n.name && n.name !== addr ? qsTr("%1 (%2)").arg(n.name).arg(addr) : addr
+    }
+
+    /// nodeName(), marked when offline.
     function nodeLabel(addr) {
         const n = page.nodes.find(x => x.addr === addr)
-        if (!n) {
-            return addr
-        }
-        const label = n.name && n.name !== addr ? qsTr("%1 (%2)").arg(n.name).arg(addr) : addr
-        return n.online ? label : qsTr("%1, offline").arg(label)
+        return !n || n.online ? page.nodeName(addr) : qsTr("%1, offline").arg(page.nodeName(addr))
     }
 
     function actionText(action) {
@@ -405,7 +486,12 @@ Kirigami.ScrollablePage {
             return
         case Qt.Key_Delete:
             if (page.selectionCount > 0) {
-                page.confirmDelete(page.selectedRows())
+                const rows = page.selectedRows()
+                if (rows.every(r => page.isOnline(r.node))) {
+                    page.confirmDelete(rows)
+                } else {
+                    page.notify(qsTr("Rules of an offline node cannot be deleted."))
+                }
                 event.accepted = true
             }
             return
@@ -453,25 +539,43 @@ Kirigami.ScrollablePage {
         }
     }
 
-    /// Runs one request per item of `calls` ({method, args}); `done(okCount)`
-    /// once they all completed. Failures are reported by Api.failed.
-    function runAll(calls, done) {
+    /// Runs one request per item of `calls` ({method, args, count?: rules
+    /// in it, 1 by default}); `done(okCount, results)` once they all
+    /// completed. Failures make one notification, `failText(failed, total,
+    /// firstError)`, rather than one per request.
+    function runAll(calls, done, failText) {
         let pending = calls.length
         let ok = 0
+        let failed = 0
+        const total = calls.reduce((n, c) => n + (c.count || 1), 0)
+        const results = []
+        const errors = []
         const life = page._life
         for (const c of calls) {
-            Api.request(c.method, c.args, success => {
+            Api.request(c.method, c.args, (success, res) => {
                 if (!life.alive) {
                     return
                 }
                 if (success) {
                     ok++
+                    results.push(res)
+                } else {
+                    const lines = String(res).split("\n").filter(l => l.length > 0)
+                    errors.push(...lines)
+                    failed += Math.max(1, Math.min(c.count || 1, lines.length))
                 }
                 pending--
-                if (pending === 0 && done) {
-                    done(ok)
+                if (pending > 0) {
+                    return
                 }
-            })
+                if (done) {
+                    done(ok, results)
+                }
+                if (errors.length > 0) {
+                    const first = errors.length > 1 ? qsTr("%1 (and %n more)", "", errors.length - 1).arg(errors[0]) : errors[0]
+                    applicationWindow().showPassiveNotification(failText(failed, total, first), "long")
+                }
+            }, true)
         }
     }
 
@@ -513,7 +617,9 @@ Kirigami.ScrollablePage {
             if (ok > 0) {
                 page.notify(enabled ? qsTr("%n rule(s) enabled", "", ok) : qsTr("%n rule(s) disabled", "", ok))
             }
-        })
+        }, (failed, total, error) => enabled
+            ? qsTr("%1 of %n rule(s) could not be enabled: %2", "", total).arg(failed).arg(error)
+            : qsTr("%1 of %n rule(s) could not be disabled: %2", "", total).arg(failed).arg(error))
     }
 
     function changeField(rows, field, value, label) {
@@ -528,14 +634,32 @@ Kirigami.ScrollablePage {
                     ? qsTr("%n rule(s) changed to “%1”", "", ok).arg(label)
                     : qsTr("%n rule(s) now last “%1”", "", ok).arg(label))
             }
-        })
+        }, (failed, total, error) => qsTr("%1 of %n rule(s) could not be changed: %2", "", total).arg(failed).arg(error))
     }
 
+    /// One request per node: the copies get distinct names.
     function duplicate(rows) {
-        page.runAll(rows.map(r => ({ method: "rules.duplicate", args: { node: r.node, name: r.name } })), ok => {
-            if (ok > 0) {
-                page.notify(qsTr("%n rule(s) duplicated", "", ok))
+        const calls = page.byNode(rows).map(g => ({
+            method: "rules.duplicate",
+            args: { node: g.node, names: g.names },
+            count: g.names.length
+        }))
+        page.runAll(calls, (ok, results) => {
+            const n = results.reduce((sum, r) => sum + (r && r.names ? r.names.length : 0), 0)
+            if (n > 0) {
+                page.notify(qsTr("%n rule(s) duplicated", "", n))
             }
+        }, (failed, total, error) => qsTr("%1 of %n rule(s) could not be duplicated: %2", "", total).arg(failed).arg(error))
+    }
+
+    /// The connections a rule matched (upstream's rule details).
+    function showConnections(row) {
+        applicationWindow().pushPage("EventsPage", {
+            filterColumn: "rule",
+            filterValue: row.name,
+            filterLabel: row.name,
+            nodeFilter: page.multiNode ? row.node : "",
+            title: qsTr("Rule %1").arg(row.name)
         })
     }
 
@@ -550,7 +674,7 @@ Kirigami.ScrollablePage {
                     ? qsTr("%n rule(s) applied to %1", "", ok).arg(page.nodeLabel(target))
                     : qsTr("%n rule(s) applied to all nodes", "", ok))
             }
-        })
+        }, (failed, total, error) => qsTr("%1 of %n rule(s) could not be applied: %2", "", total).arg(failed).arg(error))
     }
 
     function deleteRows(rows) {
@@ -558,7 +682,7 @@ Kirigami.ScrollablePage {
             if (ok > 0) {
                 page.notify(qsTr("%n rule(s) deleted", "", ok))
             }
-        })
+        }, (failed, total, error) => qsTr("%1 of %n rule(s) could not be deleted: %2", "", total).arg(failed).arg(error))
     }
 
     function confirmDelete(rows) {
@@ -626,9 +750,9 @@ Kirigami.ScrollablePage {
     function folderChosen(mode, dir, rows) {
         if (mode === "import") {
             const life = page._life
-            Api.request("rules.import", { dir: dir, all: true }, ok => {
+            Api.request("rules.import", { dir: dir, all: true }, (ok, res) => {
                 if (ok && life.alive) {
-                    page.notify(qsTr("Rules imported from %1").arg(dir))
+                    page.notify(qsTr("%n rule(s) imported from %1", "", res.rules).arg(dir))
                 }
             })
             return
@@ -687,6 +811,18 @@ Kirigami.ScrollablePage {
 
         Keys.onPressed: event => page.handleKey(event)
 
+        header: Kirigami.InlineMessage {
+            width: ListView.view.width
+            height: visible ? implicitHeight : 0
+            visible: page.allShownOffline && list.count > 0
+            type: Kirigami.MessageType.Warning
+            position: Kirigami.InlineMessage.Position.Header
+            text: page.shownNodes.length === 1
+                ? qsTr("%1 is offline: these are its last known rules. Changes need it to be connected.")
+                    .arg(page.nodeName(page.shownNodes[0].addr))
+                : qsTr("No node is connected: these are their last known rules. Changes need them to be connected.")
+        }
+
         delegate: Item {
             id: d
 
@@ -701,17 +837,26 @@ Kirigami.ScrollablePage {
             required property string duration
             required property string conditions
             required property string description
+            required property string lastHit
+            required property int hits
+            required property bool nodeOnline
 
             readonly property bool selected: page.selection[key] === true
             readonly property bool shownEnabled: page.shownEnabled(key, ruleEnabled)
             readonly property bool isCurrent: ListView.isCurrentItem
+            readonly property string hitText: page.sortKey === "lastHit" ? page.lastHitText(lastHit, hits) : ""
 
             width: ListView.view.width
             implicitHeight: content.implicitHeight + Kirigami.Units.largeSpacing * 2
 
             Accessible.role: Accessible.ListItem
-            Accessible.name: qsTr("%1, %2, %3").arg(name).arg(page.actionText(action)).arg(Format.durationText(duration))
-            Accessible.description: conditions
+            Accessible.name: [d.name, page.actionText(d.action), Format.durationText(d.duration),
+                d.shownEnabled ? qsTr("enabled") : qsTr("disabled")]
+                .concat(d.precedence ? [qsTr("priority")] : [])
+                .concat(d.nolog ? [qsTr("not logged")] : [])
+                .concat(d.nodeOnline ? [] : [qsTr("node offline")])
+                .join(qsTr(", ", "list separator"))
+            Accessible.description: [d.description, d.conditions, d.hitText].filter(t => t.length > 0).join(". ")
             Accessible.selected: selected
 
             Rectangle {
@@ -757,18 +902,34 @@ Kirigami.ScrollablePage {
                 }
                 spacing: Kirigami.Units.largeSpacing
 
-                QQC2.Switch {
-                    // keyboard: the list's context menu (Menu key) has Enable/Disable
-                    focusPolicy: Qt.NoFocus
-                    checked: d.shownEnabled
-                    Accessible.name: qsTr("Rule %1 enabled").arg(d.name)
-                    QQC2.ToolTip.text: d.shownEnabled ? qsTr("Enabled") : qsTr("Disabled")
-                    QQC2.ToolTip.visible: hovered
-                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                    onToggled: {
-                        page.setEnabled([page._rows[d.key]], checked)
-                        // shows the pending state, then the rule's
-                        checked = Qt.binding(() => d.shownEnabled)
+                // the switch is disabled while its node is offline: the
+                // hover (telling why) is caught around it
+                Item {
+                    implicitWidth: ruleSwitch.implicitWidth
+                    implicitHeight: ruleSwitch.implicitHeight
+
+                    HoverHandler {
+                        id: switchHover
+                    }
+
+                    QQC2.Switch {
+                        id: ruleSwitch
+                        anchors.fill: parent
+                        // keyboard: the list's context menu (Menu key) has Enable/Disable
+                        focusPolicy: Qt.NoFocus
+                        checked: d.shownEnabled
+                        enabled: d.nodeOnline
+                        Accessible.name: qsTr("Rule %1 enabled").arg(d.name)
+                        QQC2.ToolTip.text: !d.nodeOnline
+                            ? qsTr("The node is offline: its rules can only be changed while it is connected.")
+                            : d.shownEnabled ? qsTr("Enabled") : qsTr("Disabled")
+                        QQC2.ToolTip.visible: switchHover.hovered
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        onToggled: {
+                            page.setEnabled([page._rows[d.key]], checked)
+                            // shows the pending state, then the rule's
+                            checked = Qt.binding(() => d.shownEnabled)
+                        }
                     }
                 }
 
@@ -788,18 +949,6 @@ Kirigami.ScrollablePage {
                             font.weight: Font.DemiBold
                             elide: Text.ElideRight
                         }
-                        Kirigami.Icon {
-                            visible: d.description.length > 0
-                            source: "documentinfo"
-                            implicitWidth: Kirigami.Units.iconSizes.small
-                            implicitHeight: Kirigami.Units.iconSizes.small
-                            QQC2.ToolTip.text: d.description
-                            QQC2.ToolTip.visible: descriptionHover.hovered
-                            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            HoverHandler {
-                                id: descriptionHover
-                            }
-                        }
                         Badge {
                             visible: d.precedence
                             text: qsTr("Priority")
@@ -813,8 +962,32 @@ Kirigami.ScrollablePage {
                         }
                     }
                     QQC2.Label {
+                        id: descriptionLabel
+                        visible: d.description.length > 0
+                        Layout.fillWidth: true
+                        // the first line; all of it in the tooltip
+                        text: d.description.split("\n")[0]
+                        elide: Text.ElideRight
+                        font: Kirigami.Theme.smallFont
+                        QQC2.ToolTip.text: d.description
+                        QQC2.ToolTip.visible: (descriptionLabel.truncated || d.description.includes("\n"))
+                            && descriptionHover.hovered
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        HoverHandler {
+                            id: descriptionHover
+                        }
+                    }
+                    QQC2.Label {
                         Layout.fillWidth: true
                         text: d.conditions
+                        color: Kirigami.Theme.disabledTextColor
+                        elide: Text.ElideRight
+                        font: Kirigami.Theme.smallFont
+                    }
+                    QQC2.Label {
+                        visible: d.hitText.length > 0
+                        Layout.fillWidth: true
+                        text: d.hitText
                         color: Kirigami.Theme.disabledTextColor
                         elide: Text.ElideRight
                         font: Kirigami.Theme.smallFont
@@ -919,6 +1092,8 @@ Kirigami.ScrollablePage {
         readonly property bool single: rows.length === 1
         readonly property bool firstEnabled: rows.length > 0
             && page.shownEnabled(page.keyOf(rows[0].node, rows[0].name), rows[0].enabled === true)
+        /// Rules of an offline node can be copied elsewhere, not changed.
+        readonly property bool online: rows.length > 0 && rows.every(r => page.isOnline(r.node))
 
         QQC2.MenuItem {
             text: qsTr("Edit…")
@@ -927,19 +1102,28 @@ Kirigami.ScrollablePage {
             onTriggered: page.edit(ruleMenu.rows[0])
         }
         QQC2.MenuItem {
+            text: qsTr("Show Connections")
+            icon.name: "view-list-details"
+            enabled: ruleMenu.single
+            onTriggered: page.showConnections(ruleMenu.rows[0])
+        }
+        QQC2.MenuItem {
             text: qsTr("Duplicate")
             icon.name: "edit-copy"
+            enabled: ruleMenu.online
             onTriggered: page.duplicate(ruleMenu.rows)
         }
         QQC2.MenuItem {
             text: ruleMenu.firstEnabled ? qsTr("Disable") : qsTr("Enable")
             icon.name: ruleMenu.firstEnabled ? "media-playback-pause" : "media-playback-start"
+            enabled: ruleMenu.online
             onTriggered: page.setEnabled(ruleMenu.rows, !ruleMenu.firstEnabled)
         }
         QQC2.MenuSeparator {}
         QQC2.Menu {
             id: actionMenu
             title: qsTr("Action")
+            enabled: ruleMenu.online
             Instantiator {
                 model: Format.actions
                 delegate: QQC2.MenuItem {
@@ -956,6 +1140,7 @@ Kirigami.ScrollablePage {
         QQC2.Menu {
             id: durationMenu
             title: qsTr("Duration")
+            enabled: ruleMenu.online
             Instantiator {
                 model: page.menuDurations
                 delegate: QQC2.MenuItem {
@@ -988,6 +1173,7 @@ Kirigami.ScrollablePage {
         QQC2.MenuItem {
             text: ruleMenu.single ? qsTr("Delete…") : qsTr("Delete %n Rules…", "", ruleMenu.rows.length)
             icon.name: "edit-delete"
+            enabled: ruleMenu.online
             onTriggered: page.confirmDelete(ruleMenu.rows)
         }
     }
@@ -1020,11 +1206,12 @@ Kirigami.ScrollablePage {
     property var _applyMenuRef: applyMenu
     property bool _applyShown: false
     function updateApplyMenu() {
+        // after "Duration"
         if (page.multiNode && !page._applyShown) {
-            ruleMenu.insertMenu(6, applyMenu)
+            ruleMenu.insertMenu(7, applyMenu)
             page._applyShown = true
         } else if (!page.multiNode && page._applyShown) {
-            ruleMenu.takeMenu(6)
+            ruleMenu.takeMenu(7)
             page._applyShown = false
         }
     }
@@ -1107,11 +1294,6 @@ Kirigami.ScrollablePage {
     TextEdit {
         id: clipboard
         visible: false
-    }
-
-    Shortcut {
-        sequences: [StandardKey.Find]
-        onActivated: searchField.forceActiveFocus()
     }
 
     Component.onCompleted: {
