@@ -864,6 +864,72 @@ impl Core {
                     Value::Null
                 })
                 .map_err(err),
+            "rules.fromEvent" => {
+                // {event: events row, action?, duration?, target?, ...answer}:
+                // the rule answering that connection's prompt would create
+                // (same targets, operators and names), plus the choices.
+                let ev = args.get("event").ok_or("missing argument \"event\"")?;
+                let text = |k: &str| ev.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let num = |k: &str| {
+                    ev.get(k)
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0)
+                };
+                let cmdline = text("process_args");
+                let c = pb::Connection {
+                    protocol: text("protocol"),
+                    src_ip: text("src_ip"),
+                    src_port: num("src_port"),
+                    dst_ip: text("dst_ip"),
+                    dst_host: text("dst_host"),
+                    dst_port: num("dst_port"),
+                    user_id: num("uid"),
+                    process_id: num("pid"),
+                    process_path: text("process"),
+                    process_cwd: text("process_cwd"),
+                    process_args: cmdline.split(' ').filter(|a| !a.is_empty()).map(String::from).collect(),
+                    ..Default::default()
+                };
+                let mut ans: Answer = serde_json::from_value(args.clone()).map_err(err)?;
+                let prompt = self.settings.read().prompt.clone();
+                if ans.action.is_empty() {
+                    ans.action = prompt.default_action.clone();
+                }
+                if ans.duration.is_empty() {
+                    ans.duration = "always".into();
+                }
+                if ans.target.is_empty() {
+                    ans.target = rulebuilder::default_target(&prompt.default_target, &c);
+                }
+                let ip_targets = rulebuilder::ip_targets(&c);
+                if ans.dst_ip_target.is_empty() {
+                    ans.dst_ip_target = ip_targets.first().map(|t| t.key.clone()).unwrap_or_default();
+                }
+                let existing = self.nodes.get(&text("node")).map(|n| n.rules).unwrap_or_default();
+                let rule = rulebuilder::build(&c, &ans, &existing);
+                Ok(json!({
+                    "rule": rulebuilder::rule_to_json(&rule),
+                    "summary": rulebuilder::describe(&rule),
+                    "answer": ans,
+                    "targets": rulebuilder::targets(&c),
+                    "ipTargets": ip_targets,
+                }))
+            }
+            "users.name" => {
+                // {uid}: the user name on this host, or null when unknown.
+                let uid = args
+                    .get("uid")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("missing argument \"uid\"")?;
+                let name = crate::users::name(uid);
+                Ok(if name == uid.to_string() {
+                    Value::Null
+                } else {
+                    json!(name)
+                })
+            }
             "now" => Ok(json!(now())),
             other => Err(format!("unknown method {other}")),
         }

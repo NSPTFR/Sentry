@@ -504,3 +504,91 @@ async fn prompt_answered_from_the_gui_thread() {
     assert_eq!((rule.action.as_str(), rule.duration.as_str()), ("allow", "5m"));
     core.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_from_events_and_user_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    // A node whose rules already use the name the new rule would get.
+    core.nodes.subscribe(
+        "unix:/local",
+        &pb::ClientConfig {
+            name: "testhost".into(),
+            rules: vec![pb::Rule {
+                name: "deny-always-simple-www-kde-org".into(),
+                action: "deny".into(),
+                duration: "always".into(),
+                operator: Some(pb::Operator {
+                    r#type: "simple".into(),
+                    operand: "dest.ip".into(),
+                    data: "198.51.100.10".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    // An events row, as the "events" query returns it.
+    let event = json!({"id": 1, "time": "2026-10-11 10:00:00", "unixnano": 1, "node": "unix:/local",
+        "action": "allow", "rule": "r", "protocol": "tcp", "src_ip": "192.168.1.23", "src_port": 40000,
+        "dst_ip": "198.51.100.10", "dst_host": "www.kde.org", "dst_port": 443, "uid": 1000, "pid": 2000,
+        "process": "/usr/bin/curl", "process_args": "curl -s https://www.kde.org", "process_cwd": "/home/user"});
+
+    // Defaults: the configured default action and target, duration always.
+    let r = core.call("rules.fromEvent", json!({"event": event})).unwrap();
+    assert_eq!(r["rule"]["action"], "deny");
+    assert_eq!(r["rule"]["duration"], "always");
+    assert_eq!(r["rule"]["operator"]["operand"], "process.path");
+    assert_eq!(r["rule"]["name"], "deny-always-simple-usr-bin-curl");
+    assert_eq!(r["answer"]["target"], "process_path");
+    assert_eq!(r["summary"], "deny always: process.path is /usr/bin/curl");
+    assert!(r["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["key"] == "simple_host"));
+    assert_eq!(r["ipTargets"][0]["key"], "simple_host");
+
+    // A host rule: the taken name gets a suffix; the rule is valid as is.
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": event, "action": "deny", "duration": "always", "target": "simple_host"}),
+        )
+        .unwrap();
+    assert_eq!(r["rule"]["operator"]["operand"], "dest.host");
+    assert_eq!(r["rule"]["operator"]["data"], "www.kde.org");
+    assert_eq!(r["rule"]["name"], "deny-always-simple-www-kde-org-0");
+    let rule = sentry_ui_core::rulebuilder::rule_from_json(&r["rule"]).unwrap();
+    sentry_ui_core::rulebuilder::validate(&rule).unwrap();
+
+    // Extra conditions make a list rule; the command line comes from the row.
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": event, "action": "allow", "target": "process_args", "checkDstPort": true}),
+        )
+        .unwrap();
+    assert_eq!(r["rule"]["operator"]["type"], "list");
+    let ops = r["rule"]["operator"]["list"].as_array().unwrap();
+    assert!(ops
+        .iter()
+        .any(|o| o["operand"] == "process.command" && o["data"] == "curl -s https://www.kde.org"));
+    assert!(ops.iter().any(|o| o["operand"] == "dest.port" && o["data"] == "443"));
+    assert!(core.call("rules.fromEvent", json!({})).is_err());
+
+    // User names resolve on this host; unknown uids give null.
+    assert_eq!(core.call("users.name", json!({"uid": 0})).unwrap(), "root");
+    assert_eq!(core.call("users.name", json!({"uid": "0"})).unwrap(), "root");
+    assert!(core
+        .call("users.name", json!({"uid": 4_000_000_001u64}))
+        .unwrap()
+        .is_null());
+    assert!(core.call("users.name", json!({})).is_err());
+}
