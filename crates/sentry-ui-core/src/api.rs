@@ -30,6 +30,8 @@ pub struct ServerState {
     pub address: String,
     pub listening: bool,
     pub error: String,
+    /// The error is that another program (or user) holds the address.
+    pub busy: bool,
 }
 
 pub struct Core {
@@ -182,6 +184,7 @@ impl Core {
             s.listening = listening;
             if listening {
                 s.error.clear();
+                s.busy = false;
             }
         }
         self.bus.publish(bus::TOPIC_STATUS, json!({"listening": listening}));
@@ -250,17 +253,22 @@ impl Core {
                 };
                 let Err(e) = res else { return };
                 let msg = format!("unable to listen on {addr}: {e}");
+                let busy = e.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+                });
                 {
                     let mut s = core.server.write();
                     s.address = addr.clone();
                     s.listening = false;
                     s.error = msg.clone();
+                    s.busy = busy;
                 }
                 if msg != last_error {
                     eprintln!("{msg}");
                     core.bus.publish(bus::TOPIC_STATUS, json!({"listening": false}));
                     core.bus
-                        .publish(TOPIC_SERVER_ERROR, json!({"address": addr, "error": msg}));
+                        .publish(TOPIC_SERVER_ERROR, json!({"address": addr, "error": msg, "busy": busy}));
                     last_error = msg;
                 }
                 tokio::select! {
@@ -707,6 +715,7 @@ impl Core {
                     "address": s.address,
                     "listening": s.listening,
                     "error": s.error,
+                    "serverBusy": !s.listening && s.busy,
                     "dbFile": db_file,
                     "dbError": db_error,
                     "nodes": nodes.len(),

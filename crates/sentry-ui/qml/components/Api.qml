@@ -18,6 +18,8 @@ QtObject {
     readonly property int onlineNodes: status.onlineNodes || 0
     /// Why the server can't listen ("" while listening or restarting).
     readonly property string serverError: listening ? "" : (status.error || "")
+    /// `serverError` is another program (or user) holding the address.
+    readonly property bool serverBusy: !listening && status.serverBusy === true
 
     /// Callbacks of commands waiting for daemons: token -> {cb, quiet, guard}.
     property var _pending: ({})

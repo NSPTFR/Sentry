@@ -812,7 +812,15 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     visible: Api.serverError.length > 0 && page.restartingOn === ""
                     type: Kirigami.MessageType.Error
-                    text: qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or choose another address.")
+                    // the advice fits the error: another program holds the
+                    // address, and --socket makes the address field moot
+                    text: (Api.serverBusy
+                        ? (page.addressOverride.length > 0
+                            ? qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or start Sentry without --socket.")
+                            : qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or choose another address."))
+                        : (page.addressOverride.length > 0
+                            ? qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: check the server settings below, or start Sentry without --socket.")
+                            : qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: check the server settings below.")))
                         .arg(Api.serverError)
                 }
                 Kirigami.InlineMessage {

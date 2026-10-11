@@ -249,10 +249,17 @@ fn clear_socket_path(path: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => anyhow::bail!("{path} is in use: is another GUI already running?"),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                anyhow::bail!("{path} belongs to another user: is another user running a GUI?")
-            }
+            // AddrInUse: the address is busy (see ServerState::busy)
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{path} is in use: is another GUI already running?"),
+            )
+            .into()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{path} belongs to another user: is another user running a GUI?"),
+            )
+            .into()),
             // A stale socket from a previous run.
             Err(_) => std::fs::remove_file(path).map_err(|e| anyhow::anyhow!("unable to remove {path}: {e}")),
         },

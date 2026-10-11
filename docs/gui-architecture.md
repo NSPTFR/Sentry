@@ -54,7 +54,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources run as an async job on a blocking thread |
 | `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
 | `app.testNotification` | `{summary?, body?}` | async; shows a desktop notification whatever the notification settings (Settings, Notifications, Send Test Notification), and fails with the reason when no notification server shows it |
-| `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
+| `status` | | `{address, listening, error, serverBusy, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening; `serverBusy`, `Api.serverBusy`: that error is another program, or user, holding the address). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
 | `settings.addressPresets` | | local socket addresses to suggest for `server.address`: `unix:///tmp/osui.sock`, then, as upstream, `osui.sock` in `/run/user/UID/opensnitch` and `/var/run/user/UID/opensnitch` when they exist (once if they are the same directory) |
 | `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
@@ -221,7 +221,7 @@ Memory sources (`nodes`, `rules`, `firewall`) are read at once. An empty
 | `prompt-timeout` | `{node, title, body, rule}`: a question was answered automatically |
 | `node-connected` | `{node, name}` (remote nodes) |
 | `warning` | `{title, body}` (e.g. version mismatch, a daemon message above `maxMessageMiB`) |
-| `server-error` | `{address, error}`: the server can't listen (published when the error changes; it retries every 5 s). The window is shown, even when started hidden |
+| `server-error` | `{address, error, busy}`: the server can't listen (`busy`: another program, or user, holds the address; published when the error changes; it retries every 5 s). The window is shown, even when started hidden |
 | `task` | `{task, node, code, data}`: a task result; `code` 1 is an error, `data` is JSON |
 | `result` | `{token, ok, result \| error}`: completion of an async command (handled by `Api.request`) |
 | `settings` | `null` |
@@ -293,7 +293,8 @@ core answers with the default action and the choices last sent to
 
 `server.address` is `unix:///path` (also `unix:/path`), `unix-abstract:name`
 (also upstream's `unix:@name`), `IP:port`, `[IPv6]:port`, `:port` or
-`host:port` (resolved when the server starts). `--socket` overrides it for
+`host:port` (resolved when the server starts). The server error says
+whether another program holds the address (`busy`). `--socket` overrides it for
 one run without being saved (`Core::set_address_override`). A unix socket
 is created with mode 0600, and only root and the GUI's user may connect to
 unix and abstract sockets (peer credentials). A path that exists and is not

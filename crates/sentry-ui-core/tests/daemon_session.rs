@@ -925,9 +925,12 @@ async fn server_socket_files() {
     );
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
     assert!(!sock2.exists());
+    // not another program holding the address
+    assert_eq!(ev.payload["busy"], false);
     let st = core.call("status", json!({})).unwrap();
     assert_eq!(st["listening"], false);
     assert!(st["error"].as_str().unwrap().contains("not a socket"));
+    assert_eq!(st["serverBusy"], false);
     core.stop();
 }
 
@@ -957,11 +960,14 @@ async fn server_retries_a_busy_address() {
         "{}",
         ev.payload
     );
+    assert_eq!(ev.payload["busy"], true);
     assert!(!core.server_state().listening);
+    assert_eq!(core.call("status", json!({})).unwrap()["serverBusy"], true);
     // The other GUI quits (leaving its socket file behind).
     drop(other_gui);
     wait_secs("listening again", 10, || core.server_state().listening.then_some(())).await;
     assert!(core.server_state().error.is_empty());
+    assert_eq!(core.call("status", json!({})).unwrap()["serverBusy"], false);
     let _ = connect(sock).await;
     // Reported once while retrying.
     let mut errors = 0;

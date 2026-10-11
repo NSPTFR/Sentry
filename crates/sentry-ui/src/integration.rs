@@ -112,6 +112,8 @@ struct SentryTray {
     listening: bool,
     address: String,
     error: String,
+    /// `error` is another program holding the address.
+    busy: bool,
 }
 
 impl SentryTray {
@@ -122,6 +124,7 @@ impl SentryTray {
         self.listening = status["listening"] == true;
         self.address = status["address"].as_str().unwrap_or("").to_string();
         self.error = status["error"].as_str().unwrap_or("").to_string();
+        self.busy = status["serverBusy"] == true;
         let nodes = self.core.query("nodes", &Value::Null).unwrap_or_default();
         self.intercepting = nodes
             .iter()
@@ -337,6 +340,7 @@ pub fn start(core: Arc<Core>) {
             listening: true,
             address: String::new(),
             error: String::new(),
+            busy: false,
         };
         // Subscribe first: a failure after it arrives as an event, one
         // before it shows in the status (duplicates are coalesced).
@@ -344,7 +348,7 @@ pub fn start(core: Arc<Core>) {
         tray.refresh();
         let failed = tray
             .failed()
-            .then(|| json!({"address": tray.address, "error": tray.error}));
+            .then(|| json!({"address": tray.address, "error": tray.error, "busy": tray.busy}));
         // A tray that isn't there yet (e.g. at login) is waited for: it is
         // reported through watcher_offline / watcher_online.
         let handle = match tray.assume_sni_available(true).spawn().await {
@@ -513,8 +517,14 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
         sentry_ui_core::api::TOPIC_SERVER_ERROR => Note {
             summary: "Daemons cannot connect".into(),
             body: format!(
-                "{}\nAnother GUI (OpenSnitch?) may be using this address. Sentry tries again every few seconds.",
-                text("error", "")
+                "{}\n{}Sentry tries again every few seconds.",
+                text("error", ""),
+                // only when another program holds the address
+                if p["busy"] == true {
+                    "Another GUI (OpenSnitch?) may be using this address. "
+                } else {
+                    ""
+                }
             ),
             icon: "dialog-error",
             urgency: 2,
