@@ -6,7 +6,8 @@
 //! thread, never on the GUI thread: their rows arrive later (`modelReset`),
 //! and `loading` is true until the first ones of the current source are in
 //! (the rows of other params stay until then). Memory sources (nodes,
-//! rules, firewall) are read at once.
+//! rules, firewall) are read at once, except rules sorted by last match,
+//! whose hits come from the database.
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -164,10 +165,11 @@ fn topics_for(source: &str) -> &'static [&'static str] {
 /// The shortest time between two live refreshes of a database source:
 /// statistics are throttled, and a slow query (a big database) waits at
 /// least twice its duration, so that SQLite stays mostly free for the
-/// daemons' events.
+/// daemons' events. (Rules sorted by last match refresh live on rule
+/// changes; their page throttles the refreshes for new hits.)
 fn live_interval(source: &str, last_took: Duration) -> Duration {
     let base = match source {
-        "events" | "alerts" => Duration::ZERO,
+        "events" | "alerts" | "rules" => Duration::ZERO,
         _ => AGGREGATE_INTERVAL,
     };
     base.max(last_took * 2)
@@ -178,6 +180,12 @@ impl qobject::SentryListModel {
         (self.source.to_string(), self.params.to_string())
     }
 
+    /// The current query reads only memory (at once, on this thread).
+    fn reads_memory(&self) -> bool {
+        let params: Value = serde_json::from_str(&self.params.to_string()).unwrap_or(Value::Null);
+        is_memory_source(&self.source.to_string(), &params)
+    }
+
     pub fn refresh(mut self: Pin<&mut Self>) {
         let key = self.key();
         if key.0.is_empty() {
@@ -186,7 +194,7 @@ impl qobject::SentryListModel {
             return;
         }
         let params: Value = serde_json::from_str(&key.1).unwrap_or(Value::Null);
-        if is_memory_source(&key.0) {
+        if is_memory_source(&key.0, &params) {
             let res = super::core().query(&key.0, &params);
             self.apply(key, res, false);
             return;
@@ -270,8 +278,7 @@ impl qobject::SentryListModel {
 
     /// The source (`new_source`) or the params changed.
     fn changed(mut self: Pin<&mut Self>, new_source: bool) {
-        let source = self.source.to_string();
-        if source.is_empty() || is_memory_source(&source) {
+        if self.source.is_empty() || self.reads_memory() {
             self.refresh();
             return;
         }
@@ -317,10 +324,10 @@ impl qobject::SentryListModel {
         if self.scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
-        let source = self.source.to_string();
         let mut delay = REFRESH_DELAY;
-        if let (false, Some(start)) = (is_memory_source(&source), self.last_start) {
-            delay = delay.max(live_interval(&source, self.last_took).saturating_sub(start.elapsed()));
+        if let (false, Some(start)) = (self.reads_memory(), self.last_start) {
+            let interval = live_interval(&self.source.to_string(), self.last_took);
+            delay = delay.max(interval.saturating_sub(start.elapsed()));
         }
         let qt = self.qt_thread();
         let flag = self.scheduled.clone();
@@ -372,6 +379,7 @@ mod tests {
         let ms = Duration::from_millis;
         assert_eq!(live_interval("events", ms(20)), ms(40));
         assert_eq!(live_interval("alerts", Duration::ZERO), Duration::ZERO);
+        assert_eq!(live_interval("rules", ms(10)), ms(20));
         assert_eq!(live_interval("hosts", ms(40)), AGGREGATE_INTERVAL);
         assert_eq!(live_interval("apps", ms(2000)), ms(4000));
     }

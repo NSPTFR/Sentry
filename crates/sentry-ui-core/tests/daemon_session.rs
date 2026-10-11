@@ -1305,8 +1305,14 @@ async fn database_queries_run_as_jobs() {
 
     let nodes = core.call("query", json!({"source": "nodes"})).unwrap();
     assert_eq!(nodes.as_array().unwrap().len(), 1, "{nodes}");
-    assert!(sentry_ui_core::api::is_memory_source("rules"));
-    assert!(!sentry_ui_core::api::is_memory_source("events"));
+    use sentry_ui_core::api::is_memory_source;
+    assert!(is_memory_source("rules", &json!({})));
+    assert!(is_memory_source("rules", &json!({"sort": "created"})));
+    assert!(!is_memory_source("events", &json!({})));
+    // rules sorted by last match read their hits from the database
+    assert!(!is_memory_source("rules", &json!({"sort": "lastHit"})));
+    let rules = core.call("query", json!({"source": "rules"})).unwrap();
+    assert!(rules.is_array(), "{rules}");
 
     let mut rx = core.bus.subscribe();
     let r = core
@@ -1323,6 +1329,13 @@ async fn database_queries_run_as_jobs() {
         .unwrap();
     let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
     assert_eq!(res["result"].as_array().unwrap().len(), 2, "{res}");
+
+    let r = core
+        .call("query", json!({"source": "rules", "params": {"sort": "lastHit"}}))
+        .unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(res["result"].is_array(), "{res}");
 
     let r = core.call("query", json!({"source": "nope"})).unwrap();
     let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;

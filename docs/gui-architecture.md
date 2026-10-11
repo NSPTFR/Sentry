@@ -45,13 +45,14 @@ it as plain text, once).
 `app.*` commands are the GUI bridge's (`src/bridge/backend.rs`), the others
 the core's; the bridge runs its async commands with `Core::spawn_job`, like
 the core. `Api.query(source, params)` returns the rows of a memory source (`nodes`,
-`rules`, `firewall`) at once; database sources are never read on the GUI
-thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
+`rules`, `firewall`) at once; database sources (and `rules` with `sort:
+"lastHit"`, whose hits are stored events) are never read on the GUI thread:
+use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 
 | Method | Arguments | Result |
 | --- | --- | --- |
 | `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}], trayAvailable}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`; `trayAvailable`: Sentry's icon is in a system tray, `null` while the tray starts, then followed by `ui {action: "tray"}` events; `stateUrl`: the `file://` URL of the window state file, `sentry-uistaterc` in `$XDG_STATE_HOME` or next to the `--settings` file) |
-| `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources run as an async job on a blocking thread |
+| `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources, and `rules` with `sort: "lastHit"`, run as an async job on a blocking thread (`api::is_memory_source(source, params)` tells which) |
 | `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
 | `app.testNotification` | `{summary?, body?}` | async; shows a desktop notification whatever the notification settings (Settings, Notifications, Send Test Notification), and fails with the reason when no notification server shows it |
 | `status` | | `{address, listening, error, serverBusy, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening; `serverBusy`, `Api.serverBusy`: that error is another program, or user, holding the address). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
@@ -137,7 +138,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `counters` | `view, node, text, limit` | `what, hits`, and `asn` for `addresses`: the daemons' own counters of every connection since they started (`by_host`, `by_executable`, `by_address`, `by_port`, `by_uid`, `by_proto` of their statistics, summed over the nodes) for `view` `hosts`, `apps`, `addresses`, `ports`, `users` or `protocols` (most hit first). Refreshed by the stats of each ping, not by `events` alone |
 | `alerts` | `text, type, limit` | `id, time, node, type, action, priority, what, body` (newest first; `text` matches the body or the node, `type` is 0 error, 1 warning, 2 information) |
 | `nodes` | | `addr, local, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
-| `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (`unixnano` of the last stored event, 0 if none) |
+| `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (`unixnano` of the last stored event, 0 if none), read from the database (in the background, like a database source) |
 | `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` (`expressions` is nft-like text with the operators, e.g. `iifname != lo tcp dport != 22`) |
 
 `nodes`: `local` is true for a daemon on this host (`nodes::is_local`, see
@@ -206,7 +207,10 @@ arrive. Setting `source` and `params` together queries once, a refresh asked
 while a query runs is done once after it, and a result identical to the rows
 shown doesn't reset the model. Live refreshes of statistics come at most every
 3 s, and a slow query waits twice its duration before the next live one.
-Memory sources (`nodes`, `rules`, `firewall`) are read at once. An empty
+Memory sources (`nodes`, `rules`, `firewall`) are read at once, except `rules`
+sorted by `lastHit`, read in the background like a database source (live
+refreshes for rule changes are not throttled; RulesPage reloads the hits at
+most every 3 s while events arrive, and only while it is shown). An empty
 `source` empties the model.
 
 ### Events (`Api.event(topic, payload)`)
@@ -354,7 +358,7 @@ a size limit: daemons can send many (kernel events, task errors).
 - Pages that refresh live stop while not shown: check `page.visible`, the window's `visible` and that it is not minimized (e.g. `EventsPage.shown`).
 - The window's size, maximized state and drawer page are saved in the window state file (`app.info` `stateUrl`) and restored at start (not in `--selftest`).
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
-- **Self-test contract:** `Main.qml --selftest` shows every page. It shows EventsPage, RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialog components (`qml/dialogs`, `qml/components`, e.g. in `Component.onCompleted`) so they get loaded too; inline `Kirigami.PromptDialog`s and Qt Quick Dialogs are checked when the page is created (their bindings are evaluated then) and need not be opened. FirewallPage then asks its rule editor to cancel unsaved changes (`selftestStep("discard")`: the Discard Changes question), a new `FirewallPage {selftestCase: "delete"}` edits the first rule and deletes it from the editor (the question shows above the editor), `FirewallPage {selftestCase: "search"}` lists the rules matching `dport 22`, and `FirewallPage {selftestCase: "all"}` chooses "All nodes" and asks to deny inbound connections on all of them (with several nodes only). `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Notifications, Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
+- **Self-test contract:** `Main.qml --selftest` shows every page. It shows EventsPage, RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialog components (`qml/dialogs`, `qml/components`, e.g. in `Component.onCompleted`) so they get loaded too; inline `Kirigami.PromptDialog`s and Qt Quick Dialogs are checked when the page is created (their bindings are evaluated then) and need not be opened. It then shows `RulesPage {sortKey: "lastHit"}` (rules sorted by last match, read in the background). FirewallPage then asks its rule editor to cancel unsaved changes (`selftestStep("discard")`: the Discard Changes question), a new `FirewallPage {selftestCase: "delete"}` edits the first rule and deletes it from the editor (the question shows above the editor), `FirewallPage {selftestCase: "search"}` lists the rules matching `dport 22`, and `FirewallPage {selftestCase: "all"}` chooses "All nodes" and asks to deny inbound connections on all of them (with several nodes only). `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Notifications, Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
 - `desktopInfo.cursorScreen()` (context property, `cpp/desktopinfo.h`) gives `{name, x, y, width, height}`: the screen under the mouse pointer and its available area (without panels), in virtual desktop coordinates. The prompt opens there.
 - Pages remember their filters with `state.get`/`state.set` (EventsPage
   under `events`: `limit, action, search, node, sort, desc, columns`;

@@ -185,10 +185,28 @@ Kirigami.ScrollablePage {
         params: JSON.stringify({ node: page.nodeFilter, text: page.searchText, sort: page.sortKey })
     }
 
-    // Sorted by last match: new events change the order and times.
+    /// On screen: hits are not reloaded while the window is hidden in the
+    /// tray or minimized, or another page covers this one.
+    readonly property bool shown: {
+        const w = applicationWindow()
+        return page.visible && w !== null && w.visible && w.visibility !== Window.Minimized
+    }
+    onShownChanged: {
+        if (page.sortKey !== "lastHit") {
+            return
+        }
+        if (!page.shown) {
+            hitsRefresh.stop()
+        } else if (!rulesModel.loading) {
+            rulesModel.refresh()
+        }
+    }
+
+    // Sorted by last match (read from the database, in the background): new
+    // events change the order and times.
     Connections {
         target: Api
-        enabled: page.sortKey === "lastHit"
+        enabled: page.sortKey === "lastHit" && page.shown
         function onEvent(topic, payload) {
             if (topic === "events") {
                 hitsRefresh.start()
@@ -612,6 +630,22 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// Whether rule `key` is now `enabled` in the core but its row doesn't
+    /// show that yet (the next rows will).
+    function awaitsRow(key, enabled) {
+        const row = page._rows[key]
+        if (!row || (row.enabled === true) === enabled) {
+            return false
+        }
+        let applied = false
+        // a memory read, answered at once; quiet: a rule gone is no error
+        Api.request("rules.get", { node: row.node, name: row.name }, (ok, rule) => {
+            applied = ok && (rule.enabled === true) === enabled
+            return true
+        }, true)
+        return applied
+    }
+
     /// Enabled state shown for a rule: the one asked for, while pending.
     function shownEnabled(key, enabled) {
         const p = page.pendingEnabled[key]
@@ -638,13 +672,17 @@ Kirigami.ScrollablePage {
         }))
         page.runAll(calls, ok => {
             // The core now holds the outcome of each request (applied, failed,
-            // or overridden meanwhile by another change): show the rules' real
-            // state, reloaded at once so that the switches do not flicker.
+            // or overridden meanwhile by another change). A rule keeps the
+            // state asked for until its row shows it (sorted by last match,
+            // rows are reloaded in the background), so that its switch does
+            // not flicker; the others show their row's state at once.
             const done = Object.assign({}, page.pendingEnabled)
             for (const k of keys) {
                 if (--page._inflight[k] <= 0) {
                     delete page._inflight[k]
-                    delete done[k]
+                    if (!page.awaitsRow(k, done[k])) {
+                        delete done[k]
+                    }
                 }
             }
             page.pendingEnabled = done
@@ -1092,7 +1130,8 @@ Kirigami.ScrollablePage {
         Kirigami.PlaceholderMessage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
-            visible: list.count === 0
+            // sorted by last match, the rules load in the background
+            visible: list.count === 0 && !rulesModel.loading
             // the server can't listen: daemons can't connect
             readonly property bool down: page.nodes.length === 0 && Api.serverError.length > 0
             icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect"

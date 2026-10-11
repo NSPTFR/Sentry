@@ -609,6 +609,8 @@ Kirigami.ApplicationWindow {
         { name: "PromptClosed", run: () => promptWindow.close() },
         { name: "EventsPage-dialogs", run: () => root.showPage("EventsPage", { selftest: true }) },
         { name: "RulesPage-dialogs", run: () => root.showPage("RulesPage", { selftest: true }) },
+        // sorted by last match: read from the database, in the background
+        { name: "RulesPage-lastHit", run: () => root.showPage("RulesPage", { sortKey: "lastHit" }) },
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
         { name: "FirewallPage-discard", run: () => root.pageStack.items[0].selftestStep("discard") },

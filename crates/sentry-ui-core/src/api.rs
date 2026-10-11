@@ -67,10 +67,13 @@ type CallResult = Result<Value, String>;
 /// the error changes (it retries meanwhile).
 pub const TOPIC_SERVER_ERROR: &str = "server-error";
 
-/// Query sources read from memory (cheap). The others read the database,
-/// which can take long: the GUI must not query them on its thread.
-pub fn is_memory_source(source: &str) -> bool {
-    matches!(source, "nodes" | "rules" | "firewall")
+/// Whether query `source` with `params` reads only memory (cheap). The
+/// others read the database, which can take long: the GUI must not query
+/// them on its thread. Rules sorted by last match read their hits from the
+/// database.
+pub fn is_memory_source(source: &str, params: &Value) -> bool {
+    matches!(source, "nodes" | "firewall")
+        || (source == "rules" && params.get("sort").and_then(Value::as_str) != Some("lastHit"))
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -695,7 +698,7 @@ impl Core {
             "query" => {
                 let source = arg_str(&args, "source")?.to_string();
                 let params = args.get("params").cloned().unwrap_or(Value::Null);
-                if is_memory_source(&source) {
+                if is_memory_source(&source, &params) {
                     return self.query(&source, &params).map(Value::Array);
                 }
                 let me = self.me.upgrade().ok_or("shutting down")?;
