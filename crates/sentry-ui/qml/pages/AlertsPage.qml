@@ -79,6 +79,8 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 18
                 placeholderText: qsTr("Search alerts…")
+                // only the page shown claims the shortcuts
+                focusSequences: page.isCurrentPage ? [StandardKey.Find, "/"] : []
                 delaySearch: true
                 onAccepted: page.searchText = text.trim()
             }
@@ -949,11 +951,6 @@ Kirigami.ScrollablePage {
     TextEdit {
         id: clipboard
         visible: false
-    }
-
-    Shortcut {
-        sequences: [StandardKey.Find]
-        onActivated: searchField.forceActiveFocus()
     }
 
     Component.onCompleted: {
