@@ -62,6 +62,10 @@ pub fn rule_to_json(r: &pb::Rule) -> Value {
     })
 }
 
+/// A rule from its JSON (the UI's, a daemon rule file or an OpenSnitch
+/// export). Missing fields take their protobuf defaults, as in upstream's
+/// `json_format.Parse`: exports leave out the booleans that are false, so a
+/// missing `enabled` means a disabled rule.
 pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     let v = if let Some(s) = v.as_str() {
         serde_json::from_str(s).map_err(|e| e.to_string())?
@@ -74,7 +78,7 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
         created: parse_created(v.get("created")),
         name: s("name"),
         description: s("description"),
-        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        enabled: b("enabled"),
         precedence: b("precedence"),
         nolog: b("nolog"),
         action: s("action"),
@@ -83,24 +87,37 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     })
 }
 
-/// `created` as unix seconds: a number, a numeric string, RFC3339, or the
-/// upstream export format (local time with a literal Z).
+/// `created` as unix seconds: a number, a numeric string, the upstream
+/// export format (local time with exactly 6 fractional digits and a literal
+/// Z, see [`rule_to_export_json`]), RFC3339 (daemon rule files), or a local
+/// time without offset.
 fn parse_created(v: Option<&Value>) -> i64 {
     let now = || chrono::Utc::now().timestamp();
+    let local = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
+            .map(|d| d.timestamp())
+    };
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or_else(now),
         Some(Value::String(s)) => {
             if let Ok(n) = s.parse::<i64>() {
                 return n;
             }
+            // Upstream writes local time followed by a literal "Z", and reads
+            // it back with strptime("%Y-%m-%dT%H:%M:%S.%fZ") as local time.
+            let export_shape = s.strip_suffix('Z').filter(|body| {
+                body.rsplit_once('.')
+                    .is_some_and(|(_, frac)| frac.len() == 6 && frac.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if let Some(t) = export_shape.and_then(local) {
+                return t;
+            }
             if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
                 return d.timestamp();
             }
-            chrono::NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
-                .ok()
-                .and_then(|n| n.and_local_timezone(chrono::Local).single())
-                .map(|d| d.timestamp())
-                .unwrap_or_else(now)
+            local(s.trim_end_matches('Z')).unwrap_or_else(now)
         }
         _ => now(),
     }
@@ -228,7 +245,9 @@ fn validate_op(o: &pb::Operator, depth: usize) -> Result<(), String> {
     if o.operand.is_empty() {
         return Err("missing operand".into());
     }
-    if o.data.is_empty() && o.operand != "true" && o.r#type != "list" {
+    // Like the daemons: simple and regexp operators may match an empty
+    // value (e.g. connections without a host name).
+    if o.data.is_empty() && o.operand != "true" && !matches!(o.r#type.as_str(), "list" | "simple" | "regexp") {
         return Err(format!("{} cannot be empty", o.operand));
     }
     Ok(())
@@ -244,12 +263,7 @@ pub fn validate(r: &pb::Rule) -> Result<(), String> {
     if !ACTIONS.contains(&r.action.as_str()) {
         return Err(format!("invalid action \"{}\"", r.action));
     }
-    let temp = r
-        .duration
-        .strip_suffix('s')
-        .or(r.duration.strip_suffix('m'))
-        .or(r.duration.strip_suffix('h'));
-    if !DURATIONS.contains(&r.duration.as_str()) && !temp.is_some_and(|n| n.parse::<u32>().is_ok()) {
+    if !DURATIONS.contains(&r.duration.as_str()) && go_duration(&r.duration).is_none() {
         return Err(format!("invalid duration \"{}\"", r.duration));
     }
     validate_op(r.operator.as_ref().ok_or("the rule has no condition")?, 0)
@@ -889,19 +903,50 @@ pub fn unique_name(name: &str, existing: &std::collections::BTreeMap<String, pb:
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Seconds a temporary rule lasts, None for once/until restart/always.
+/// A duration as Go's `time.ParseDuration` reads the duration of a
+/// temporary rule: one or more `<number><unit>` (units ns, us, µs, ms, s,
+/// m, h; the number may have a fraction), e.g. "5m", "1h30m", "1.5h".
+/// None for anything else, including once, until restart and always.
+pub fn go_duration(d: &str) -> Option<std::time::Duration> {
+    const UNITS: &[(&str, f64)] = &[
+        ("ns", 1e-9),
+        ("us", 1e-6),
+        ("\u{b5}s", 1e-6),
+        ("\u{3bc}s", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+    ];
+    let mut rest = d;
+    let mut secs = 0.0;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(num_len);
+        if num.is_empty() || num.starts_with('.') || num.ends_with('.') || num.matches('.').count() > 1 {
+            return None;
+        }
+        let n: f64 = num.parse().ok()?;
+        // the longest unit first: "ms" before "m"
+        let (unit, factor) = UNITS
+            .iter()
+            .filter(|(u, _)| tail.starts_with(u))
+            .max_by_key(|(u, _)| u.len())?;
+        secs += n * factor;
+        rest = &tail[unit.len()..];
+    }
+    std::time::Duration::try_from_secs_f64(secs).ok()
+}
+
+/// Whole seconds a temporary rule lasts (rounded up), None for
+/// once/until restart/always.
 pub fn duration_secs(d: &str) -> Option<u64> {
-    let (n, unit) = d.split_at(d.find(|c: char| !c.is_ascii_digit())?);
-    let n: u64 = n.parse().ok()?;
-    Some(
-        n * match unit {
-            "s" => 1,
-            "m" => 60,
-            "h" => 3600,
-            "d" => 86400,
-            _ => return None,
-        },
-    )
+    go_duration(d).map(|t| t.as_secs() + u64::from(t.subsec_nanos() > 0))
 }
 
 #[cfg(test)]
@@ -1201,5 +1246,86 @@ mod tests {
             "duration": "always", "enabled": true, "operator": {"type": "simple", "operand": "dest.port", "data": "22"}});
         assert_eq!(rule_from_json(&daemon_style).unwrap().created, 1767319445);
         assert_eq!(duration_secs("always"), None);
+    }
+
+    /// Exports leave out false booleans (protobuf JSON): importing them
+    /// back keeps a disabled rule disabled.
+    #[test]
+    fn disabled_rules_stay_disabled_through_an_export() {
+        let mut r = build(&conn(), &ans("deny", "always", "process_path"), &BTreeMap::new());
+        r.enabled = false;
+        r.precedence = false;
+        r.nolog = true;
+        let exported = rule_to_export_json(&r);
+        assert!(!exported.contains("\"enabled\""), "{exported}");
+        let back = rule_from_json(&serde_json::from_str::<Value>(&exported).unwrap()).unwrap();
+        assert_eq!((back.enabled, back.precedence, back.nolog), (false, false, true));
+        r.enabled = true;
+        let back = rule_from_json(&serde_json::from_str::<Value>(&rule_to_export_json(&r)).unwrap()).unwrap();
+        assert!(back.enabled);
+        assert!(!rule_from_json(&json!({"name": "x"})).unwrap().enabled);
+    }
+
+    /// The export's "Z" is not UTC: upstream writes and reads local time.
+    /// Independent of the test's time zone (also run it with e.g.
+    /// TZ=Europe/Paris).
+    #[test]
+    fn exported_created_is_local_time() {
+        let local = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        let v = json!({"created": "2026-01-02T03:04:05.000000Z"});
+        assert_eq!(parse_created(v.get("created")), local("2026-01-02T03:04:05"));
+        // RFC3339 with another fraction or an offset: as written
+        let v = json!({"created": "2026-01-02T03:04:05.123Z"});
+        assert_eq!(parse_created(v.get("created")), 1767323045);
+        let v = json!({"created": "2026-01-02T03:04:05.123456+02:00"});
+        assert_eq!(parse_created(v.get("created")), 1767315845);
+        for created in [1_767_323_045, 1_790_000_000, 1_800_000_000] {
+            let r = pb::Rule {
+                created,
+                name: "x".into(),
+                ..Default::default()
+            };
+            let back = rule_from_json(&serde_json::from_str::<Value>(&rule_to_export_json(&r)).unwrap()).unwrap();
+            assert_eq!(back.created, created);
+        }
+    }
+
+    /// The validator accepts what the daemons accept.
+    #[test]
+    fn daemon_rules_validate() {
+        let mut r = build(&conn(), &ans("allow", "always", "process_path"), &BTreeMap::new());
+        // empty values: simple and regexp only
+        r.operator = Some(op("simple", "dest.host", ""));
+        assert!(validate(&r).is_ok());
+        r.operator = Some(op("regexp", "dest.host", ""));
+        assert!(validate(&r).is_ok());
+        for t in ["network", "lists", "range"] {
+            r.operator = Some(op(t, "dest.network", ""));
+            assert!(validate(&r).is_err(), "{t}");
+        }
+        r.operator = Some(op("simple", "dest.port", "22"));
+        // Go durations
+        for d in ["1h30m", "90s", "1.5h", "250ms", "2h45m30s", "5m", "until restart"] {
+            r.duration = d.into();
+            assert!(validate(&r).is_ok(), "{d}");
+        }
+        for d in ["", "2d", "h", "1.h", "5 m", "-5m", "forever", "1h-"] {
+            r.duration = d.into();
+            assert!(validate(&r).is_err(), "{d}");
+        }
+        assert_eq!(go_duration("1h30m"), Some(std::time::Duration::from_secs(5400)));
+        assert_eq!(go_duration("1.5h"), Some(std::time::Duration::from_secs(5400)));
+        assert_eq!(go_duration("250ms"), Some(std::time::Duration::from_millis(250)));
+        assert_eq!(go_duration("3\u{b5}s"), Some(std::time::Duration::from_micros(3)));
+        assert_eq!(duration_secs("250ms"), Some(1));
+        assert_eq!(duration_secs("2h"), Some(7200));
+        assert_eq!(duration_secs("once"), None);
     }
 }
