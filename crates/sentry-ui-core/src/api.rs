@@ -81,11 +81,23 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Creates (or truncates) an export file, mode 0600 when it is created:
+/// exports hold command lines, which can hold secrets.
+fn create_export(path: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("unable to write {}: {e}", path.display()))
+}
+
 /// `alerts.export`: writes the alerts (every stored one without `ids`) to
 /// `path` as CSV, mode 0600 when the file is created.
 fn export_alerts(db: &Db, path: &std::path::Path, ids: Option<&[i64]>) -> Result<Value, String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let rows = match ids {
         Some(ids) => db.alerts_by_id(ids),
         None => db.alerts(&Filter {
@@ -95,13 +107,7 @@ fn export_alerts(db: &Db, path: &std::path::Path, ids: Option<&[i64]>) -> Result
     }
     .map_err(err)?;
     let fail = |e: std::io::Error| format!("unable to write {}: {e}", path.display());
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(fail)?;
+    let mut f = create_export(path)?;
     f.write_all(db::alerts_csv(&rows).as_bytes()).map_err(fail)?;
     Ok(json!({"exported": rows.len(), "path": path}))
 }
@@ -1332,7 +1338,7 @@ impl Core {
                         } else {
                             None
                         };
-                        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(err)?);
+                        let mut out = std::io::BufWriter::new(create_export(&path)?);
                         let rows = db.export_csv(&source, &f, &mut out, extra).map_err(err)?;
                         std::io::Write::flush(&mut out).map_err(err)?;
                         Ok(json!({"rows": rows, "path": path}))

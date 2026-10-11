@@ -336,12 +336,30 @@ pub type ExtraColumn<'a> = (&'a str, &'a dyn Fn(&str) -> String);
 
 /// A CSV field (RFC 4180).
 fn csv_field(v: &rusqlite::types::Value) -> String {
-    let s = match v {
+    match v {
         rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => String::new(),
         rusqlite::types::Value::Integer(n) => n.to_string(),
         rusqlite::types::Value::Real(f) => f.to_string(),
-        rusqlite::types::Value::Text(t) => t.clone(),
+        rusqlite::types::Value::Text(t) => csv_text(t),
+    }
+}
+
+/// A text CSV field (RFC 4180). Text that a spreadsheet would run as a
+/// formula (host names, command lines and rule names come from the
+/// daemons and the processes) is prefixed with a quote. A leading minus
+/// is kept for numbers and words ("-bash"), unless the text could call
+/// something (a function, DDE).
+fn csv_text(s: &str) -> String {
+    let formula = match s.chars().next() {
+        Some('=' | '+' | '@' | '\t' | '\r') => true,
+        Some('-') => {
+            s.len() > 1
+                && s.parse::<f64>().is_err()
+                && (s.contains(['(', '|']) || !s[1..].starts_with(|c: char| c.is_ascii_alphabetic()))
+        }
+        _ => false,
     };
+    let s = if formula { format!("'{s}") } else { s.to_string() };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -727,13 +745,6 @@ impl Db {
 /// alert with upstream's names of the type, priority and source. The text
 /// is the body without the "node: <addr>" header added for remote nodes.
 pub fn alerts_csv(rows: &[Value]) -> String {
-    fn field(s: &str) -> String {
-        if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
-    }
     let num = |r: &Value, k: &str| r[k].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(-1);
     let name = |n: Option<&str>| n.unwrap_or("").replace('_', " ");
     let mut out = String::from("time,node,type,priority,source,text\n");
@@ -755,7 +766,7 @@ pub fn alerts_csv(rows: &[Value]) -> String {
             text.to_string(),
         ]
         .iter()
-        .map(|f| field(f))
+        .map(|f| csv_text(f))
         .collect::<Vec<_>>()
         .join(",");
         out.push_str(&line);
@@ -1283,5 +1294,41 @@ mod tests {
         );
         let many: Vec<i64> = (0..1200).chain(ids.iter().copied()).collect();
         assert_eq!(db.alerts_by_id(&many).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn csv_text_is_not_run_as_a_formula() {
+        assert_eq!(
+            csv_text("=HYPERLINK(\"http://x\",\"y\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\""
+        );
+        assert_eq!(csv_text("+1+2"), "'+1+2");
+        assert_eq!(csv_text("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_text("\tx"), "'\tx");
+        assert_eq!(csv_text("\rx"), "\"'\rx\"");
+        assert_eq!(csv_text("-cmd|' /C calc'!A0"), "'-cmd|' /C calc'!A0");
+        assert_eq!(csv_text("-1+2"), "'-1+2");
+        assert_eq!(csv_text("--x"), "'--x");
+        // numbers, words and plain text stay as they are
+        for s in ["-bash", "-c", "-", "-1.5", "a=b", "curl -s x", ""] {
+            assert_eq!(csv_text(s), s);
+        }
+
+        let db = Db::open("").unwrap();
+        let mut e = ev("=HYPERLINK(\"http://x\")", "/usr/bin/p", "allow", 443, 1);
+        e.connection.as_mut().unwrap().process_args = vec!["-bash".into()];
+        db.insert_events("n1", &[e]).unwrap();
+        let mut csv = Vec::new();
+        db.export_csv("events", &Filter::default(), &mut csv, None).unwrap();
+        let text = String::from_utf8(csv).unwrap();
+        assert!(text.contains(",\"'=HYPERLINK(\"\"http://x\"\")\",443,"), "{text}");
+        assert!(text.contains(",/usr/bin/p,-bash,"), "{text}");
+        let mut csv = Vec::new();
+        db.export_csv("hosts", &Filter::default(), &mut csv, None).unwrap();
+        assert!(String::from_utf8(csv).unwrap().contains("\n\"'=HYPERLINK("));
+
+        alert(&db, "unix:/local", 0, "@x");
+        let csv = alerts_csv(&db.alerts(&Filter::default()).unwrap());
+        assert!(csv.trim_end().ends_with(",'@x"), "{csv}");
     }
 }

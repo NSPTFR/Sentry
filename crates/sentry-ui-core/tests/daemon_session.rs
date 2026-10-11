@@ -2245,3 +2245,31 @@ async fn rule_from_event_answer_matches_the_rule() {
     assert_eq!(r["answer"]["checkDstPort"], false);
     assert_eq!(r["rule"]["operator"]["operand"], "dest.port");
 }
+
+/// Exports hold command lines: a new export file is private (0600).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exports_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.db.file = String::new();
+    let core = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    let mut bus = core.bus.subscribe();
+    for source in ["events", "hosts"] {
+        let csv = dir.path().join(format!("{source}.csv"));
+        let r = core
+            .call("events.export", json!({"path": csv, "source": source}))
+            .unwrap();
+        let done = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+        assert_eq!(done["ok"], true, "{done}");
+        let mode = std::fs::metadata(&csv).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{source}: {mode:o}");
+    }
+    let csv = dir.path().join("missing").join("events.csv");
+    let r = core.call("events.export", json!({"path": csv})).unwrap();
+    let done = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert!(
+        done["error"].as_str().unwrap().starts_with("unable to write "),
+        "{done}"
+    );
+}
