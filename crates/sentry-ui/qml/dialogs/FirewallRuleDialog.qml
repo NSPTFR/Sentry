@@ -592,7 +592,8 @@ Kirigami.Dialog {
 
     /// The page's answer to submission `token`. `kind`: "local" (nothing
     /// changed), "rule" (the daemon rejected this rule), "others" (it
-    /// rejected other rules), "general", or "cancelled" (the page's
+    /// rejected other rules), "general", "sent" (all nodes: sent, but some
+    /// nodes failed; `error` lists them), or "cancelled" (the page's
     /// question was cancelled: back to editing).
     function finish(token, ok, error, kind) {
         if (token !== root._token || !root.opened) {
@@ -601,6 +602,7 @@ Kirigami.Dialog {
         root._token = -1
         root.busy = false
         if (kind === "cancelled") {
+            descriptionField.forceActiveFocus()
             return
         }
         const rule = root._submitted
@@ -612,22 +614,30 @@ Kirigami.Dialog {
             return
         }
         if (kind !== "local" && rule && !root.editing) {
-            // The node's configuration has the rule now: saving again
-            // updates it.
-            root.mode = "edit"
+            // The nodes' configurations have the rule now: saving again
+            // updates it (same UUID). "sent" (all nodes) stays a new rule,
+            // added again to the nodes that failed or differ.
+            if (kind !== "sent") {
+                root.mode = "edit"
+                root.location = null
+            }
             root.origRule = rule
             root.origParams = rule.TargetParameters
             root.paramsTouched = false
             root.uuid = rule.UUID
-            root.location = null
         }
-        // the node has these changes now (with errors)
+        // the node has these changes now (with errors); the form can't be
+        // edited while saving
         if (kind !== "local") {
             root.dirty = false
         }
-        root.message = kind === "local" ? String(error) : qsTr("The daemon could not apply the rule: %1").arg(String(error))
+        // "sent": the page's text lists each node's error
+        root.message = kind === "local" || kind === "sent" ? String(error)
+            : qsTr("The daemon could not apply the rule: %1").arg(String(error))
         root.messageType = Kirigami.MessageType.Error
         root.ensureVisible(messageBox)
+        // the field that had the focus lost it while the form was disabled
+        descriptionField.forceActiveFocus()
     }
 
     title: root.service
@@ -703,6 +713,8 @@ Kirigami.Dialog {
         Kirigami.FormLayout {
             id: generalForm
             Layout.fillWidth: true
+            // no edits while saving: the answer would not cover them
+            enabled: !root.busy
             twinFormLayouts: [actionForm]
 
             QQC2.Label {
@@ -810,6 +822,7 @@ Kirigami.Dialog {
                 required property string sRaw
 
                 Layout.fillWidth: true
+                enabled: !root.busy
                 catalogue: statementCatalogue
                 initType: sType
                 initOpts: sOpts
@@ -833,6 +846,7 @@ Kirigami.Dialog {
         QQC2.Button {
             id: addButton
             visible: !root.service
+            enabled: !root.busy
             text: qsTr("Add Statement")
             icon.name: "list-add"
             onClicked: addMenu.popup(addButton, 0, addButton.height)
@@ -856,6 +870,7 @@ Kirigami.Dialog {
             id: actionForm
             Layout.fillWidth: true
             visible: !root.service
+            enabled: !root.busy
             twinFormLayouts: [generalForm]
 
             QQC2.ComboBox {

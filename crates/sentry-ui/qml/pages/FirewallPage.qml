@@ -66,6 +66,9 @@ Kirigami.ScrollablePage {
     /// The daemon's last error, and the rules it names (uuid -> true).
     property string errorText: ""
     property var errorUuids: ({})
+    /// "All nodes": the rule a partial failure left to retry, and the
+    /// nodes to send it again: {uuid, nodes} or null.
+    property var _allRetry: null
     /// Select this rule once the list shows it (uuid or key).
     property string _focusKey: ""
     /// Search text: only the rules matching it are listed.
@@ -960,12 +963,18 @@ Kirigami.ScrollablePage {
 
     /// "All nodes": the editor's new rule goes first in the chain with the
     /// same identity of every node (same UUID, like upstream); nodes having
-    /// it already are skipped.
+    /// it already are skipped. After a partial failure the editor keeps the
+    /// rule's UUID: adding it again replaces it where it differs, and
+    /// retries the nodes that failed (`_allRetry`).
     function addToAll(req) {
         const errors = []
+        const failed = []
         let pending = 0
+        let sent = 0
         let applied = 0
         let skipped = 0
+        const uuid = req.rule.UUID
+        const retry = page._allRetry && page._allRetry.uuid === uuid ? page._allRetry.nodes : []
         // answers can come at once (errors)
         let looping = true
         const finished = () => {
@@ -974,17 +983,22 @@ Kirigami.ScrollablePage {
             }
             page.errorUuids = {}
             page.errorText = errors.join("\n")
+            page._allRetry = failed.length > 0 ? { uuid: uuid, nodes: failed } : null
             if (errors.length === 0 && applied + skipped > 0) {
                 if (applied === 0) {
                     ruleDialog.finish(req.token, false, qsTr("Every node has this rule already."), "local")
                 } else {
                     ruleDialog.finish(req.token, true, "", "")
                 }
+            } else if (sent > 0) {
+                // "sent": the nodes have the rule (or were sent it): the
+                // editor keeps its UUID, adding it again updates them
+                ruleDialog.finish(req.token, false, applied > 0
+                    ? qsTr("The rule was added to %n node(s), but not to:", "", applied) + "\n" + errors.join("\n")
+                    : qsTr("The rule could not be added:") + "\n" + errors.join("\n"), "sent")
             } else {
-                // "local": the editor stays a new rule; adding it again
-                // skips the nodes having it (same content)
+                // "local": nothing was sent, the editor stays as it is
                 ruleDialog.finish(req.token, false, errors.length === 0 ? qsTr("No node can take the rule.")
-                    : applied > 0 ? qsTr("The rule was added to %n node(s), but not to:", "", applied) + "\n" + errors.join("\n")
                     : qsTr("The rule could not be added:") + "\n" + errors.join("\n"), "local")
             }
         }
@@ -995,12 +1009,22 @@ Kirigami.ScrollablePage {
                 errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(qsTr("firewall table/chain not properly configured.")))
                 continue
             }
-            if (page.isDuplicated(chain, req.rule)) {
+            const copy = JSON.parse(JSON.stringify(req.rule))
+            const i = chain.Rules.findIndex(r => r.UUID === uuid)
+            if (i >= 0 && retry.indexOf(x.addr) < 0 && page.ruleContent(chain.Rules[i]) === page.ruleContent(req.rule)) {
                 skipped++
                 continue
+            } else if (i >= 0) {
+                // a node that failed, or an earlier version of the rule
+                chain.Rules[i] = copy
+            } else if (page.isDuplicated(chain, req.rule)) {
+                skipped++
+                continue
+            } else {
+                chain.Rules.splice(0, 0, copy)
             }
-            chain.Rules.splice(0, 0, JSON.parse(JSON.stringify(req.rule)))
             pending++
+            sent++
             page.busy++
             Api.request("firewall.save", { node: x.addr, firewall: cfg }, (ok, res) => {
                 page.busy--
@@ -1009,6 +1033,7 @@ Kirigami.ScrollablePage {
                     applied++
                 } else {
                     errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                    failed.push(x.addr)
                 }
                 finished()
                 return true
