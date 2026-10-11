@@ -103,8 +103,14 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(parse_address("unix:///tmp/osui.sock"), Address::Unix("/tmp/osui.sock".into()));
-        assert_eq!(parse_address("unix:/tmp/osui.sock"), Address::Unix("/tmp/osui.sock".into()));
+        assert_eq!(
+            parse_address("unix:///tmp/osui.sock"),
+            Address::Unix("/tmp/osui.sock".into())
+        );
+        assert_eq!(
+            parse_address("unix:/tmp/osui.sock"),
+            Address::Unix("/tmp/osui.sock".into())
+        );
         assert_eq!(parse_address("unix-abstract:osui"), Address::Abstract("osui".into()));
         assert_eq!(parse_address("127.0.0.1:50051"), Address::Tcp("127.0.0.1:50051".into()));
     }

@@ -69,7 +69,13 @@ impl TaskManager {
                 continue;
             }
             let key = data.as_ref().map(|d| d.name.clone()).unwrap_or_default();
-            files.insert(file, TaskFile { kind: tc.name.clone(), key });
+            files.insert(
+                file,
+                TaskFile {
+                    kind: tc.name.clone(),
+                    key,
+                },
+            );
             let data = match data {
                 Ok(d) => d,
                 Err(e) => {
@@ -106,7 +112,11 @@ impl TaskManager {
         let task: Box<dyn Task> = match kind {
             looptask::NAME => Box::new(looptask::Looper::from_data(&data.data)?),
             _ if UNSUPPORTED.contains(&kind) => {
-                crate::warning!("[tasks] {} ({}): task not supported by this daemon, skipping", kind, data.name);
+                crate::warning!(
+                    "[tasks] {} ({}): task not supported by this daemon, skipping",
+                    kind,
+                    data.name
+                );
                 return Ok(());
             }
             _ => {
@@ -142,7 +152,11 @@ impl TaskManager {
             let handler = move |res: notify::Result<notify::Event>| {
                 let Ok(ev) = res else { return };
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
-                    for p in ev.paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "json")) {
+                    for p in ev
+                        .paths
+                        .into_iter()
+                        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                    {
                         let _ = tx.send(p);
                     }
                 }
@@ -273,7 +287,11 @@ mod tests {
             );
             std::fs::write(&list, raw).unwrap();
         };
-        std::fs::write(&looper, r#"{"name": "my-looper", "parent": "looper", "data": {"interval": "20ms"}}"#).unwrap();
+        std::fs::write(
+            &looper,
+            r#"{"name": "my-looper", "parent": "looper", "data": {"interval": "20ms"}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("downloader.json"), r#"{"name": "dl", "data": {}}"#).unwrap();
         write_list(true);
 
@@ -285,7 +303,11 @@ mod tests {
         assert_eq!((name.as_str(), out), ("my-looper", TaskOutput::Data("20ms".into())));
 
         // renaming the instance restarts it under the new name
-        std::fs::write(&looper, r#"{"name": "renamed", "parent": "looper", "data": {"interval": "20ms"}}"#).unwrap();
+        std::fs::write(
+            &looper,
+            r#"{"name": "renamed", "parent": "looper", "data": {"interval": "20ms"}}"#,
+        )
+        .unwrap();
         wait_until("task renamed", || mgr.task_names() == vec!["renamed".to_string()]).await;
 
         write_list(false);

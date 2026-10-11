@@ -16,7 +16,10 @@ impl Looper {
     /// From the task data: `{"interval": "5s"}`.
     pub fn from_data(data: &Value) -> anyhow::Result<Self> {
         let interval = interval_str(data);
-        Ok(Looper { period: parse_interval(&interval)?, interval })
+        Ok(Looper {
+            period: parse_interval(&interval)?,
+            interval,
+        })
     }
 }
 

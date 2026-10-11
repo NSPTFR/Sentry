@@ -194,7 +194,10 @@ impl Process {
             Ok(link) => self.set_path(&link.to_string_lossy()),
             Err(_) => {
                 // Kernel threads have no exe link and empty maps.
-                if std::fs::read(proc_path(self.pid, "maps")).map(|d| d.is_empty()).unwrap_or(false) {
+                if std::fs::read(proc_path(self.pid, "maps"))
+                    .map(|d| d.is_empty())
+                    .unwrap_or(false)
+                {
                     self.path = KERNEL_CONNECTION.into();
                     if self.args.is_empty() {
                         self.args.push(self.comm.clone());
@@ -307,7 +310,10 @@ impl Process {
     pub fn tree_pb(&self) -> Vec<pb::StringInt> {
         self.tree
             .iter()
-            .map(|(k, v)| pb::StringInt { key: k.clone(), value: *v })
+            .map(|(k, v)| pb::StringInt {
+                key: k.clone(),
+                value: *v,
+            })
             .collect()
     }
 

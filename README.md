@@ -21,8 +21,8 @@ keep working.
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
-| System firewall | nftables or iptables interception rules plus the user rules from `system-fw.json`, re-applied if another tool flushes them. |
-| Tasks | pid-monitor, sockets-monitor and node-monitor, as used by the GUI. |
+| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. The daemon only deletes what it created; it never flushes the ruleset. |
+| Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
 | Event loggers | syslog, remote and remote_syslog (TCP/UDP), in CSV, JSON, RFC5424 or RFC3164 format. |
 | Socket kill / conntrack flush | `SOCK_DESTROY` for `reject` verdicts and conntrack flush (`FlushConnsOnStart`). |
 
@@ -33,6 +33,21 @@ keep working.
 - **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
   intercepted DNS responses only, as in upstream's default path.
 - Profiling flags (`-cpu-profile`, `-mem-profile`, `-trace-file`).
+- The downloader and IOC-scanner tasks: they're recognized in the tasks file
+  but skipped with a warning.
+
+### Differences from upstream
+
+- **nftables queue syntax:** queue rules use `queue num N bypass`, which old
+  `nft` releases (0.9.x) also accept.
+- **Rule placement:** the `Position` of system firewall rules is kept in the
+  file but not used. Rules are applied in file order.
+- **iptables system rules:** only the legacy `Rule` entries of
+  `system-fw.json` are applied, directly in the named chain. They now honour
+  `Enabled`.
+- **`stop` verdict:** `nft` can't express it, so rules using it are reported as
+  errors.
+- **pid-monitor:** the task ends with an error when the process exits.
 
 ## Layout
 
@@ -116,16 +131,24 @@ Edits to the file are picked up live, and so are changes the GUI pushes.
 
 ```sh
 cargo test                       # unit tests + gRPC client integration test (no root needed)
-cargo build && sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd
+cargo build
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
 ```
 
 The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI
 gRPC server on a unix socket. It covers subscription, pings with statistics,
-queued alerts, AskRule, rule changes and deletions, and config changes.
+queued alerts, AskRule, rule changes and deletions, config changes, and
+starting and stopping tasks.
 
 The e2e script runs the real daemon inside a throw-away network namespace. It
 queues UDP traffic with iptables and checks that a deny rule matched on the
 process path really drops packets, while other traffic gets the default action.
+In `iptables` mode the daemon also installs its own interception rules, and the
+script checks that they're removed when it exits.
+
+The firewall tests check the generated nft scripts and iptables commands. They
+don't need root and never touch the live ruleset.
 
 ## License
 

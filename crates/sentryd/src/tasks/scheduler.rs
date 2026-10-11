@@ -37,7 +37,8 @@ impl Scheduler {
             .time
             .iter()
             .filter_map(|t| {
-                let parsed = NaiveTime::parse_from_str(t, "%H:%M:%S").or_else(|_| NaiveTime::parse_from_str(t, "%H:%M"));
+                let parsed =
+                    NaiveTime::parse_from_str(t, "%H:%M:%S").or_else(|_| NaiveTime::parse_from_str(t, "%H:%M"));
                 match parsed {
                     Ok(tm) => Some((tm.hour(), tm.minute(), tm.second())),
                     Err(e) => {
@@ -47,7 +48,11 @@ impl Scheduler {
                 }
             })
             .collect();
-        Scheduler { config, times, last: None }
+        Scheduler {
+            config,
+            times,
+            last: None,
+        }
     }
 
     /// Whether a job is due at `now`. Besides the daily times, the finest
@@ -67,10 +72,13 @@ impl Scheduler {
         let Some(finest) = units.iter().rposition(|(set, _)| !set.is_empty()) else {
             return false;
         };
-        units
-            .iter()
-            .enumerate()
-            .all(|(i, (set, v))| if set.is_empty() { i < finest || *v == 0 } else { set.contains(v) })
+        units.iter().enumerate().all(|(i, (set, v))| {
+            if set.is_empty() {
+                i < finest || *v == 0
+            } else {
+                set.contains(v)
+            }
+        })
     }
 
     /// Waits for the next second the schedule matches.
@@ -94,7 +102,10 @@ mod tests {
 
     fn at(day: u32, h: u32, m: u32, s: u32) -> chrono::NaiveDateTime {
         // 2025-06-01 is a Sunday.
-        NaiveDate::from_ymd_opt(2025, 6, day).unwrap().and_hms_opt(h, m, s).unwrap()
+        NaiveDate::from_ymd_opt(2025, 6, day)
+            .unwrap()
+            .and_hms_opt(h, m, s)
+            .unwrap()
     }
 
     fn sched(json: &str) -> Scheduler {
@@ -129,7 +140,10 @@ mod tests {
 
     #[tokio::test]
     async fn ticks_once_per_second() {
-        let mut s = Scheduler::new(Config { second: (0..60).collect(), ..Default::default() });
+        let mut s = Scheduler::new(Config {
+            second: (0..60).collect(),
+            ..Default::default()
+        });
         let a = s.tick().await;
         let b = s.tick().await;
         assert!(b.timestamp() > a.timestamp());

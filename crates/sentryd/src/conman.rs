@@ -59,7 +59,14 @@ impl Connection {
         }
         crate::debug!(
             "new connection {} => {}:{} -> {} ({}):{} uid: {:?}, mark: {:x}",
-            protocol, parsed.src_port, parsed.src, parsed.dst, dst_host, parsed.dst_port, pkt.uid, pkt.mark
+            protocol,
+            parsed.src_port,
+            parsed.src,
+            parsed.dst,
+            dst_host,
+            parsed.dst_port,
+            pkt.uid,
+            pkt.mark
         );
 
         let mut con = Connection {

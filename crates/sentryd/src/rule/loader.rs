@@ -92,7 +92,10 @@ impl Loader {
 
     pub fn load(&self, path: &str) -> anyhow::Result<()> {
         if !Path::new(path).exists() {
-            anyhow::bail!("Path '{}' does not exist\nCreate it if you want to save rules to disk", path);
+            anyhow::bail!(
+                "Path '{}' does not exist\nCreate it if you want to save rules to disk",
+                path
+            );
         }
         let path = crate::core::expand_path(path)?;
         self.inner.write().path = path.clone();
@@ -151,7 +154,9 @@ impl Loader {
     }
 
     fn delete_rule_file(&self, p: &Path) {
-        let Some(name) = p.file_stem().and_then(|s| s.to_str()) else { return };
+        let Some(name) = p.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
         let is_always = self.get(name).is_some_and(|r| r.duration == ALWAYS);
         if is_always {
             let _ = self.delete(name);
@@ -162,16 +167,19 @@ impl Loader {
     fn prepare(rule: &mut Rule) -> Result<(), String> {
         rule.operator.unmarshal_list()?;
         if rule.enabled {
-            rule.operator.compile().map_err(|e| format!("error compiling rule {}: {}", rule.name, e))?;
+            rule.operator
+                .compile()
+                .map_err(|e| format!("error compiling rule {}: {}", rule.name, e))?;
             Self::note_checksum_operands(rule);
         }
         Ok(())
     }
 
     pub fn load_rule(&self, file: &Path) -> anyhow::Result<()> {
-        let raw = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("Error while reading {}: {}", file.display(), e))?;
-        let mut rule: Rule =
-            serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("Error parsing rule from {}: {}", file.display(), e))?;
+        let raw = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("Error while reading {}: {}", file.display(), e))?;
+        let mut rule: Rule = serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("Error parsing rule from {}: {}", file.display(), e))?;
         Self::prepare(&mut rule).map_err(|e| anyhow::anyhow!("{} ({})", e, file.display()))?;
         crate::debug!("Loaded rule from {}: {}", file.display(), rule);
         self.insert(rule);
@@ -310,11 +318,27 @@ mod tests {
     fn con(path: &str, port: u16) -> Connection {
         let mut p = Process::empty(10, "x");
         p.path = path.into();
-        Connection::new("tcp", "10.0.0.1".parse().unwrap(), 5000, "1.1.1.1".parse().unwrap(), port, Arc::new(p))
+        Connection::new(
+            "tcp",
+            "10.0.0.1".parse().unwrap(),
+            5000,
+            "1.1.1.1".parse().unwrap(),
+            port,
+            Arc::new(p),
+        )
     }
 
     fn rule(name: &str, action: &str, precedence: bool, operand: &str, data: &str) -> Rule {
-        let mut r = Rule::create(name, "", true, precedence, false, action, ALWAYS, Operator::new(SIMPLE, false, operand, data));
+        let mut r = Rule::create(
+            name,
+            "",
+            true,
+            precedence,
+            false,
+            action,
+            ALWAYS,
+            Operator::new(SIMPLE, false, operand, data),
+        );
         r.operator.compile().unwrap();
         r
     }
@@ -338,13 +362,31 @@ mod tests {
     #[test]
     fn precedence_and_deny() {
         let l = Loader::new(false);
-        l.replace(rule("001-allow-curl", ALLOW, false, OP_PROCESS_PATH, "/usr/bin/curl"), false).unwrap();
-        l.replace(rule("002-deny-443", DENY, false, OP_DST_PORT, "443"), false).unwrap();
+        l.replace(
+            rule("001-allow-curl", ALLOW, false, OP_PROCESS_PATH, "/usr/bin/curl"),
+            false,
+        )
+        .unwrap();
+        l.replace(rule("002-deny-443", DENY, false, OP_DST_PORT, "443"), false)
+            .unwrap();
         // deny wins over a previous non-precedence allow
-        assert_eq!(l.find_first_match(&con("/usr/bin/curl", 443)).unwrap().name, "002-deny-443");
-        assert_eq!(l.find_first_match(&con("/usr/bin/curl", 80)).unwrap().name, "001-allow-curl");
-        l.replace(rule("000-allow-curl", ALLOW, true, OP_PROCESS_PATH, "/usr/bin/curl"), false).unwrap();
-        assert_eq!(l.find_first_match(&con("/usr/bin/curl", 443)).unwrap().name, "000-allow-curl");
+        assert_eq!(
+            l.find_first_match(&con("/usr/bin/curl", 443)).unwrap().name,
+            "002-deny-443"
+        );
+        assert_eq!(
+            l.find_first_match(&con("/usr/bin/curl", 80)).unwrap().name,
+            "001-allow-curl"
+        );
+        l.replace(
+            rule("000-allow-curl", ALLOW, true, OP_PROCESS_PATH, "/usr/bin/curl"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            l.find_first_match(&con("/usr/bin/curl", 443)).unwrap().name,
+            "000-allow-curl"
+        );
     }
 
     #[test]

@@ -22,4 +22,5 @@ jobs:
       - name: End-to-end NFQUEUE test (network namespace)
         run: |
           cargo build
-          sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd
+          sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
+          sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables

@@ -225,17 +225,40 @@ impl Queue {
         let bufsize: i32 = (DEFAULT_QUEUE_SIZE * DEFAULT_PACKET_SIZE) as i32;
         // SAFETY: setsockopt with valid pointers to local ints.
         unsafe {
-            libc::setsockopt(fd, SOL_NETLINK, NETLINK_NO_ENOBUFS, &one as *const _ as *const libc::c_void, 4);
-            if libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &bufsize as *const _ as *const libc::c_void, 4) < 0 {
-                libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &bufsize as *const _ as *const libc::c_void, 4);
+            libc::setsockopt(
+                fd,
+                SOL_NETLINK,
+                NETLINK_NO_ENOBUFS,
+                &one as *const _ as *const libc::c_void,
+                4,
+            );
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                &bufsize as *const _ as *const libc::c_void,
+                4,
+            ) < 0
+            {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &bufsize as *const _ as *const libc::c_void,
+                    4,
+                );
             }
         }
 
         let cfg = |nl: &mut Netlink, attrs_buf: Vec<u8>| -> io::Result<()> {
             let mut payload = nfgen(num);
             payload.extend(attrs_buf);
-            nl.request((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG, NLM_F_REQUEST | NLM_F_ACK, &payload)
-                .map(|_| ())
+            nl.request(
+                (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG,
+                NLM_F_REQUEST | NLM_F_ACK,
+                &payload,
+            )
+            .map(|_| ())
         };
 
         let mut a = Vec::new();

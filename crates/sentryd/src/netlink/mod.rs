@@ -165,7 +165,11 @@ pub fn flush_conntrack() -> io::Result<()> {
     let mut nl = Netlink::open(NETLINK_NETFILTER)?;
     // nfgenmsg: family AF_UNSPEC, version 0, res_id 0
     let payload = [libc::AF_UNSPEC as u8, 0, 0, 0];
-    nl.request((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, &payload)?;
+    nl.request(
+        (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        &payload,
+    )?;
     nl.request(
         (NFNL_SUBSYS_CTNETLINK_EXP << 8) | IPCTNL_MSG_EXP_DELETE,
         NLM_F_REQUEST | NLM_F_ACK,

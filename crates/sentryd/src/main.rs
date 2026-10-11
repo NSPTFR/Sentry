@@ -1,6 +1,6 @@
 use clap::Parser;
-use sentryd::conman::Connection;
 use sentryd::config::{self, Config};
+use sentryd::conman::Connection;
 use sentryd::loggers::LoggerManager;
 use sentryd::netfilter::{self, Packet, Verdict};
 use sentryd::rule::{self, Loader, Rule};
@@ -12,7 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
-#[command(name = "sentryd", version, about = "Interactive application firewall daemon (OpenSnitch compatible)")]
+#[command(
+    name = "sentryd",
+    version,
+    about = "Interactive application firewall daemon (OpenSnitch compatible)"
+)]
 struct Args {
     /// Check system requirements for incompatibilities.
     #[arg(long)]
@@ -87,7 +91,11 @@ fn setup_logging(a: &Args) {
     });
     log::set_log_utc(a.log_utc);
     log::set_log_micro(a.log_micro);
-    let file = if a.log_file.is_empty() { log::STDOUT_FILE } else { &a.log_file };
+    let file = if a.log_file.is_empty() {
+        log::STDOUT_FILE
+    } else {
+        &a.log_file
+    };
     if let Err(e) = log::open_file(file) {
         error!("Error opening user defined log: {} {}", file, e);
     }
@@ -161,10 +169,19 @@ impl Daemon {
         }
         let r = self.ui.ask(con)?;
         let always = r.duration == rule::ALWAYS;
-        let action = if r.action == rule::ALLOW { log::green(&r.action) } else { log::red(&r.action) };
+        let action = if r.action == rule::ALLOW {
+            log::green(&r.action)
+        } else {
+            log::red(&r.action)
+        };
         match self.rules.add(r, always) {
             Ok(r) => {
-                important!("{} new rule: {} if {}", if always { "Saved" } else { "Added" }, action, r.operator);
+                important!(
+                    "{} new rule: {} if {}",
+                    if always { "Saved" } else { "Added" },
+                    action,
+                    r.operator
+                );
                 Some(Arc::new(r))
             }
             Err(e) => {
@@ -179,7 +196,11 @@ impl Daemon {
             Some(r) => r,
             None => {
                 if !self.ui.connected() || !self.ui.try_start_asking() {
-                    debug!("UI is not running or busy, connected: {}, asking: {}", self.ui.connected(), self.ui.is_asking());
+                    debug!(
+                        "UI is not running or busy, connected: {}, asking: {}",
+                        self.ui.connected(),
+                        self.ui.is_asking()
+                    );
                     self.apply_default_action(pkt, Some(con));
                     return None;
                 }
@@ -199,16 +220,38 @@ impl Daemon {
         let dst = format!("{}:{}", con.to(), con.dst_port);
         if !r.enabled {
             self.apply_default_action(pkt, Some(con));
-            info!("DISABLED ({}) {} -> {} ({})", self.ui.default_action(), log::bold(&con.process.path), dst, r.name);
+            info!(
+                "DISABLED ({}) {} -> {} ({})",
+                self.ui.default_action(),
+                log::bold(&con.process.path),
+                dst,
+                r.name
+            );
         } else if r.action == rule::ALLOW {
             pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
-            debug!("{} {} -> {}:{} => {} ({})", log::bold(&log::green("✔")), log::bold(&con.process.path), con.src_port, con.src_ip, dst, r.name);
+            debug!(
+                "{} {} -> {}:{} => {} ({})",
+                log::bold(&log::green("✔")),
+                log::bold(&con.process.path),
+                con.src_port,
+                con.src_ip,
+                dst,
+                r.name
+            );
         } else {
             if r.action == rule::REJECT {
                 netlink::sock::kill_socket(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port);
             }
             pkt.set_verdict(Verdict::Drop);
-            debug!("{} {} -> {}:{} => {} ({})", log::bold(&log::red("✘")), log::bold(&con.process.path), con.src_port, con.src_ip, dst, log::red(&r.name));
+            debug!(
+                "{} {} -> {}:{} => {} ({})",
+                log::bold(&log::red("✘")),
+                log::bold(&con.process.path),
+                con.src_port,
+                con.src_ip,
+                dst,
+                log::red(&r.name)
+            );
         }
         Some(r)
     }
@@ -245,7 +288,14 @@ fn main() {
     let rules = Loader::new(!args.no_live_reload);
     let loggers = Arc::new(LoggerManager::new());
     let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
-    let ui = Client::new(rt.handle().clone(), &args.ui_socket, &args.config_file, stats.clone(), rules.clone(), loggers);
+    let ui = Client::new(
+        rt.handle().clone(),
+        &args.ui_socket,
+        &args.config_file,
+        stats.clone(),
+        rules.clone(),
+        loggers,
+    );
 
     let mut qnum = cfg.fw_options.queue_num;
     if args.queue_num > 0 && args.queue_num != qnum {
@@ -290,10 +340,20 @@ fn main() {
     if args.overrides_logging() {
         setup_logging(&args);
     }
-    let fw_cfg = if args.fw_config_file.is_empty() { cfg.fw_options.config_path.clone() } else { args.fw_config_file.clone() };
+    let fw_cfg = if args.fw_config_file.is_empty() {
+        cfg.fw_options.config_path.clone()
+    } else {
+        args.fw_config_file.clone()
+    };
     if !args.fw_config_file.is_empty() || qnum != cfg.fw_options.queue_num {
         info!("Reloading fw rules from {}, queue {} ...", fw_cfg, qnum);
-        if let Err(e) = firewall::reload(&cfg.firewall, &fw_cfg, &cfg.fw_options.monitor_interval, cfg.fw_options.queue_bypass, qnum) {
+        if let Err(e) = firewall::reload(
+            &cfg.firewall,
+            &fw_cfg,
+            &cfg.fw_options.monitor_interval,
+            cfg.fw_options.queue_bypass,
+            qnum,
+        ) {
             error!("firewall reload error: {}", e);
         }
     }

@@ -100,7 +100,8 @@ impl Operator {
     /// expands them into `list`.
     pub fn unmarshal_list(&mut self) -> Result<(), String> {
         if self.op_type == LIST && self.list.is_empty() && !self.data.is_empty() {
-            self.list = serde_json::from_str(&self.data).map_err(|e| format!("error loading rule of type list: {e}"))?;
+            self.list =
+                serde_json::from_str(&self.data).map_err(|e| format!("error loading rule of type list: {e}"))?;
             self.data.clear();
         }
         Ok(())
@@ -121,7 +122,8 @@ impl Operator {
             match t {
                 SIMPLE => {
                     if self.operand == OP_USER_NAME {
-                        let uid = lookup_uid(&self.data).ok_or_else(|| format!("user.name Operand error: unknown user {}", self.data))?;
+                        let uid = lookup_uid(&self.data)
+                            .ok_or_else(|| format!("user.name Operand error: unknown user {}", self.data))?;
                         Matcher::Simple(uid.to_string())
                     } else if self.operand == OP_PROCESS_HASH_MD5 || self.operand == OP_PROCESS_HASH_SHA1 {
                         Matcher::Hash(self.data.clone())
@@ -142,7 +144,11 @@ impl Operator {
                     Matcher::Range(lo, hi)
                 }
                 REGEXP => {
-                    let pattern = if self.sensitive { self.data.clone() } else { format!("(?i){}", self.data) };
+                    let pattern = if self.sensitive {
+                        self.data.clone()
+                    } else {
+                        format!("(?i){}", self.data)
+                    };
                     Matcher::Regexp(Regex::new(&pattern).map_err(|e| e.to_string())?)
                 }
                 LIST => {
@@ -159,7 +165,11 @@ impl Operator {
                     match aliases::get(&self.data) {
                         Some(nets) => Matcher::Network(nets),
                         None => {
-                            let net: IpNet = self.data.trim().parse().map_err(|e| format!("CIDR parsing error: {e}"))?;
+                            let net: IpNet = self
+                                .data
+                                .trim()
+                                .parse()
+                                .map_err(|e| format!("CIDR parsing error: {e}"))?;
                             Matcher::Network(vec![net])
                         }
                     }
@@ -261,7 +271,13 @@ impl Operator {
 impl std::fmt::Display for Operator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let how = if self.op_type == REGEXP { "matches" } else { "is" };
-        write!(f, "{} {} '{}'", crate::log::bold(&self.operand), how, crate::log::yellow(&self.data))
+        write!(
+            f,
+            "{} {} '{}'",
+            crate::log::bold(&self.operand),
+            how,
+            crate::log::yellow(&self.data)
+        )
     }
 }
 
@@ -283,7 +299,11 @@ fn iface_name(idx: u32) -> Option<String> {
         return None;
     }
     // SAFETY: on success the buffer holds a NUL-terminated name.
-    Some(unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Resolves a user name to its uid using /etc/passwd.
@@ -309,7 +329,11 @@ mod tests {
         p.path = "/usr/bin/curl".into();
         p.args = vec!["curl".into(), "-s".into(), "https://example.org".into()];
         p.env.insert("HOME".into(), "/home/user".into());
-        p.tree = vec![("/usr/bin/curl".into(), 1234), ("/usr/bin/bash".into(), 1000), ("/sbin/init".into(), 1)];
+        p.tree = vec![
+            ("/usr/bin/curl".into(), 1234),
+            ("/usr/bin/bash".into(), 1000),
+            ("/sbin/init".into(), 1),
+        ];
         let mut c = Connection::new(
             "tcp",
             "192.168.1.10".parse().unwrap(),
@@ -393,7 +417,12 @@ mod tests {
 
     #[test]
     fn list_from_data() {
-        let mut o = Operator::new(LIST, false, OP_LIST, r#"[{"type":"simple","operand":"dest.port","data":"443","sensitive":false,"list":null}]"#);
+        let mut o = Operator::new(
+            LIST,
+            false,
+            OP_LIST,
+            r#"[{"type":"simple","operand":"dest.port","data":"443","sensitive":false,"list":null}]"#,
+        );
         o.unmarshal_list().unwrap();
         assert_eq!(o.list.len(), 1);
         assert!(o.data.is_empty());
@@ -403,7 +432,10 @@ mod tests {
     fn checksums() {
         assert!(check(SIMPLE, OP_PROCESS_HASH_MD5, "abc", false));
         let c = con();
-        c.process.checksums.write().insert(procmon::HASH_MD5.into(), "abc".into());
+        c.process
+            .checksums
+            .write()
+            .insert(procmon::HASH_MD5.into(), "abc".into());
         let mut o = Operator::new(SIMPLE, false, OP_PROCESS_HASH_MD5, "def");
         o.compile().unwrap();
         assert!(!o.matches(&c, true));

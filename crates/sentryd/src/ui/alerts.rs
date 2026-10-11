@@ -15,7 +15,13 @@ pub enum AlertData {
     Proc(pb::Process),
 }
 
-pub fn new_alert(atype: pb::alert::Type, what: pb::alert::What, action: pb::alert::Action, prio: pb::alert::Priority, data: AlertData) -> pb::Alert {
+pub fn new_alert(
+    atype: pb::alert::Type,
+    what: pb::alert::What,
+    action: pb::alert::Action,
+    prio: pb::alert::Priority,
+    data: AlertData,
+) -> pb::Alert {
     let data = match data {
         AlertData::Text(t) => pb::alert::Data::Text(t),
         AlertData::Conn(c) => pb::alert::Data::Conn(c),

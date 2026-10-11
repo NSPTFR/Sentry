@@ -117,7 +117,10 @@ mod tests {
         assert_eq!(e[0].src_port, 631);
         assert_eq!(e[1].src_ip, "10.0.2.15".parse::<IpAddr>().unwrap());
         assert_eq!(e[1].dst_ip, "1.1.1.1".parse::<IpAddr>().unwrap());
-        assert_eq!((e[1].src_port, e[1].dst_port, e[1].user_id, e[1].inode), (40000, 443, 1000, 98765));
+        assert_eq!(
+            (e[1].src_port, e[1].dst_port, e[1].user_id, e[1].inode),
+            (40000, 443, 1000, 98765)
+        );
     }
 
     #[test]

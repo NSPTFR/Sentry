@@ -46,7 +46,16 @@ pub struct Rule {
 
 impl Rule {
     #[allow(clippy::too_many_arguments)]
-    pub fn create(name: &str, description: &str, enabled: bool, precedence: bool, nolog: bool, action: &str, duration: &str, op: Operator) -> Rule {
+    pub fn create(
+        name: &str,
+        description: &str,
+        enabled: bool,
+        precedence: bool,
+        nolog: bool,
+        action: &str,
+        duration: &str,
+        op: Operator,
+    ) -> Rule {
         Rule {
             created: crate::core::now_rfc3339(),
             updated: String::new(),

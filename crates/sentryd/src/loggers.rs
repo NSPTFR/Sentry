@@ -189,9 +189,10 @@ impl Writer {
     fn line(&self, e: &Event) -> String {
         match self.cfg.name.as_str() {
             LOGGER_SYSLOG => rfc3164(&structured(e), self.tag()),
-            LOGGER_REMOTE_SYSLOG if self.cfg.format != FORMAT_RFC5424 && self.cfg.format != FORMAT_RFC3164 => {
-                rfc3164(format(&self.cfg.format, e, &self.host, self.tag()).trim_end(), self.tag())
-            }
+            LOGGER_REMOTE_SYSLOG if self.cfg.format != FORMAT_RFC5424 && self.cfg.format != FORMAT_RFC3164 => rfc3164(
+                format(&self.cfg.format, e, &self.host, self.tag()).trim_end(),
+                self.tag(),
+            ),
             _ => format(&self.cfg.format, e, &self.host, self.tag()),
         }
     }

@@ -4,18 +4,18 @@
 #[macro_use]
 pub mod log;
 
+pub mod config;
 pub mod conman;
 pub mod core;
 pub mod dns;
+pub mod firewall;
+pub mod loggers;
 pub mod netfilter;
 pub mod netlink;
 pub mod netstat;
 pub mod packet;
 pub mod procmon;
 pub mod rule;
-pub mod config;
-pub mod loggers;
 pub mod statistics;
-pub mod ui;
-pub mod firewall;
 pub mod tasks;
+pub mod ui;

@@ -169,13 +169,24 @@ mod tests {
     fn con(port: u16) -> Connection {
         let mut p = Process::empty(1, "x");
         p.path = "/bin/x".into();
-        Connection::new("tcp", "10.0.0.1".parse().unwrap(), 1, "1.1.1.1".parse().unwrap(), port, Arc::new(p))
+        Connection::new(
+            "tcp",
+            "10.0.0.1".parse().unwrap(),
+            1,
+            "1.1.1.1".parse().unwrap(),
+            port,
+            Arc::new(p),
+        )
     }
 
     #[test]
     fn counts_and_drains() {
         let s = Statistics::new(Loader::new(false), Arc::new(LoggerManager::new()));
-        s.set_limits(&StatsConfig { max_events: 2, max_stats: 2, workers: 0 });
+        s.set_limits(&StatsConfig {
+            max_events: 2,
+            max_stats: 2,
+            workers: 0,
+        });
         let allow = Rule::create("a", "", true, false, false, ALLOW, "once", Operator::default());
         let deny = Rule::create("d", "", true, false, false, DENY, "once", Operator::default());
         s.on_connection_event(&con(1), Some(&allow));

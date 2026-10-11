@@ -66,7 +66,10 @@ impl NodeMonitor {
         let node = str_param(data, "node")
             .filter(|n| !n.is_empty())
             .ok_or_else(|| anyhow::anyhow!("[nodemon] node expected: {data}"))?;
-        Ok(NodeMonitor { node, interval: interval_param(data)? })
+        Ok(NodeMonitor {
+            node,
+            interval: interval_param(data)?,
+        })
     }
 
     pub fn key(&self) -> String {
@@ -98,7 +101,10 @@ mod tests {
         let m = NodeMonitor::from_data(&json!({"node": "unix:/tmp/osui.sock", "interval": "1s"})).unwrap();
         assert_eq!(m.key(), "node-monitor-unix:/tmp/osui.sock");
         assert_eq!(m.interval, Duration::from_secs(1));
-        assert_eq!(NodeMonitor::from_data(&json!({"node": "n"})).unwrap().interval, Duration::from_secs(5));
+        assert_eq!(
+            NodeMonitor::from_data(&json!({"node": "n"})).unwrap().interval,
+            Duration::from_secs(5)
+        );
         assert!(NodeMonitor::from_data(&json!({"interval": "5s"})).is_err());
         assert!(NodeMonitor::from_data(&json!({"node": "n", "interval": "-"})).is_err());
     }
@@ -114,7 +120,17 @@ mod tests {
                 panic!("data expected");
             };
             let v: Value = serde_json::from_str(&raw).unwrap();
-            for k in ["Uptime", "Totalram", "Freeram", "Sharedram", "Bufferram", "Totalswap", "Freeswap", "Procs", "Unit"] {
+            for k in [
+                "Uptime",
+                "Totalram",
+                "Freeram",
+                "Sharedram",
+                "Bufferram",
+                "Totalswap",
+                "Freeswap",
+                "Procs",
+                "Unit",
+            ] {
                 assert!(v[k].is_number(), "missing key {k}");
             }
             assert_eq!(v["Loads"].as_array().unwrap().len(), 3);
@@ -122,6 +138,8 @@ mod tests {
             assert!(v["Procs"].as_u64().unwrap() > 0);
         }
         mgr.stop_all();
-        timeout(Duration::from_secs(5), async { while rx.recv().await.is_some() {} }).await.unwrap();
+        timeout(Duration::from_secs(5), async { while rx.recv().await.is_some() {} })
+            .await
+            .unwrap();
     }
 }

@@ -26,8 +26,11 @@ fn pid_has_inode(pid: i64, expect: &str) -> bool {
     let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
-    rd.flatten()
-        .any(|fd| std::fs::read_link(fd.path()).map(|l| l.as_os_str() == expect).unwrap_or(false))
+    rd.flatten().any(|fd| {
+        std::fs::read_link(fd.path())
+            .map(|l| l.as_os_str() == expect)
+            .unwrap_or(false)
+    })
 }
 
 /// All numeric entries of /proc, most recently started first.
@@ -73,7 +76,11 @@ pub fn pid_from_inode(inode: u32, key: &str) -> i64 {
         c.recent.iter().copied().collect()
     };
     let start = Instant::now();
-    for pid in recent.iter().copied().chain(proc_pids().into_iter().filter(|p| !recent.contains(p))) {
+    for pid in recent
+        .iter()
+        .copied()
+        .chain(proc_pids().into_iter().filter(|p| !recent.contains(p)))
+    {
         if pid_has_inode(pid, &expect) {
             remember(&mut CACHES.lock(), key, pid);
             crate::debug!("new pid lookup took ({}): {:?}", pid, start.elapsed());

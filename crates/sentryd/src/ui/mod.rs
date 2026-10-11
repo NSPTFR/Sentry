@@ -82,7 +82,11 @@ impl Client {
         let c = Arc::new_cyclic(|me| Client {
             me: me.clone(),
             rt: rt.clone(),
-            config_file: if config_file.is_empty() { config::DEFAULT_CONFIG_FILE.into() } else { config_file.into() },
+            config_file: if config_file.is_empty() {
+                config::DEFAULT_CONFIG_FILE.into()
+            } else {
+                config_file.into()
+            },
             config: RwLock::new(cfg),
             address: RwLock::new(String::new()),
             rules,
@@ -194,7 +198,8 @@ impl Client {
                 let auth = self.config.read().server.authentication.clone();
                 match transport::connect(&address, &auth).await {
                     Ok(ch) => {
-                        *self.grpc.write() = Some(UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+                        *self.grpc.write() =
+                            Some(UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
                         if self.ping().await.is_ok() {
                             self.on_status_change(true);
                         } else {
@@ -292,7 +297,14 @@ impl Client {
         }
     }
 
-    pub fn post_alert(&self, atype: pb::alert::Type, what: pb::alert::What, action: pb::alert::Action, prio: pb::alert::Priority, data: AlertData) {
+    pub fn post_alert(
+        &self,
+        atype: pb::alert::Type,
+        what: pb::alert::What,
+        action: pb::alert::Action,
+        prio: pb::alert::Priority,
+        data: AlertData,
+    ) {
         let alert = new_alert(atype, what, action, prio, data);
         if self.alerts_tx.try_send(alert).is_err() {
             crate::debug!("PostAlert() queue full, dropping alert");
@@ -300,15 +312,33 @@ impl Client {
     }
 
     pub fn send_info_alert(&self, msg: &str) {
-        self.post_alert(pb::alert::Type::Info, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::Low, AlertData::Text(msg.into()));
+        self.post_alert(
+            pb::alert::Type::Info,
+            pb::alert::What::Generic,
+            pb::alert::Action::ShowAlert,
+            pb::alert::Priority::Low,
+            AlertData::Text(msg.into()),
+        );
     }
 
     pub fn send_warning_alert(&self, msg: &str) {
-        self.post_alert(pb::alert::Type::Warning, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::Medium, AlertData::Text(msg.into()));
+        self.post_alert(
+            pb::alert::Type::Warning,
+            pb::alert::What::Generic,
+            pb::alert::Action::ShowAlert,
+            pb::alert::Priority::Medium,
+            AlertData::Text(msg.into()),
+        );
     }
 
     pub fn send_error_alert(&self, msg: &str) {
-        self.post_alert(pb::alert::Type::Error, pb::alert::What::Generic, pb::alert::Action::ShowAlert, pb::alert::Priority::High, AlertData::Text(msg.into()));
+        self.post_alert(
+            pb::alert::Type::Error,
+            pb::alert::What::Generic,
+            pb::alert::Action::ShowAlert,
+            pb::alert::Priority::High,
+            AlertData::Text(msg.into()),
+        );
     }
 
     fn client_config(&self) -> pb::ClientConfig {
@@ -342,7 +372,11 @@ impl Client {
                     self.send_warning_alert(&e);
                 }
             }
-            Err(e) => crate::warning!("[config] Error loading configuration from disk {}: {}", self.config_file, e),
+            Err(e) => crate::warning!(
+                "[config] Error loading configuration from disk {}: {}",
+                self.config_file,
+                e
+            ),
         }
         if !reload {
             self.watch_config_file();
@@ -441,10 +475,14 @@ impl Client {
             }
         }
 
-        let old_fw = if old.firewall.is_empty() { "iptables" } else { old.firewall.as_str() };
+        let old_fw = if old.firewall.is_empty() {
+            "iptables"
+        } else {
+            old.firewall.as_str()
+        };
         let fw_disabled = new.firewall == FIREWALL_NONE;
-        let reload_fw = !fw_disabled
-            && (!firewall::is_running() || old_fw != new.firewall || new.fw_options != old.fw_options);
+        let reload_fw =
+            !fw_disabled && (!firewall::is_running() || old_fw != new.firewall || new.fw_options != old.fw_options);
         if fw_disabled && firewall::is_running() {
             firewall::stop();
         }

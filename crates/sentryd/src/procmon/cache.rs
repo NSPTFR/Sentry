@@ -86,7 +86,13 @@ pub fn add(p: Arc<Process>) {
             }
         }
     }
-    c.insert(p.pid, Item { proc: p, checked: Instant::now() });
+    c.insert(
+        p.pid,
+        Item {
+            proc: p,
+            checked: Instant::now(),
+        },
+    );
 }
 
 /// Path of a cached process, used when building process trees.
@@ -100,5 +106,7 @@ pub fn len() -> usize {
 
 /// Removes dead processes from the cache.
 pub fn purge_dead() {
-    CACHE.write().retain(|pid, _| crate::core::exists(format!("/proc/{pid}")));
+    CACHE
+        .write()
+        .retain(|pid, _| crate::core::exists(format!("/proc/{pid}")));
 }

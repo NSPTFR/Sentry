@@ -90,7 +90,9 @@ fn hosts_line(line: &str) -> Option<&str> {
 }
 
 fn lines(raw: &str) -> impl Iterator<Item = &str> {
-    raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
 pub fn load_snapshot(dir: &str, kind: ListKind, sensitive: bool) -> Snapshot {
@@ -106,13 +108,19 @@ pub fn load_snapshot(dir: &str, kind: ListKind, sensitive: bool) -> Snapshot {
         match kind {
             ListKind::Domains => {
                 for host in raw.lines().filter_map(hosts_line) {
-                    let host = if sensitive { host.to_string() } else { host.to_lowercase() };
+                    let host = if sensitive {
+                        host.to_string()
+                    } else {
+                        host.to_lowercase()
+                    };
                     if let Some(suffix) = wildcard_suffix(&host) {
                         snap.wildcard_suffixes.insert(suffix.to_string());
                     } else if host.contains(['*', '?', '[', ']']) {
                         match host.split('.').map(glob::Pattern::new).collect::<Result<Vec<_>, _>>() {
                             Ok(g) => snap.globs.push(g),
-                            Err(e) => crate::warning!("Error validating domain glob from list: {}, ({})", e, file.display()),
+                            Err(e) => {
+                                crate::warning!("Error validating domain glob from list: {}, ({})", e, file.display())
+                            }
                         }
                     } else {
                         snap.exact.insert(host);
@@ -124,7 +132,9 @@ pub fn load_snapshot(dir: &str, kind: ListKind, sensitive: bool) -> Snapshot {
                     let pattern = if sensitive { l.to_string() } else { format!("(?i){l}") };
                     match Regex::new(&pattern) {
                         Ok(re) => snap.regexps.push(re),
-                        Err(e) => crate::warning!("Error compiling regexp from list: {}, ({}:{})", e, n, file.display()),
+                        Err(e) => {
+                            crate::warning!("Error compiling regexp from list: {}, ({}:{})", e, n, file.display())
+                        }
                     }
                 }
             }
@@ -194,7 +204,12 @@ pub struct ListsMonitor {
 
 impl std::fmt::Debug for ListsMonitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ListsMonitor({:?}, {} entries)", self.kind, self.shared.snapshot.read().len())
+        write!(
+            f,
+            "ListsMonitor({:?}, {} entries)",
+            self.kind,
+            self.shared.snapshot.read().len()
+        )
     }
 }
 
@@ -224,7 +239,11 @@ impl ListsMonitor {
             }
             crate::info!("lists monitor stopped: {}", dir);
         });
-        ListsMonitor { shared, kind, sensitive }
+        ListsMonitor {
+            shared,
+            kind,
+            sensitive,
+        }
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
@@ -238,7 +257,11 @@ impl ListsMonitor {
         let s = self.snapshot();
         match self.kind {
             ListKind::Domains => {
-                let v = if self.sensitive { v.to_string() } else { v.to_lowercase() };
+                let v = if self.sensitive {
+                    v.to_string()
+                } else {
+                    v.to_lowercase()
+                };
                 s.match_domain(&v)
             }
             ListKind::DomainsRegexp => s.regexps.iter().any(|re| re.is_match(v)),

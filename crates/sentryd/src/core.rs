@@ -150,10 +150,35 @@ pub fn check_sys_requirements() {
         return;
     }
     let groups: &[(&str, &[&str])] = &[
-        ("[nfqueue]", &["CONFIG_NETFILTER_NETLINK_QUEUE=[my]", "CONFIG_NFT_QUEUE=[my]", "CONFIG_NETFILTER_XT_TARGET_NFQUEUE=[my]"]),
-        ("[nftables]", &["CONFIG_NF_TABLES=[my]", "CONFIG_NF_TABLES_INET=[my]", "CONFIG_NFT_CT=[my]"]),
-        ("[sock_diag]", &["CONFIG_INET_DIAG=[my]", "CONFIG_INET_TCP_DIAG=[my]", "CONFIG_INET_UDP_DIAG=[my]", "CONFIG_INET_DIAG_DESTROY=[my]"]),
-        ("[conntrack]", &["CONFIG_NF_CONNTRACK=[my]", "CONFIG_NF_CT_NETLINK=[my]"]),
+        (
+            "[nfqueue]",
+            &[
+                "CONFIG_NETFILTER_NETLINK_QUEUE=[my]",
+                "CONFIG_NFT_QUEUE=[my]",
+                "CONFIG_NETFILTER_XT_TARGET_NFQUEUE=[my]",
+            ],
+        ),
+        (
+            "[nftables]",
+            &[
+                "CONFIG_NF_TABLES=[my]",
+                "CONFIG_NF_TABLES_INET=[my]",
+                "CONFIG_NFT_CT=[my]",
+            ],
+        ),
+        (
+            "[sock_diag]",
+            &[
+                "CONFIG_INET_DIAG=[my]",
+                "CONFIG_INET_TCP_DIAG=[my]",
+                "CONFIG_INET_UDP_DIAG=[my]",
+                "CONFIG_INET_DIAG_DESTROY=[my]",
+            ],
+        ),
+        (
+            "[conntrack]",
+            &["CONFIG_NF_CONNTRACK=[my]", "CONFIG_NF_CT_NETLINK=[my]"],
+        ),
     ];
     let mut ok = true;
     for (title, items) in groups {

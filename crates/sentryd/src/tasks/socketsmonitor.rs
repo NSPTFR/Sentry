@@ -146,7 +146,9 @@ pub struct SocketsMonitor {
 
 impl SocketsMonitor {
     pub fn from_data(data: &Value) -> anyhow::Result<Self> {
-        Ok(SocketsMonitor { config: Config::from_data(data)? })
+        Ok(SocketsMonitor {
+            config: Config::from_data(data)?,
+        })
     }
 }
 
@@ -178,7 +180,11 @@ pub fn dump_sockets(cfg: &Config) -> SocketsTable {
     }
     if !exclude(cfg.family, libc::AF_PACKET as u8) && !exclude(cfg.proto, libc::IPPROTO_RAW as u8) {
         if let Ok(data) = std::fs::read_to_string("/proc/net/packet") {
-            socks.extend(parse_packet(&data).into_iter().filter(|(_, s)| !exclude(cfg.state, s.state)));
+            socks.extend(
+                parse_packet(&data)
+                    .into_iter()
+                    .filter(|(_, s)| !exclude(cfg.state, s.state)),
+            );
         }
     }
 
@@ -192,8 +198,17 @@ pub fn dump_sockets(cfg: &Config) -> SocketsTable {
                 table.processes.insert(pid, p);
             }
         }
-        let iface = ifaces.entry(socket.id.interface).or_insert_with(|| iface_name(socket.id.interface)).clone();
-        table.table.push(SocketEntry { socket, iface, pid, mark: 0, proto });
+        let iface = ifaces
+            .entry(socket.id.interface)
+            .or_insert_with(|| iface_name(socket.id.interface))
+            .clone();
+        table.table.push(SocketEntry {
+            socket,
+            iface,
+            pid,
+            mark: 0,
+            proto,
+        });
     }
     table
 }
@@ -206,7 +221,10 @@ fn parse_packet(data: &str) -> Vec<(u16, SocketInfo)> {
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             let info = SocketInfo {
-                id: SocketId { interface: f.get(4)?.parse().ok()?, ..Default::default() },
+                id: SocketId {
+                    interface: f.get(4)?.parse().ok()?,
+                    ..Default::default()
+                },
                 uid: f.get(7)?.parse().ok()?,
                 inode: f.get(8)?.parse().ok()?,
                 family: libc::AF_PACKET as u8,
@@ -223,10 +241,18 @@ fn socket_owners() -> HashMap<u32, i64> {
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return owners;
     };
-    for pid in procs.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok()) {
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+    for pid in procs
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok())
+    {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
         for fd in fds.flatten() {
-            if let Some(inode) = std::fs::read_link(fd.path()).ok().and_then(|l| socket_inode(&l.to_string_lossy())) {
+            if let Some(inode) = std::fs::read_link(fd.path())
+                .ok()
+                .and_then(|l| socket_inode(&l.to_string_lossy()))
+            {
                 owners.entry(inode).or_insert(pid);
             }
         }
@@ -268,9 +294,25 @@ mod tests {
     fn config() {
         let data = json!({"interval": "10s", "state": 10, "proto": 6, "family": 2});
         let cfg = Config::from_data(&data).unwrap();
-        assert_eq!(cfg, Config { interval: Duration::from_secs(10), state: 10, proto: 6, family: 2 });
+        assert_eq!(
+            cfg,
+            Config {
+                interval: Duration::from_secs(10),
+                state: 10,
+                proto: 6,
+                family: 2
+            }
+        );
         let cfg = Config::from_data(&json!({})).unwrap();
-        assert_eq!(cfg, Config { interval: Duration::from_secs(5), state: ANY, proto: ANY, family: ANY });
+        assert_eq!(
+            cfg,
+            Config {
+                interval: Duration::from_secs(5),
+                state: ANY,
+                proto: ANY,
+                family: ANY
+            }
+        );
         let cfg = Config::from_data(&json!({"state": "1", "proto": 17.0, "family": null})).unwrap();
         assert_eq!((cfg.state, cfg.proto, cfg.family), (1, 17, ANY));
         assert!(Config::from_data(&json!({"state": 300})).is_err());
@@ -302,24 +344,46 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let cfg = Config { interval: Duration::from_secs(1), state: 10, proto: 6, family: 2 };
+        let cfg = Config {
+            interval: Duration::from_secs(1),
+            state: 10,
+            proto: 6,
+            family: 2,
+        };
         let table = dump_sockets(&cfg);
-        assert!(table.table.iter().all(|e| e.socket.state == 10 && e.proto == 6 && e.socket.family == 2));
+        assert!(table
+            .table
+            .iter()
+            .all(|e| e.socket.state == 10 && e.proto == 6 && e.socket.family == 2));
         let me = std::process::id() as i64;
-        let entry = table.table.iter().find(|e| e.socket.id.source_port == port).expect("listener not found");
+        let entry = table
+            .table
+            .iter()
+            .find(|e| e.socket.id.source_port == port)
+            .expect("listener not found");
         assert_eq!(entry.pid, me);
         assert_eq!(entry.iface, "");
         assert!(table.processes[&me].path.starts_with('/'));
 
         let v: Value = serde_json::from_str(&to_json(&table).unwrap()).unwrap();
-        let row = v["Table"].as_array().unwrap().iter().find(|r| r["Socket"]["ID"]["SourcePort"] == json!(port)).unwrap();
+        let row = v["Table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["Socket"]["ID"]["SourcePort"] == json!(port))
+            .unwrap();
         assert_eq!(row["Socket"]["ID"]["Source"], "127.0.0.1");
         assert_eq!(row["Socket"]["ID"]["Destination"], "0.0.0.0");
         assert_eq!(row["Socket"]["ID"]["Cookie"].as_array().unwrap().len(), 2);
-        for k in ["Expires", "RQueue", "WQueue", "UID", "INode", "Family", "State", "Timer", "Retrans"] {
+        for k in [
+            "Expires", "RQueue", "WQueue", "UID", "INode", "Family", "State", "Timer", "Retrans",
+        ] {
             assert!(row["Socket"][k].is_number(), "missing key {k}");
         }
-        assert_eq!((row["PID"].as_i64(), row["Proto"].as_u64(), row["Mark"].as_u64()), (Some(me), Some(6), Some(0)));
+        assert_eq!(
+            (row["PID"].as_i64(), row["Proto"].as_u64(), row["Mark"].as_u64()),
+            (Some(me), Some(6), Some(0))
+        );
         let proc = &v["Processes"][me.to_string()];
         assert!(proc["Path"].is_string() && proc["Comm"].is_string());
     }
@@ -335,6 +399,8 @@ mod tests {
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert!(v["Table"].is_array() && v["Processes"].is_object());
         mgr.stop_all();
-        timeout(Duration::from_secs(10), async { while rx.recv().await.is_some() {} }).await.unwrap();
+        timeout(Duration::from_secs(10), async { while rx.recv().await.is_some() {} })
+            .await
+            .unwrap();
     }
 }

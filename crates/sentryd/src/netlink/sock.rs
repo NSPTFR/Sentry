@@ -11,8 +11,19 @@ const INET_DIAG_NOCOOKIE: u32 = !0;
 const SIZEOF_SOCKET: usize = 72;
 
 pub const TCP_STATES: [&str; 13] = [
-    "invalid", "established", "syn_sent", "syn_recv", "fin_wait1", "fin_wait2", "time_wait", "close",
-    "close_wait", "last_ack", "listen", "closing", "new_syn_recv",
+    "invalid",
+    "established",
+    "syn_sent",
+    "syn_recv",
+    "fin_wait1",
+    "fin_wait2",
+    "time_wait",
+    "close",
+    "close_wait",
+    "last_ack",
+    "listen",
+    "closing",
+    "new_syn_recv",
 ];
 
 pub fn tcp_state_name(state: u8) -> &'static str {
@@ -36,7 +47,14 @@ pub struct Socket {
     pub inode: u32,
 }
 
-fn sockid(src_port: u16, dst_port: u16, src: Option<IpAddr>, dst: Option<IpAddr>, iface: u32, cookie: [u32; 2]) -> Vec<u8> {
+fn sockid(
+    src_port: u16,
+    dst_port: u16,
+    src: Option<IpAddr>,
+    dst: Option<IpAddr>,
+    iface: u32,
+    cookie: [u32; 2],
+) -> Vec<u8> {
     let mut b = Vec::with_capacity(48);
     b.extend_from_slice(&src_port.to_be_bytes());
     b.extend_from_slice(&dst_port.to_be_bytes());
@@ -98,25 +116,40 @@ fn parse_socket(b: &[u8]) -> Option<Socket> {
 pub fn dump(family: u8, proto: u8) -> io::Result<Vec<Socket>> {
     let mut nl = Netlink::open(NETLINK_INET_DIAG)?;
     let id = sockid(0, 0, None, None, 0, [INET_DIAG_NOCOOKIE; 2]);
-    let msgs = nl.request(SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, &request(family, proto, TCP_ALL, &id))?;
+    let msgs = nl.request(
+        SOCK_DIAG_BY_FAMILY,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        &request(family, proto, TCP_ALL, &id),
+    )?;
     Ok(msgs.iter().filter_map(|m| parse_socket(m)).collect())
 }
 
 /// Dumps the sockets matching the given source port.
 pub fn get(family: u8, proto: u8, src_port: u16) -> io::Result<Vec<Socket>> {
-    Ok(dump(family, proto)?.into_iter().filter(|s| s.src_port == src_port).collect())
+    Ok(dump(family, proto)?
+        .into_iter()
+        .filter(|s| s.src_port == src_port)
+        .collect())
 }
 
 pub fn kill(family: u8, proto: u8, s: &Socket) -> io::Result<()> {
     let mut nl = Netlink::open(NETLINK_INET_DIAG)?;
     let id = sockid(s.src_port, s.dst_port, Some(s.src), Some(s.dst), s.interface, s.cookie);
-    nl.request(SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, &request(family, proto, TCP_ALL, &id))?;
+    nl.request(
+        SOCK_DESTROY,
+        NLM_F_REQUEST | NLM_F_ACK,
+        &request(family, proto, TCP_ALL, &id),
+    )?;
     Ok(())
 }
 
 /// Maps a protocol name ("tcp6", "udplite", ...) to (family, ipproto).
 pub fn proto_params(proto: &str) -> (u8, u8) {
-    let family = if proto.ends_with('6') { libc::AF_INET6 } else { libc::AF_INET } as u8;
+    let family = if proto.ends_with('6') {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    } as u8;
     let ipproto = if proto.starts_with("udplite") {
         libc::IPPROTO_UDPLITE
     } else if proto.starts_with("udp") {
@@ -133,8 +166,12 @@ pub fn proto_params(proto: &str) -> (u8, u8) {
 
 fn is_global_unicast(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() || v4.is_loopback()),
-        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast() || v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80),
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() || v4.is_loopback())
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_unspecified() || v6.is_multicast() || v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
     }
 }
 
@@ -157,7 +194,14 @@ pub fn get_socket_info(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, d
     let mut socks = match get(family, ipproto, src_port) {
         Ok(s) => s,
         Err(e) => {
-            crate::debug!("netlink socket error: {} - {}:{} -> {}:{}", e, src_port, src, dst, dst_port);
+            crate::debug!(
+                "netlink socket error: {} - {}:{} -> {}:{}",
+                e,
+                src_port,
+                src,
+                dst,
+                dst_port
+            );
             return (uid, inodes);
         }
     };
@@ -220,7 +264,9 @@ pub fn kill_socket(proto: &str, _src: &IpAddr, src_port: u16, _dst: &IpAddr, dst
 fn is_private(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -267,6 +313,9 @@ mod tests {
     fn proto_mapping() {
         assert_eq!(proto_params("tcp"), (libc::AF_INET as u8, libc::IPPROTO_TCP as u8));
         assert_eq!(proto_params("udp6"), (libc::AF_INET6 as u8, libc::IPPROTO_UDP as u8));
-        assert_eq!(proto_params("udplite6"), (libc::AF_INET6 as u8, libc::IPPROTO_UDPLITE as u8));
+        assert_eq!(
+            proto_params("udplite6"),
+            (libc::AF_INET6 as u8, libc::IPPROTO_UDPLITE as u8)
+        );
     }
 }

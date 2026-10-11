@@ -37,7 +37,8 @@ fn str_field(v: &Value, name: &str) -> String {
 
 fn read_object(path: &Path) -> anyhow::Result<Value> {
     let raw = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("error reading {}: {e}", path.display()))?;
-    let v: Value = serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("error unmarshalling {}: {e}", path.display()))?;
+    let v: Value =
+        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("error unmarshalling {}: {e}", path.display()))?;
     if !v.is_object() {
         anyhow::bail!("error unmarshalling {}: JSON object expected", path.display());
     }
@@ -92,8 +93,16 @@ mod tests {
         assert_eq!(
             load_list(&list).unwrap(),
             vec![
-                TaskConfig { name: "downloader".into(), config_file: "/a.json".into(), enabled: true },
-                TaskConfig { name: "looper".into(), config_file: String::new(), enabled: false },
+                TaskConfig {
+                    name: "downloader".into(),
+                    config_file: "/a.json".into(),
+                    enabled: true
+                },
+                TaskConfig {
+                    name: "looper".into(),
+                    config_file: String::new(),
+                    enabled: false
+                },
             ]
         );
         std::fs::write(&list, r#"{"tasks": []}"#).unwrap();

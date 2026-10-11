@@ -177,7 +177,12 @@ impl TaskManager {
     /// same key. Temporary tasks are the ones stopped by
     /// [`stop_temp_tasks`](Self::stop_temp_tasks). The returned receiver
     /// yields the task's outputs and is closed when the task ends.
-    pub fn add_task(&self, key: String, task: Box<dyn Task>, temporary: bool) -> anyhow::Result<mpsc::Receiver<TaskOutput>> {
+    pub fn add_task(
+        &self,
+        key: String,
+        task: Box<dyn Task>,
+        temporary: bool,
+    ) -> anyhow::Result<mpsc::Receiver<TaskOutput>> {
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| anyhow::anyhow!("unable to start task {key}: no tokio runtime"))?;
         let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
@@ -343,7 +348,9 @@ mod tests {
 
     impl Task for Ticker {
         fn run(self: Box<Self>, ctx: TaskContext) -> TaskFuture {
-            Box::pin(async move { while ctx.data(self.0.into()).await && ctx.sleep(Duration::from_millis(10)).await {} })
+            Box::pin(
+                async move { while ctx.data(self.0.into()).await && ctx.sleep(Duration::from_millis(10)).await {} },
+            )
         }
     }
 
@@ -383,30 +390,51 @@ mod tests {
 
     #[test]
     fn stop_keys() {
-        assert_eq!(task_key_for_stop("pid-monitor", &json!({"pid": "123"})).unwrap(), "pid-monitor-123");
-        assert_eq!(task_key_for_stop("pid-monitor", &json!({"pid": 123})).unwrap(), "pid-monitor-123");
+        assert_eq!(
+            task_key_for_stop("pid-monitor", &json!({"pid": "123"})).unwrap(),
+            "pid-monitor-123"
+        );
+        assert_eq!(
+            task_key_for_stop("pid-monitor", &json!({"pid": 123})).unwrap(),
+            "pid-monitor-123"
+        );
         assert_eq!(task_key_for_stop("pid-monitor", &json!({"pid": "abc"})), None);
         assert_eq!(
-            task_key_for_stop("node-monitor", &json!({"node": "unix:/tmp/osui.sock", "interval": "5s"})).unwrap(),
+            task_key_for_stop(
+                "node-monitor",
+                &json!({"node": "unix:/tmp/osui.sock", "interval": "5s"})
+            )
+            .unwrap(),
             "node-monitor-unix:/tmp/osui.sock"
         );
         assert_eq!(task_key_for_stop("node-monitor", &json!({})), None);
-        assert_eq!(task_key_for_stop("sockets-monitor", &json!({})).unwrap(), "sockets-monitor");
+        assert_eq!(
+            task_key_for_stop("sockets-monitor", &json!({})).unwrap(),
+            "sockets-monitor"
+        );
         assert_eq!(task_key_for_stop("looper", &json!({})), None);
     }
 
     #[test]
     fn intervals() {
         assert_eq!(interval_param(&json!({})).unwrap(), Duration::from_secs(5));
-        assert_eq!(interval_param(&json!({"interval": ""})).unwrap(), Duration::from_secs(5));
-        assert_eq!(interval_param(&json!({"interval": "250ms"})).unwrap(), Duration::from_millis(250));
+        assert_eq!(
+            interval_param(&json!({"interval": ""})).unwrap(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            interval_param(&json!({"interval": "250ms"})).unwrap(),
+            Duration::from_millis(250)
+        );
         assert!(interval_param(&json!({"interval": "0s"})).is_err());
         assert!(interval_param(&json!({"interval": "soon"})).is_err());
     }
 
     #[test]
     fn needs_a_runtime() {
-        assert!(TaskManager::new().add_task("t".into(), Box::new(Ticker("x")), true).is_err());
+        assert!(TaskManager::new()
+            .add_task("t".into(), Box::new(Ticker("x")), true)
+            .is_err());
     }
 
     #[tokio::test]

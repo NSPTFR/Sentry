@@ -4,8 +4,8 @@ use super::Client;
 use crate::config::Config;
 use crate::rule::{Rule, ALWAYS};
 use crate::{firewall, tasks};
-use sentry_proto::protocol as pb;
 use pb::Action;
+use sentry_proto::protocol as pb;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -42,7 +42,9 @@ impl Client {
         let Some(mut client) = self.grpc() else { return };
         let cfg = {
             let me = self.clone();
-            tokio::task::spawn_blocking(move || me.client_config()).await.unwrap_or_default()
+            tokio::task::spawn_blocking(move || me.client_config())
+                .await
+                .unwrap_or_default()
         };
         let mut req = tonic::Request::new(cfg);
         req.set_timeout(Duration::from_secs(10));
@@ -63,7 +65,11 @@ impl Client {
         self.listen_for_notifications(client, generation).await;
     }
 
-    async fn listen_for_notifications(self: Arc<Self>, mut client: pb::ui_client::UiClient<tonic::transport::Channel>, generation: u64) {
+    async fn listen_for_notifications(
+        self: Arc<Self>,
+        mut client: pb::ui_client::UiClient<tonic::transport::Channel>,
+        generation: u64,
+    ) {
         let (tx, rx) = mpsc::channel::<pb::NotificationReply>(64);
         let _ = tx.send(reply(0, String::new(), None)).await;
         let mut stream = match client.notifications(ReceiverStream::new(rx)).await {
@@ -159,7 +165,9 @@ impl Client {
                 if let Err(e) = self.apply_configuration(true, cfg) {
                     return Some(e);
                 }
-                crate::config::save(&self.config_file, &ntf.data).err().map(|e| e.to_string())
+                crate::config::save(&self.config_file, &ntf.data)
+                    .err()
+                    .map(|e| e.to_string())
             }
             Action::EnableInterception => {
                 crate::info!("[notification] starting interception");

@@ -165,9 +165,19 @@ async fn client_talks_to_gui() {
     // AskRule: the daemon blocks a worker thread while the user answers.
     let mut p = Process::empty(4242, "curl");
     p.path = "/usr/bin/curl".into();
-    let con = Connection::new("tcp", "10.0.0.2".parse().unwrap(), 40000, "1.1.1.1".parse().unwrap(), 443, Arc::new(p));
+    let con = Connection::new(
+        "tcp",
+        "10.0.0.2".parse().unwrap(),
+        40000,
+        "1.1.1.1".parse().unwrap(),
+        443,
+        Arc::new(p),
+    );
     let c2 = client.clone();
-    let rule = tokio::task::spawn_blocking(move || c2.ask(&con)).await.unwrap().unwrap();
+    let rule = tokio::task::spawn_blocking(move || c2.ask(&con))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(rule.action, "allow");
     assert_eq!(rule.operator.data, "/usr/bin/curl");
     assert_eq!(ui.state.lock().unwrap().asked[0].dst_port, 443);
@@ -196,7 +206,10 @@ async fn client_talks_to_gui() {
     }))
     .await
     .unwrap();
-    wait_for("change rule reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 11)).await;
+    wait_for("change rule reply", || {
+        ui.state.lock().unwrap().replies.iter().any(|r| r.id == 11)
+    })
+    .await;
     assert!(rules.get("000-from-gui").is_some());
     assert!(rules_dir.join("000-from-gui.json").exists());
 
@@ -208,23 +221,34 @@ async fn client_talks_to_gui() {
     }))
     .await
     .unwrap();
-    wait_for("delete rule reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 12)).await;
+    wait_for("delete rule reply", || {
+        ui.state.lock().unwrap().replies.iter().any(|r| r.id == 12)
+    })
+    .await;
     assert!(rules.get("000-from-gui").is_none());
     assert!(!rules_dir.join("000-from-gui.json").exists());
 
     let replies = ui.state.lock().unwrap().replies.clone();
-    assert!(replies.iter().filter(|r| r.id >= 11).all(|r| r.code == pb::NotificationReplyCode::Ok as i32));
+    assert!(replies
+        .iter()
+        .filter(|r| r.id >= 11)
+        .all(|r| r.code == pb::NotificationReplyCode::Ok as i32));
 
     // CHANGE_CONFIG is applied and persisted.
     tx.send(Ok(pb::Notification {
         id: 13,
         r#type: pb::Action::ChangeConfig as i32,
-        data: std::fs::read_to_string(&cfg_file).unwrap().replace("\"once\"", "\"until restart\""),
+        data: std::fs::read_to_string(&cfg_file)
+            .unwrap()
+            .replace("\"once\"", "\"until restart\""),
         ..Default::default()
     }))
     .await
     .unwrap();
-    wait_for("change config reply", || ui.state.lock().unwrap().replies.iter().any(|r| r.id == 13)).await;
+    wait_for("change config reply", || {
+        ui.state.lock().unwrap().replies.iter().any(|r| r.id == 13)
+    })
+    .await;
     assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
     assert_eq!(client.default_duration(), "until restart");
 
@@ -239,7 +263,14 @@ async fn client_talks_to_gui() {
     .await
     .unwrap();
     wait_for("node-monitor results", || {
-        ui.state.lock().unwrap().replies.iter().filter(|r| r.id == 14 && r.data.contains("Totalram")).count() >= 2
+        ui.state
+            .lock()
+            .unwrap()
+            .replies
+            .iter()
+            .filter(|r| r.id == 14 && r.data.contains("Totalram"))
+            .count()
+            >= 2
     })
     .await;
     assert!(client.tasks.has_task("node-monitor-unix:/local"));

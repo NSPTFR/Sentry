@@ -40,7 +40,10 @@ impl PidMonitor {
         if !crate::core::exists(format!("/proc/{pid}")) {
             anyhow::bail!(GONE);
         }
-        Ok(PidMonitor { pid, interval: interval_param(data)? })
+        Ok(PidMonitor {
+            pid,
+            interval: interval_param(data)?,
+        })
     }
 
     pub fn key(&self) -> String {
@@ -83,7 +86,10 @@ pub(crate) fn load(pid: i64) -> Result<Process, String> {
     p.read_cwd();
     p.read_env();
     p.build_tree();
-    if let Some(uid) = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| status_uid(&s)) {
+    if let Some(uid) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| status_uid(&s))
+    {
         p.uid = uid;
     }
     if let Some(cached) = procmon::cache::get(pid) {
@@ -97,7 +103,10 @@ fn alive(pid: i64, start: u64) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r.split_whitespace().collect()).unwrap_or_default();
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, r)| r.split_whitespace().collect())
+        .unwrap_or_default();
     fields.first().is_some_and(|s| *s != "Z" && *s != "X") && fields.get(19).and_then(|s| s.parse().ok()) == Some(start)
 }
 
@@ -115,7 +124,13 @@ fn read_env(pid: i64) -> HashMap<String, String> {
 }
 
 fn status_uid(status: &str) -> Option<i64> {
-    status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn socket_inode(link: &str) -> Option<u32> {
@@ -157,9 +172,20 @@ pub struct Statm {
 impl Statm {
     fn parse(statm: &str) -> Statm {
         let page = page_size();
-        let v: Vec<i64> = statm.split_whitespace().map(|f| f.parse::<i64>().unwrap_or(0) * page).collect();
+        let v: Vec<i64> = statm
+            .split_whitespace()
+            .map(|f| f.parse::<i64>().unwrap_or(0) * page)
+            .collect();
         let f = |i: usize| v.get(i).copied().unwrap_or(0);
-        Statm { size: f(0), resident: f(1), shared: f(2), text: f(3), lib: f(4), data: f(5), dt: f(6) }
+        Statm {
+            size: f(0),
+            resident: f(1),
+            shared: f(2),
+            text: f(3),
+            lib: f(4),
+            data: f(5),
+            dt: f(6),
+        }
     }
 }
 
@@ -238,7 +264,14 @@ impl ProcessInfo {
             root: p.root.clone(),
             real_path: p.real_path.clone(),
             cwd: p.cwd.clone(),
-            tree: p.tree.iter().map(|(key, value)| TreeItem { key: key.clone(), value: *value }).collect(),
+            tree: p
+                .tree
+                .iter()
+                .map(|(key, value)| TreeItem {
+                    key: key.clone(),
+                    value: *value,
+                })
+                .collect(),
             args: p.args.clone(),
             starttime: start_time_nanos(p.start_time),
             id: p.pid,
@@ -296,16 +329,28 @@ fn read_descriptors(pid: i64) -> Vec<Descriptor> {
         .flatten()
         .filter_map(|e| {
             let link = std::fs::read_link(e.path()).ok()?;
-            Some((e.file_name().to_string_lossy().into_owned(), link.to_string_lossy().into_owned()))
+            Some((
+                e.file_name().to_string_lossy().into_owned(),
+                link.to_string_lossy().into_owned(),
+            ))
         })
         .collect();
     fds.sort_by_key(|(name, _)| name.parse::<u64>().unwrap_or(u64::MAX));
-    let sockets = if fds.iter().any(|(_, l)| socket_inode(l).is_some()) { inet_sockets() } else { HashMap::new() };
+    let sockets = if fds.iter().any(|(_, l)| socket_inode(l).is_some()) {
+        inet_sockets()
+    } else {
+        HashMap::new()
+    };
     fds.into_iter()
         .map(|(name, link)| {
-            let meta = link.starts_with('/').then(|| std::fs::symlink_metadata(&link).ok()).flatten();
+            let meta = link
+                .starts_with('/')
+                .then(|| std::fs::symlink_metadata(&link).ok())
+                .flatten();
             let size = meta.as_ref().map_or(0, |m| m.len() as i64);
-            let mod_time = meta.and_then(|m| m.modified().ok()).map_or_else(|| ZERO_TIME.to_string(), format_time);
+            let mod_time = meta
+                .and_then(|m| m.modified().ok())
+                .map_or_else(|| ZERO_TIME.to_string(), format_time);
             let sym_link = match socket_inode(&link).and_then(|ino| Some((ino, sockets.get(&ino)?))) {
                 Some((ino, s)) => format!(
                     "socket:[{ino}] - {}:{} -> {}:{}, state: {}",
@@ -317,7 +362,12 @@ fn read_descriptors(pid: i64) -> Vec<Descriptor> {
                 ),
                 None => link,
             };
-            Descriptor { mod_time, name, sym_link, size }
+            Descriptor {
+                mod_time,
+                name,
+                sym_link,
+                size,
+            }
         })
         .collect()
 }
@@ -337,7 +387,10 @@ mod tests {
         let m = PidMonitor::from_data(&json!({"pid": pid.to_string(), "interval": "2s"})).unwrap();
         assert_eq!((m.pid, m.interval), (pid as i64, Duration::from_secs(2)));
         assert_eq!(m.key(), format!("pid-monitor-{pid}"));
-        assert_eq!(PidMonitor::from_data(&json!({"pid": pid})).unwrap().interval, Duration::from_secs(5));
+        assert_eq!(
+            PidMonitor::from_data(&json!({"pid": pid})).unwrap().interval,
+            Duration::from_secs(5)
+        );
         assert!(PidMonitor::from_data(&json!({"interval": "5s"})).is_err());
         assert!(PidMonitor::from_data(&json!({"pid": "-1"})).is_err());
         assert!(PidMonitor::from_data(&json!({"pid": pid.to_string(), "interval": "x"})).is_err());
@@ -356,7 +409,10 @@ mod tests {
         assert_eq!(socket_inode("/dev/null"), None);
         let page = page_size();
         let s = Statm::parse("10 5 2 1 0 3 0\n");
-        assert_eq!((s.size, s.resident, s.shared, s.text, s.data), (10 * page, 5 * page, 2 * page, page, 3 * page));
+        assert_eq!(
+            (s.size, s.resident, s.shared, s.text, s.data),
+            (10 * page, 5 * page, 2 * page, page, 3 * page)
+        );
     }
 
     #[tokio::test]
@@ -371,8 +427,27 @@ mod tests {
             };
             let v: Value = serde_json::from_str(&raw).unwrap();
             for k in [
-                "Statm", "IOStats", "NetStats", "Env", "Checksums", "Status", "Stat", "Stack", "Maps", "Comm", "Path",
-                "Root", "RealPath", "CWD", "Tree", "Descriptors", "Args", "Starttime", "ID", "PPID", "UID",
+                "Statm",
+                "IOStats",
+                "NetStats",
+                "Env",
+                "Checksums",
+                "Status",
+                "Stat",
+                "Stack",
+                "Maps",
+                "Comm",
+                "Path",
+                "Root",
+                "RealPath",
+                "CWD",
+                "Tree",
+                "Descriptors",
+                "Args",
+                "Starttime",
+                "ID",
+                "PPID",
+                "UID",
             ] {
                 assert!(v.get(k).is_some(), "missing key {k}");
             }
@@ -393,7 +468,9 @@ mod tests {
             }
         }
         assert!(mgr.remove_task(&key));
-        timeout(WAIT, async { while rx.recv().await.is_some() {} }).await.unwrap();
+        timeout(WAIT, async { while rx.recv().await.is_some() {} })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

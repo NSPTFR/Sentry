@@ -10,8 +10,7 @@ use std::sync::LazyLock;
 /// Upper bound to keep memory in check on long running systems.
 const MAX_ENTRIES: usize = 200_000;
 
-static RESPONSES: LazyLock<RwLock<HashMap<String, String>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static RESPONSES: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Records that `resolved` (an IP or a CNAME target) belongs to `hostname`.
 pub fn track(resolved: &str, hostname: &str) {
