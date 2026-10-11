@@ -84,10 +84,21 @@ ColumnLayout {
         }
     }
 
+    /// Fills the presets, keeping the value: a new model resets the text
+    /// of the combo box, which must not count as an edit.
+    property bool _syncing: false
+    function applyPresets() {
+        row._syncing = true
+        presetField.model = row.presets
+        presetField.currentIndex = -1
+        row.showText()
+        row._syncing = false
+    }
+
     // presets of a local node come and go with the node chosen
-    onHasPresetsChanged: {
+    onPresetsChanged: {
         if (row.ready) {
-            row.showText()
+            row.applyPresets()
         }
     }
 
@@ -363,7 +374,7 @@ ColumnLayout {
 
     Component.onCompleted: {
         row.load()
-        row.showText()
+        row.applyPresets()
         envField.text = row.envName
         row.ready = true
     }
@@ -415,11 +426,12 @@ ColumnLayout {
             Layout.fillWidth: true
             editable: true
             currentIndex: -1
-            model: row.presets
+            // set by applyPresets()
+            model: []
             font: Kirigami.Theme.fixedWidthFont
             Accessible.name: row.spec ? row.spec.label : ""
             onEditTextChanged: {
-                if (row.ready && editText !== row.text) {
+                if (row.ready && !row._syncing && editText !== row.text) {
                     row.text = editText
                     row.dirty = true
                 }
