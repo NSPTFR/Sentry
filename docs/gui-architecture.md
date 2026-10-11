@@ -31,9 +31,11 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 ## Core API (used from QML through `Api`)
 
 `Api.call(method, args)` returns the result, or `undefined` after emitting
-`Api.failed(message)`. Commands that talk to daemons complete later:
-`Api.request(method, args, (ok, resultOrError) => ..., owner)` works for both
-kinds. A failure is also reported by `Api.failed` (Main shows it as a passive
+`Api.failed(message)`. Commands that talk to daemons (and the other async
+ones, marked "async" below) complete later: `Api.call` then only returns
+`{pending: token}`, and their outcome arrives as a `result` event, so call
+them with `Api.request(method, args, (ok, resultOrError) => ..., owner)`,
+which works for both kinds. A failure is also reported by `Api.failed` (Main shows it as a passive
 notification, once while the same text shows) unless the callback returns
 `true` because it shows the error itself. With `owner` (the page or dialog the callback works on) the
 callback is not called once the owner is destroyed (replies can take up to
@@ -55,6 +57,8 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources, and `rules` with `sort: "lastHit"`, run as an async job on a blocking thread (`api::is_memory_source(source, params)` tells which) |
 | `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
 | `app.testNotification` | `{summary?, body?}` | async; shows a desktop notification whatever the notification settings (Settings, Notifications, Send Test Notification), and fails with the reason when no notification server shows it |
+| `app.attentionSeen` | | `null`; the user saw the window (Main calls it when the window becomes active): clears the tray's attention state (an automatic answer was given) and publishes `ui {action: "seen"}` |
+| `app.autostart` | `{enable?}` | whether Sentry starts at login (its XDG autostart entry); with `enable`, writes (or removes) the user's entry first, and returns the new state |
 | `status` | | `{address, listening, error, serverBusy, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening; `serverBusy`, `Api.serverBusy`: that error is another program, or user, holding the address). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
 | `settings.addressPresets` | | local socket addresses to suggest for `server.address`: `unix:///tmp/osui.sock`, then, as upstream, `osui.sock` in `/run/user/UID/opensnitch` and `/var/run/user/UID/opensnitch` when they exist (once if they are the same directory) |
@@ -82,6 +86,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `users.list` | | `[{name, uid}]`: the users of this host (`/etc/passwd`), by uid |
 | `net.interfaces` | | `[{name, addresses: []}]`: the network interfaces of this host |
 | `fs.isDir` | `{path}` | whether `path` is a directory on this host |
+| `now` | | the current time, in seconds since the Unix epoch (UTC) |
 | `firewall.get` | `{node}` | the node's system firewall as JSON (system-fw.json keys) or `null` |
 | `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration |
 | `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling) |
@@ -229,8 +234,9 @@ most every 3 s while events arrive, and only while it is shown). An empty
 | `server-error` | `{address, error, busy}`: the server can't listen (`busy`: another program, or user, holds the address; published when the error changes; it retries every 5 s). The window is shown, even when started hidden |
 | `task` | `{task, node, code, data}`: a task result; `code` 1 is an error, `data` is JSON |
 | `result` | `{token, ok, result \| error}`: completion of an async command (handled by `Api.request`) |
+| `reply` | `{node, id, action, code, data}`: a daemon's reply to a notification the core sent it (`id` the notification's, `action` its type, `code` 0 ok or 1 error, `data` the daemon's text); `Api.request` already gives each command's outcome |
 | `settings` | `null` |
-| `ui` | `{action: "show" \| "toggle" \| "prompt" \| "quit" \| "page", page?, props?, token?}` from the tray, notifications, a second launch and signals (`props` are given to the page, e.g. `SettingsPage {initialCategory: "server"}`; `prompt` brings the waiting question to the front; `token` is an XDG activation token for `app.activationToken`). `{action: "tray", available}` when the system tray appears or goes away |
+| `ui` | `{action: "show" \| "toggle" \| "prompt" \| "quit" \| "page", page?, props?, token?}` from the tray, notifications, a second launch and signals (`props` are given to the page, e.g. `SettingsPage {initialCategory: "server"}`; `prompt` brings the waiting question to the front; `token` is an XDG activation token for `app.activationToken`). `{action: "tray", available}` when the system tray appears or goes away; `{action: "seen"}` when the tray's attention state was cleared (`app.attentionSeen`) |
 
 ### Prompt
 
@@ -359,7 +365,7 @@ a size limit: daemons can send many (kernel events, task errors).
 - Pages that refresh live stop while not shown: check `page.visible`, the window's `visible` and that it is not minimized (e.g. `EventsPage.shown`).
 - The window's size, maximized state and drawer page are saved in the window state file (`app.info` `stateUrl`) and restored at start (not in `--selftest`).
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
-- **Self-test contract:** `Main.qml --selftest` shows every page. It shows EventsPage, RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialog components (`qml/dialogs`, `qml/components`, e.g. in `Component.onCompleted`) so they get loaded too; inline `Kirigami.PromptDialog`s and Qt Quick Dialogs are checked when the page is created (their bindings are evaluated then) and need not be opened. It then shows `RulesPage {sortKey: "lastHit"}` (rules sorted by last match, read in the background). FirewallPage then asks its rule editor to cancel unsaved changes (`selftestStep("discard")`: the Discard Changes question), a new `FirewallPage {selftestCase: "delete"}` edits the first rule and deletes it from the editor (the question shows above the editor), `FirewallPage {selftestCase: "search"}` lists the rules matching `dport 22`, and `FirewallPage {selftestCase: "all"}` chooses "All nodes" and asks to deny inbound connections on all of them (with several nodes only). `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Notifications, Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
+- **Self-test contract:** `Main.qml --selftest` shows every page. It shows EventsPage, RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialog components (`qml/dialogs`, `qml/components`, e.g. in `Component.onCompleted`) so they get loaded too; inline `Kirigami.PromptDialog`s and Qt Quick Dialogs are checked when the page is created (their bindings are evaluated then) and need not be opened. Right after that RulesPage it shows `RulesPage {sortKey: "lastHit"}` (rules sorted by last match, read in the background). FirewallPage then asks its rule editor to cancel unsaved changes (`selftestStep("discard")`: the Discard Changes question), a new `FirewallPage {selftestCase: "delete"}` edits the first rule and deletes it from the editor (the question shows above the editor), `FirewallPage {selftestCase: "search"}` lists the rules matching `dport 22`, and `FirewallPage {selftestCase: "all"}` chooses "All nodes" and asks to deny inbound connections on all of them (with several nodes only). `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Notifications, Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
 - `desktopInfo.cursorScreen()` (context property, `cpp/desktopinfo.h`) gives `{name, x, y, width, height}`: the screen under the mouse pointer and its available area (without panels), in virtual desktop coordinates. The prompt opens there.
 - Pages remember their filters with `state.get`/`state.set` (EventsPage
   under `events`: `limit, action, search, node, sort, desc, columns`;

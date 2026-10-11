@@ -112,10 +112,9 @@ architecture and internal API are described in
 proto/ui.proto              gRPC protocol shared with the GUI (unchanged from upstream)
 crates/sentry-proto         generated tonic/prost bindings (protoc is vendored)
 crates/sentryd              the daemon (library + `sentryd` binary)
-crates/sentry-ui-core       GUI core without Qt: gRPC server for daemons, prompts, rules, storage
-crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
   src/netfilter             NFQUEUE over raw nfnetlink
   src/netlink               sock_diag lookups, SOCK_DESTROY, conntrack flush
+  src/netstat.rs            /proc/net parser (fallback of the socket lookups)
   src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
   src/procmon               /proc inspection, inode -> pid lookup, process cache
   src/conman.rs             connection = packet + process
@@ -123,9 +122,16 @@ crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
   src/firewall              nftables / iptables management, system-fw.json
   src/ui                    gRPC client to the GUI: ping, ask, alerts, notifications
   src/tasks                 GUI-driven monitor tasks
-  src/statistics.rs, loggers.rs, config.rs, log.rs
+  src/statistics.rs, loggers.rs, config.rs, core.rs, log.rs
+crates/sentry-ui-core       GUI core without Qt: gRPC server for daemons, prompts, rules, storage
+crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
+  qml/                      pages, dialogs and components (Kirigami)
+  src/bridge                QML <-> core bridge: Api backend, list models
+  src/integration.rs        tray icon, desktop notifications, autostart, single instance, signals
+  cpp/app.cpp               entry point: QApplication, style, QML engine
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
+scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
 ```
 
 ## Building
