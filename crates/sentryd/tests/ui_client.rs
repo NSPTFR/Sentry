@@ -21,6 +21,7 @@ use tonic::{Request, Response, Status, Streaming};
 struct State {
     pings: usize,
     subscribed: Option<pb::ClientConfig>,
+    subscriptions: usize,
     asked: Vec<pb::Connection>,
     replies: Vec<pb::NotificationReply>,
     alerts: Vec<pb::Alert>,
@@ -61,7 +62,10 @@ impl Ui for FakeUi {
     }
 
     async fn subscribe(&self, req: Request<pb::ClientConfig>) -> Result<Response<pb::ClientConfig>, Status> {
-        self.state.lock().unwrap().subscribed = Some(req.into_inner());
+        let mut s = self.state.lock().unwrap();
+        s.subscribed = Some(req.into_inner());
+        s.subscriptions += 1;
+        drop(s);
         Ok(Response::new(pb::ClientConfig {
             config: r#"{"DefaultAction":"deny"}"#.into(),
             ..Default::default()
@@ -251,14 +255,6 @@ async fn client_talks_to_gui() {
     .await;
     assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
     assert_eq!(client.default_duration(), "until restart");
-    // The saved file is sent again (Subscribe), so the GUI edits a current copy.
-    wait_for("subscription with the saved file", || {
-        let s = ui.state.lock().unwrap();
-        s.subscribed
-            .as_ref()
-            .is_some_and(|c| c.config.contains("until restart"))
-    })
-    .await;
 
     // An unsupported process monitor method (eBPF, as in upstream's
     // default-config.json) is a warning: the configuration is still applied
@@ -287,6 +283,20 @@ async fn client_talks_to_gui() {
     let saved = std::fs::read_to_string(&cfg_file).unwrap();
     assert!(saved.contains("\"ebpf\"") && saved.contains("\"once\""), "{saved}");
     assert_eq!(client.default_duration(), "once");
+    // The GUI has the configurations it sent: saving them does not subscribe
+    // again (an OpenSnitch GUI would re-add the node each time). An edit of
+    // the file does, once, so the GUI edits a current copy.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ui.state.lock().unwrap().subscriptions, 1);
+    std::fs::write(&cfg_file, saved.replace("\"once\"", "\"always\"")).unwrap();
+    wait_for("subscription with the edited file", || {
+        let s = ui.state.lock().unwrap();
+        s.subscribed.as_ref().is_some_and(|c| c.config.contains("\"always\""))
+    })
+    .await;
+    std::fs::set_permissions(&cfg_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ui.state.lock().unwrap().subscriptions, 2);
     wait_for("monitor method warning", || {
         ui.state.lock().unwrap().alerts.iter().any(|a| match &a.data {
             Some(pb::alert::Data::Text(t)) => t.contains("ebpf"),

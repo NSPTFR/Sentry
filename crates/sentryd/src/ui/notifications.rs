@@ -187,9 +187,14 @@ impl Client {
                 if let Err(e) = self.apply_configuration(true, cfg) {
                     return Some(e);
                 }
-                crate::config::save(&self.config_file, &ntf.data)
-                    .err()
-                    .map(|e| e.to_string())
+                // the GUI has this text already: saving it does not
+                // subscribe again
+                self.note_config_sent(&ntf.data);
+                crate::config::save(&self.config_file, &ntf.data).err().map(|e| {
+                    // the file may not hold it: the next reload resends it
+                    self.last_config.lock().clear();
+                    e.to_string()
+                })
             }
             Action::EnableInterception => {
                 crate::info!("[notification] starting interception");
