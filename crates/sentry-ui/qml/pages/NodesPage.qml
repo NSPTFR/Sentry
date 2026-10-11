@@ -384,7 +384,7 @@ Kirigami.ScrollablePage {
             helpfulAction: Kirigami.Action {
                 text: qsTr("Server Settings")
                 icon.name: "configure"
-                onTriggered: applicationWindow().showPage("SettingsPage")
+                onTriggered: applicationWindow().showServerSettings()
             }
         }
 

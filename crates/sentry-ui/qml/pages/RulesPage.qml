@@ -883,15 +883,18 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
             visible: list.count === 0
-            icon.name: page.nodes.length === 0 ? "network-disconnect"
+            // the server can't listen: daemons can't connect
+            readonly property bool down: page.nodes.length === 0 && Api.serverError.length > 0
+            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect"
                 : page.filtered ? "edit-find" : "view-filter"
-            text: page.nodes.length === 0 ? qsTr("No node connected")
+            text: down ? qsTr("Not listening for daemons") : page.nodes.length === 0 ? qsTr("No node connected")
                 : page.filtered ? qsTr("No matching rules") : qsTr("No rules yet")
-            explanation: page.nodes.length === 0
+            explanation: down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("Rules appear here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
                 : page.filtered ? qsTr("Try another search or filter.")
                     : qsTr("Rules are created when you answer a connection prompt, or by hand.")
-            helpfulAction: page.nodes.length > 0 && !page.filtered ? newRuleAction : null
+            helpfulAction: down ? applicationWindow().serverSettingsAction
+                : page.nodes.length > 0 && !page.filtered ? newRuleAction : null
         }
     }
 

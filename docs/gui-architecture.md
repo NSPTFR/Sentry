@@ -37,16 +37,17 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 
 | Method | Arguments | Result |
 | --- | --- | --- |
-| `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}}` |
-| `status` | | `{address, listening, error, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`) |
-| `settings.get` / `settings.set` | settings object | see `Settings` below |
+| `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}]}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`) |
+| `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
+| `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
+| `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
 | `prompt.current` | | the prompt to show or `null` (see Prompt) |
 | `prompt.pause` | `{id}` | stops the countdown (user interacting) |
 | `prompt.preview` | answer | `{rule, summary}` |
 | `prompt.answer` | answer | the rule sent to the daemon |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config |
-| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause) |
+| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). With `ui.persistInterception`, the state is saved only when every online node is targeted (like upstream), and re-applied to a daemon that connects alone |
 | `rules.get` | `{node, name}` | rule |
 | `rules.save` | `{node \| all:true, rule, oldName?}` | async; CHANGE_RULE (+ DELETE_RULE of `oldName` when renamed). Validated first. |
 | `rules.enable` | `{node, name, enabled}` | async; ENABLE_RULE / DISABLE_RULE |
@@ -118,11 +119,12 @@ source. Set `live: false` to freeze it, and call `refresh()` to reload by hand.
 | `prompt` | `{pending}` |
 | `prompt-timeout` | `{node, title, body, rule}`: a question was answered automatically |
 | `node-connected` | `{node, name}` (remote nodes) |
-| `warning` | `{title, body}` (e.g. version mismatch) |
+| `warning` | `{title, body}` (e.g. version mismatch, a daemon message above `maxMessageMiB`) |
+| `server-error` | `{address, error}`: the server can't listen (published when the error changes; it retries every 5 s). The window is shown, even when started hidden |
 | `task` | `{task, node, code, data}`: a task result; `code` 1 is an error, `data` is JSON |
 | `result` | `{token, ok, result \| error}`: completion of an async command (handled by `Api.request`) |
 | `settings` | `null` |
-| `ui` | `{action: "show" \| "toggle" \| "quit" \| "page", page?}` from the tray |
+| `ui` | `{action: "show" \| "toggle" \| "quit" \| "page", page?, props?}` from the tray and notifications (`props` are given to the page, e.g. `SettingsPage {initialCategory: "server"}`) |
 
 ### Prompt
 
@@ -151,7 +153,7 @@ expires, the core answers with `defaults`.
 ### Settings
 
 ```
-{server: {address, authType, caCert, serverCert, serverKey, nodeTimeoutSecs},
+{server: {address, authType, caCert, serverCert, serverKey, nodeTimeoutSecs, maxMessageMiB},
  prompt: {timeoutSecs, defaultAction, defaultDuration, defaultTarget, position, disablePopups,
           showAdvanced, advancedDstIp, advancedDstPort, advancedUid, advancedChecksum},
  db:     {file, maxDays, maxRows},
@@ -161,6 +163,20 @@ expires, the core answers with `defaults`.
 
 `defaultTarget` is one of `process_path, process_args, dst_port, dst_ip, user_id, process_id`.
 
+`server.address` is `unix:///path` (also `unix:/path`), `unix-abstract:name`
+(also upstream's `unix:@name`), `IP:port`, `[IPv6]:port`, `:port` or
+`host:port` (resolved when the server starts). `--socket` overrides it for
+one run without being saved (`Core::set_address_override`). A unix socket
+is created with mode 0600, and only root and the GUI's user may connect to
+unix and abstract sockets (peer credentials). A path that exists and is not
+a socket is never deleted. TLS (`authType` `tls-simple` / `tls-mutual`)
+applies to every address, unix sockets included, as upstream (sentryd then
+expects a certificate valid for `localhost`). `maxMessageMiB` (4, 8, 16 or
+32; default 16) is the largest message accepted from daemons; HTTP/2
+keepalive pings idle daemons every 5 s and drops them after 20 s without an
+answer. The events database file is created 0600, in directories created
+0700.
+
 ## QML conventions
 
 - `import org.sentry.ui` gives:
@@ -169,7 +185,7 @@ expires, the core answers with `defaults`.
   - `SentryListModel`
 - Pages are `Kirigami.ScrollablePage`/`Kirigami.Page` files in `qml/pages`. `Main.qml` creates them with `root.showPage(file, props)` and `root.pushPage(file, props)`; call those through `applicationWindow()`.
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
-- **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Any QML warning fails the run.
+- **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Server and Database categories of SettingsPage (`initialCategory`). Any QML warning fails the run.
 - Use `qsTr()` for every user-visible string.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors.
 - Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results.

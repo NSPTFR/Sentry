@@ -75,6 +75,32 @@ Kirigami.ApplicationWindow {
         pageStack.push(page)
     }
 
+    /// Shows the Server category of the settings (e.g. when not listening).
+    function showServerSettings() {
+        root.showPage("SettingsPage", { initialCategory: "server" })
+    }
+
+    /// For placeholders of pages that need daemons, when the server can't
+    /// listen (`Api.serverError`).
+    readonly property Kirigami.Action serverSettingsAction: Kirigami.Action {
+        text: qsTr("Server Settings")
+        icon.name: "configure"
+        onTriggered: root.showServerSettings()
+    }
+
+    /// The server can't listen: daemons can't connect. Shown even when
+    /// started hidden (e.g. another GUI holds the socket).
+    function reportServerError() {
+        if (root.selftest || Api.serverError.length === 0) {
+            return
+        }
+        root.raise()
+        if (root.currentPage !== "SettingsPage") {
+            root.showPassiveNotification(qsTr("Daemons cannot connect: %1").arg(Api.serverError), "long",
+                qsTr("Server Settings"), root.showServerSettings)
+        }
+    }
+
     /// Pushes a sub page (e.g. process details) on top of the current one.
     function pushPage(file, props) {
         const page = createPage(file, props)
@@ -192,6 +218,10 @@ Kirigami.ApplicationWindow {
             case "warning":
                 root.showPassiveNotification(payload.body, "long")
                 break
+            case "server-error":
+                // Api.status is refreshed by the "status" event sent before.
+                Qt.callLater(root.reportServerError)
+                break
             case "settings":
                 root.settings = Api.call("settings.get") || root.settings
                 break
@@ -204,7 +234,7 @@ Kirigami.ApplicationWindow {
                     Qt.quit()
                 } else if (payload.action === "page") {
                     root.raise()
-                    root.showPage(payload.page)
+                    root.showPage(payload.page, payload.props)
                 }
                 break
             }
@@ -241,7 +271,9 @@ Kirigami.ApplicationWindow {
         { name: "PromptClosed", run: () => promptWindow.close() },
         { name: "RulesPage-dialogs", run: () => root.showPage("RulesPage", { selftest: true }) },
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
-        { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) }
+        { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
+        { name: "SettingsPage-server", run: () => root.showServerSettings() },
+        { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) }
     ]
 
     function _grab(step, done) {
@@ -295,5 +327,10 @@ Kirigami.ApplicationWindow {
             root.show()
         }
         Qt.callLater(root.checkPrompt)
+        // e.g. settings that could not be read
+        for (const w of appInfo.warnings || []) {
+            root.showPassiveNotification(w.body, "long")
+        }
+        Qt.callLater(root.reportServerError)
     }
 }

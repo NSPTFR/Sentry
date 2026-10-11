@@ -20,12 +20,25 @@ fn show_window(core: &Core) {
     core.bus.publish("ui", json!({"action": "show"}));
 }
 
+/// Shows the main window on the Server category of the settings.
+fn show_server_settings(core: &Core) {
+    ATTENTION.store(false, Ordering::Relaxed);
+    core.bus.publish(
+        "ui",
+        json!({"action": "page", "page": "SettingsPage", "props": {"initialCategory": "server"}}),
+    );
+}
+
 struct SentryTray {
     core: Arc<Core>,
     online: usize,
     intercepting: bool,
     pending: usize,
     attention: bool,
+    /// The server listens (otherwise `error` says why).
+    listening: bool,
+    address: String,
+    error: String,
 }
 
 impl SentryTray {
@@ -33,12 +46,22 @@ impl SentryTray {
         let status = self.core.call("status", Value::Null).unwrap_or(Value::Null);
         self.online = status["onlineNodes"].as_u64().unwrap_or(0) as usize;
         self.pending = status["pendingPrompts"].as_u64().unwrap_or(0) as usize;
+        self.listening = status["listening"] == true;
+        self.address = status["address"].as_str().unwrap_or("").to_string();
+        self.error = status["error"].as_str().unwrap_or("").to_string();
         let nodes = self.core.query("nodes", &Value::Null).unwrap_or_default();
         self.intercepting = nodes
             .iter()
             .filter(|n| n["online"] == true)
             .all(|n| n["interception"] != false);
         self.attention = ATTENTION.load(Ordering::Relaxed);
+    }
+}
+
+impl SentryTray {
+    /// The server can't listen: daemons can't connect.
+    fn failed(&self) -> bool {
+        !self.listening && !self.error.is_empty()
     }
 }
 
@@ -56,6 +79,9 @@ impl ksni::Tray for SentryTray {
     }
 
     fn icon_name(&self) -> String {
+        if self.failed() {
+            return "dialog-error".into();
+        }
         match (self.online, self.intercepting) {
             (0, _) => "security-low",
             (_, false) => "security-medium",
@@ -69,7 +95,7 @@ impl ksni::Tray for SentryTray {
     }
 
     fn status(&self) -> ksni::Status {
-        if self.pending > 0 || self.attention {
+        if self.pending > 0 || self.attention || self.failed() {
             ksni::Status::NeedsAttention
         } else {
             ksni::Status::Active
@@ -78,6 +104,7 @@ impl ksni::Tray for SentryTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let state = match (self.online, self.intercepting) {
+            _ if self.failed() => self.error.clone(),
             (0, _) => "No daemon connected".to_string(),
             (n, true) => format!("{n} daemon(s) connected, filtering connections"),
             (n, false) => format!("{n} daemon(s) connected, interception paused"),
@@ -107,6 +134,14 @@ impl ksni::Tray for SentryTray {
                 label: "Open Sentry".into(),
                 icon_name: "security-high".into(),
                 activate: Box::new(|t: &mut Self| show_window(&t.core)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Not listening: Server Settings…".into(),
+                icon_name: "dialog-error".into(),
+                visible: self.failed(),
+                activate: Box::new(|t: &mut Self| show_server_settings(&t.core)),
                 ..Default::default()
             }
             .into(),
@@ -179,8 +214,17 @@ pub fn start(core: Arc<Core>) {
             intercepting: true,
             pending: 0,
             attention: false,
+            listening: true,
+            address: String::new(),
+            error: String::new(),
         };
+        // Subscribe first: a failure after it arrives as an event, one
+        // before it shows in the status (duplicates are coalesced).
+        let mut rx = c.bus.subscribe();
         tray.refresh();
+        let failed = tray
+            .failed()
+            .then(|| json!({"address": tray.address, "error": tray.error}));
         let handle = match tray.spawn().await {
             Ok(h) => Some(h),
             Err(e) => {
@@ -188,7 +232,14 @@ pub fn start(core: Arc<Core>) {
                 None
             }
         };
-        let mut rx = c.bus.subscribe();
+        // Problems found before the bus had listeners (e.g. reset settings),
+        // and a server that already failed.
+        for w in crate::STARTUP_WARNINGS.get().into_iter().flatten() {
+            notify(&c, "warning", w);
+        }
+        if let Some(p) = failed {
+            notify(&c, sentry_ui_core::api::TOPIC_SERVER_ERROR, &p);
+        }
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
@@ -199,7 +250,7 @@ pub fn start(core: Arc<Core>) {
             if let Some(h) = &handle {
                 if matches!(
                     ev.topic.as_str(),
-                    "status" | "nodes" | "prompt" | "prompt-timeout" | "ui"
+                    "status" | "nodes" | "prompt" | "prompt-timeout" | "ui" | "server-error"
                 ) {
                     h.update(|t| t.refresh()).await;
                 }
@@ -231,6 +282,8 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
     if !ui.notifications {
         return;
     }
+    // What activating the notification opens.
+    let mut open_settings = false;
     let (summary, body, urgency) = match topic {
         "alerts" if ui.notify_alerts && p["show"] == true => {
             let urgency = match p["priority"].as_i64() {
@@ -280,6 +333,17 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
             p["body"].as_str().unwrap_or("").to_string(),
             notify_rust::Urgency::Normal,
         ),
+        sentry_ui_core::api::TOPIC_SERVER_ERROR => {
+            open_settings = true;
+            (
+                "Daemons cannot connect".into(),
+                format!(
+                    "{}\nAnother GUI (OpenSnitch?) may be using this address. Sentry tries again every few seconds.",
+                    p["error"].as_str().unwrap_or("")
+                ),
+                notify_rust::Urgency::Critical,
+            )
+        }
         _ => return,
     };
     if seen_recently(&format!("{summary}\n{body}")) {
@@ -288,21 +352,28 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
     let core = core.clone();
     // Showing and waiting for the action blocks: use a thread.
     std::thread::spawn(move || {
-        let shown = notify_rust::Notification::new()
-            .appname("Sentry")
+        let mut n = notify_rust::Notification::new();
+        n.appname("Sentry")
             .summary(&summary)
             .body(&body)
-            .icon("security-high")
+            .icon(if open_settings { "dialog-error" } else { "security-high" })
             .hint(notify_rust::Hint::DesktopEntry(APP_ID.into()))
             .hint(notify_rust::Hint::Category("network".into()))
             .urgency(urgency)
-            .action("default", "Open")
-            .action("open", "Open Sentry")
-            .show();
-        match shown {
+            .action("default", "Open");
+        if open_settings {
+            n.action("open", "Server Settings");
+        } else {
+            n.action("open", "Open Sentry");
+        }
+        match n.show() {
             Ok(handle) => handle.wait_for_action(|action| {
                 if action == "default" || action == "open" {
-                    show_window(&core);
+                    if open_settings {
+                        show_server_settings(&core);
+                    } else {
+                        show_window(&core);
+                    }
                 }
             }),
             Err(e) => eprintln!("desktop notification failed: {e}"),

@@ -1403,15 +1403,18 @@ Kirigami.ScrollablePage {
                 + Math.max(0, (list.height - (list.headerItem ? list.headerItem.height : 0) - height) / 2)
             width: list.width - Kirigami.Units.gridUnit * 4
             visible: list.count === 0
-            icon.name: page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low" : "view-filter"
-            text: page.nodes.length === 0 ? qsTr("No node connected")
+            // the server can't listen: daemons can't connect
+            readonly property bool down: page.nodes.length === 0 && Api.serverError.length > 0
+            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low" : "view-filter"
+            text: down ? qsTr("Not listening for daemons") : page.nodes.length === 0 ? qsTr("No node connected")
                 : page.fw === null ? qsTr("No firewall configuration")
                 : qsTr("No firewall rules")
-            explanation: page.nodes.length === 0
+            explanation: down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("The system firewall of nodes can be configured here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
                 : page.fw === null ? qsTr("This node did not send a system firewall configuration.")
                 : qsTr("Rules added to the system firewall chains appear here.")
-            helpfulAction: page.fw !== null && !page.readOnly ? newRuleAction : null
+            helpfulAction: down ? applicationWindow().serverSettingsAction
+                : page.fw !== null && !page.readOnly ? newRuleAction : null
         }
     }
 

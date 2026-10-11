@@ -14,6 +14,9 @@ Kirigami.Page {
     id: page
 
     property bool selftest: false
+    /// The category shown first: prompts, notifications, server, database
+    /// or behavior.
+    property string initialCategory: ""
 
     /// Settings as last applied, the edited copy and the defaults.
     property var saved: ({})
@@ -35,6 +38,9 @@ Kirigami.Page {
     property string restartingOn: ""
 
     readonly property var appArgs: (Api.call("app.info") || {}).args || {}
+    /// The address given with --socket: the server listens there for this
+    /// run, whatever the address below.
+    readonly property string addressOverride: (page.appArgs.socket || "").trim()
     readonly property bool loaded: draft.server !== undefined
     readonly property bool dirty: loaded
         && (JSON.stringify(draft) !== JSON.stringify(saved) || autostartDraft !== autostartSaved)
@@ -48,7 +54,13 @@ Kirigami.Page {
     }
     readonly property var errors: Object.assign({}, check.errors || {}, localErrors)
     readonly property bool valid: Object.keys(errors).length === 0
-    readonly property bool serverDirty: loaded && JSON.stringify(draft.server) !== JSON.stringify(saved.server)
+    /// Changes that restart the server (not the node timeout, read live).
+    readonly property bool serverDirty: loaded && page.listenerKey(draft.server) !== page.listenerKey(saved.server)
+    /// Daemons dial the address and encryption of their own configuration:
+    /// after such a change they stay disconnected until it is updated.
+    readonly property bool endpointDirty: serverDirty
+        && ((page.addressOverride.length === 0 && draft.server.address.trim() !== saved.server.address.trim())
+            || draft.server.authType !== saved.server.authType)
     readonly property bool compact: width < Kirigami.Units.gridUnit * 36
     readonly property real fieldWidth: Kirigami.Units.gridUnit * 20
 
@@ -83,12 +95,12 @@ Kirigami.Page {
     // ---- model ------------------------------------------------------------------------
 
     readonly property var categories: [
-        { text: qsTr("Connection Prompts"), icon: "dialog-question", fields: ["prompt."] },
-        { text: qsTr("Notifications"), icon: "preferences-desktop-notification",
+        { id: "prompts", text: qsTr("Connection Prompts"), icon: "dialog-question", fields: ["prompt."] },
+        { id: "notifications", text: qsTr("Notifications"), icon: "preferences-desktop-notification",
           fields: ["ui.notifications", "ui.notify", "ui.missedPromptTemplate"] },
-        { text: qsTr("Server"), icon: "network-server", fields: ["server."] },
-        { text: qsTr("Database"), icon: "server-database", fields: ["db."] },
-        { text: qsTr("Behavior"), icon: "preferences-system-windows-behavior",
+        { id: "server", text: qsTr("Server"), icon: "network-server", fields: ["server."] },
+        { id: "database", text: qsTr("Database"), icon: "server-database", fields: ["db."] },
+        { id: "behavior", text: qsTr("Behavior"), icon: "preferences-system-windows-behavior",
           fields: ["ui.closeToTray", "ui.startHidden", "ui.persistInterception", "ui.refreshSecs"] }
     ]
 
@@ -115,6 +127,9 @@ Kirigami.Page {
         { value: "tls-simple", text: qsTr("TLS") },
         { value: "tls-mutual", text: qsTr("Mutual TLS (daemons need a certificate)") }
     ]
+
+    /// Largest message accepted from daemons (upstream offers 4 to 16 MiB).
+    readonly property var messageSizes: [4, 8, 16, 32].map(n => ({ value: n, text: qsTr("%1 MiB").arg(n) }))
 
     readonly property var addressPresets: [
         { value: "unix:///tmp/osui.sock", text: qsTr("Local socket (default)") },
@@ -161,6 +176,12 @@ Kirigami.Page {
         d[section] = Object.assign({}, d[section])
         d[section][key] = value
         page.draft = d
+    }
+
+    /// What restarts the server when it changes.
+    function listenerKey(s) {
+        return JSON.stringify([page.addressOverride.length > 0 ? "" : s.address.trim(), s.authType,
+            s.caCert.trim(), s.serverCert.trim(), s.serverKey.trim(), s.maxMessageMiB])
     }
 
     function errorOf(field) {
@@ -276,7 +297,7 @@ Kirigami.Page {
         if (!s.ui.persistInterception) {
             s.ui.interceptionEnabled = true
         }
-        const serverChanged = JSON.stringify(s.server) !== JSON.stringify(page.saved.server)
+        const serverChanged = page.listenerKey(s.server) !== page.listenerKey(page.saved.server)
         if (Api.call("settings.set", s) === undefined) {
             return
         }
@@ -294,7 +315,7 @@ Kirigami.Page {
         }
         if (serverChanged) {
             // the new server reports with a "status" event (see onEvent)
-            page.restartingOn = s.server.address
+            page.restartingOn = page.addressOverride.length > 0 ? page.addressOverride : s.server.address
             restartTimeout.restart()
         } else {
             applicationWindow().showPassiveNotification(qsTr("Settings applied"))
@@ -382,7 +403,19 @@ Kirigami.Page {
         onActivated: page.apply()
     }
 
-    Component.onCompleted: page.load()
+    /// "In a file" with no file chosen yet: a private file in the user's
+    /// data directory.
+    function defaultDbFile() {
+        return page.localPath(StandardPaths.writableLocation(StandardPaths.GenericDataLocation)) + "/sentry-ui/events.db"
+    }
+
+    Component.onCompleted: {
+        page.load()
+        const i = page.categories.findIndex(c => c.id === page.initialCategory)
+        if (i >= 0) {
+            categoryList.currentIndex = i
+        }
+    }
 
     // ---- layout -------------------------------------------------------------------------
 
@@ -532,6 +565,9 @@ Kirigami.Page {
                         choices: page.positions
                         enabled: page.v("prompt.disablePopups") === false
                     }
+                    FieldMessage {
+                        field: "prompt.position"
+                    }
                     FlagCheck {
                         Kirigami.FormData.label: qsTr("Advanced options:")
                         text: qsTr("Show them expanded")
@@ -548,18 +584,30 @@ Kirigami.Page {
                         field: "prompt.defaultAction"
                         choices: Format.actions
                     }
+                    FieldMessage {
+                        field: "prompt.defaultAction"
+                    }
                     ValueCombo {
                         Kirigami.FormData.label: qsTr("Duration:")
                         field: "prompt.defaultDuration"
                         choices: Format.durations
+                    }
+                    FieldMessage {
+                        field: "prompt.defaultDuration"
                     }
                     ValueCombo {
                         Kirigami.FormData.label: qsTr("Applies to:")
                         field: "prompt.defaultTarget"
                         choices: page.targets
                     }
+                    FieldMessage {
+                        field: "prompt.defaultTarget"
+                    }
                     Hint {
                         text: qsTr("Preselected in the prompt, and applied when nobody answers.")
+                    }
+                    Hint {
+                        text: qsTr("Daemons also apply the action to connections that arrive while a question is open. Connected daemons pick up a change when they reconnect, and apply Reject as Deny there.")
                     }
 
                     Kirigami.Separator {
@@ -713,20 +761,28 @@ Kirigami.Page {
             Category {
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
-                    visible: !Api.listening && (Api.status.error || "").length > 0 && page.restartingOn === ""
+                    visible: Api.serverError.length > 0 && page.restartingOn === ""
                     type: Kirigami.MessageType.Error
-                    text: Api.status.error || ""
+                    text: qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or choose another address.")
+                        .arg(Api.serverError)
                 }
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
-                    visible: (page.appArgs.socket || "").length > 0
+                    visible: page.addressOverride.length > 0
                     type: Kirigami.MessageType.Information
-                    text: qsTr("The address was given on the command line (--socket %1). Applying these settings saves it.")
-                        .arg(page.appArgs.socket || "")
+                    text: qsTr("Sentry listens on %1, given on the command line (--socket), until it is started without it. The address below is saved for those starts.")
+                        .arg(page.addressOverride)
                 }
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
-                    visible: page.serverDirty
+                    visible: page.endpointDirty
+                    type: Kirigami.MessageType.Warning
+                    text: qsTr("Daemons connect to the address and encryption set in their own configuration. Change them on each node first (Nodes, Configure), or they will stay disconnected.")
+                        + (Api.onlineNodes > 0 ? " " + qsTr("%n node(s) connected now.", "", Api.onlineNodes) : "")
+                }
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: page.serverDirty && !page.endpointDirty
                     type: Kirigami.MessageType.Warning
                     text: qsTr("Applying these changes restarts the server: connected daemons will reconnect.")
                 }
@@ -802,7 +858,7 @@ Kirigami.Page {
                         field: "server.address"
                     }
                     Hint {
-                        text: qsTr("Daemons connect to this address: unix:///path for a local socket, unix-abstract:name, IP:port or [IPv6]:port for TCP (remote daemons).")
+                        text: qsTr("Daemons connect to this address: unix:///path for a local socket, unix-abstract:name, IP:port, [IPv6]:port or host:port for TCP (remote daemons).")
                     }
 
                     ValueCombo {
@@ -841,8 +897,22 @@ Kirigami.Page {
                         field: "server.caCert"
                     }
                     Hint {
-                        visible: page.v("server.authType") === "tls-mutual"
-                        text: qsTr("Daemons must present a certificate signed by this authority.")
+                        visible: (page.v("server.authType") || "simple") !== "simple"
+                        text: page.v("server.authType") === "tls-mutual"
+                            ? qsTr("Daemons must use the same encryption, and present a certificate signed by this authority.")
+                            : qsTr("Daemons must use the same encryption, and trust this certificate.")
+                    }
+
+                    ValueCombo {
+                        Kirigami.FormData.label: qsTr("Largest message:")
+                        field: "server.maxMessageMiB"
+                        choices: page.messageSizes
+                    }
+                    FieldMessage {
+                        field: "server.maxMessageMiB"
+                    }
+                    Hint {
+                        text: qsTr("Daemons sending more at once (e.g. the connection list of a busy server) are disconnected.")
                     }
 
                     Kirigami.Separator {
@@ -875,6 +945,21 @@ Kirigami.Page {
 
             // ---- database ----
             Category {
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: (Api.status.dbError || "").length > 0
+                    type: Kirigami.MessageType.Error
+                    text: qsTr("%1\nEvents are kept in memory until it can be opened.").arg(Api.status.dbError || "")
+                    actions: [
+                        Kirigami.Action {
+                            text: qsTr("Try Again")
+                            icon.name: "view-refresh"
+                            // settings.set opens the configured file again
+                            onTriggered: Api.call("settings.set", page.saved)
+                        }
+                    ]
+                }
+
                 Kirigami.FormLayout {
                     Layout.fillWidth: true
 
@@ -895,6 +980,9 @@ Kirigami.Page {
                         onToggled: {
                             if (checked) {
                                 page.dbFileMode = true
+                                if (page.lastDbFile.length === 0) {
+                                    page.lastDbFile = page.defaultDbFile()
+                                }
                                 page.set("db.file", page.lastDbFile)
                             }
                         }
@@ -913,7 +1001,7 @@ Kirigami.Page {
                         field: "db.file"
                     }
                     Hint {
-                        text: qsTr("Applied at once. Events stored so far stay in the previous database.")
+                        text: qsTr("Applied at once. Stored events and alerts are not copied: those kept in memory are lost, those in a file stay in that file.")
                     }
 
                     Kirigami.Separator {
@@ -1032,7 +1120,7 @@ Kirigami.Page {
                     }
                     Hint {
                         text: page.v("ui.persistInterception") === true
-                            ? qsTr("While interception is paused, daemons that connect later are paused too, even after Sentry restarts.")
+                            ? qsTr("A pause of every node (from the tray or the Events page) is remembered: after Sentry restarts, a daemon connecting while no other is connected is paused again. Pausing a single node is not remembered.")
                             : qsTr("Pausing interception only affects the daemons connected at that moment.")
                     }
 
@@ -1129,16 +1217,21 @@ Kirigami.Page {
         onToggled: page.set(field, checked)
     }
 
+    /// A choice among `choices` ({value, text}). A value that isn't one of
+    /// them (e.g. a hand-edited file) is shown as invalid, not as the first.
     component ValueCombo: QQC2.ComboBox {
         property string field
         property var choices: []
+        readonly property var fieldValue: page.v(field)
+        readonly property int found: choices.findIndex(c => c.value === fieldValue)
 
         textRole: "text"
         valueRole: "value"
         model: choices
         implicitContentWidthPolicy: QQC2.ComboBox.WidestText
         Layout.minimumWidth: Kirigami.Units.gridUnit * 8
-        currentIndex: Math.max(0, choices.findIndex(c => c.value === page.v(field)))
+        currentIndex: found
+        displayText: found < 0 && fieldValue !== undefined ? qsTr("Invalid: %1").arg(fieldValue) : currentText
         onActivated: page.set(field, currentValue)
     }
 

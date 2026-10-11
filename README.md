@@ -79,7 +79,9 @@ cargo build --release -p sentry-ui
 ./target/release/sentry-ui             # listens on unix:///tmp/osui.sock by default
 ```
 
-The GUI keeps its settings in `~/.config/sentry-ui/settings.json`. Its
+Only root (the daemons) and your user can connect to the GUI's unix socket.
+`--socket ADDRESS` listens elsewhere for one run, without changing the
+settings. The GUI keeps its settings in `~/.config/sentry-ui/settings.json`. Its
 architecture and internal API are described in
 [`docs/gui-architecture.md`](docs/gui-architecture.md).
 
@@ -152,6 +154,8 @@ Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 - `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` or `host:port`.
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
+  As with OpenSnitch, TLS also applies to unix sockets; the GUI's
+  certificate must then be valid for `localhost`.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
 - `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
   which leaves the system firewall alone. In that case you must queue traffic

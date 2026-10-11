@@ -346,7 +346,7 @@ Kirigami.Dialog {
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
             QQC2.Label {
-                text: qsTr("Applied to new connections while no GUI can answer.")
+                text: qsTr("Applied to new connections while this daemon is not connected to a GUI.")
                 font: Kirigami.Theme.smallFont
                 color: Kirigami.Theme.disabledTextColor
                 wrapMode: Text.Wrap

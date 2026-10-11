@@ -16,6 +16,8 @@ QtObject {
     readonly property var status: Backend.status ? JSON.parse(Backend.status) : ({})
     readonly property bool listening: status.listening === true
     readonly property int onlineNodes: status.onlineNodes || 0
+    /// Why the server can't listen ("" while listening or restarting).
+    readonly property string serverError: listening ? "" : (status.error || "")
 
     property var _pending: ({})
 

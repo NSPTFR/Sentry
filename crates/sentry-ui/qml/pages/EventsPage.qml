@@ -872,14 +872,16 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
             visible: eventsView.count === 0 && eventsModel.error.length === 0
-            icon.name: page.filtered ? "edit-none" : (page.onlineNodes.length > 0 ? "view-list-details" : "network-disconnect")
-            text: page.filtered ? qsTr("No matching events")
+            // the server can't listen: daemons can't connect
+            readonly property bool down: !page.filtered && Api.serverError.length > 0
+            icon.name: down ? "dialog-error" : page.filtered ? "edit-none" : (page.onlineNodes.length > 0 ? "view-list-details" : "network-disconnect")
+            text: down ? qsTr("Not listening for daemons") : page.filtered ? qsTr("No matching events")
                 : page.onlineNodes.length > 0 ? qsTr("No connections yet")
                 : qsTr("No daemon connected")
-            explanation: page.filtered ? qsTr("No stored event matches the current filters.")
+            explanation: down ? Api.serverError : page.filtered ? qsTr("No stored event matches the current filters.")
                 : page.onlineNodes.length > 0 ? qsTr("Connections intercepted by the daemons appear here as they happen.")
                 : qsTr("Start the Sentry or OpenSnitch daemon and point it at %1.").arg(Api.status.address || qsTr("this application"))
-            helpfulAction: page.filtered ? clearFiltersAction : null
+            helpfulAction: down ? applicationWindow().serverSettingsAction : page.filtered ? clearFiltersAction : null
         }
     }
 

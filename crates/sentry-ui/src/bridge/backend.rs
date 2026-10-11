@@ -51,6 +51,7 @@ impl qobject::Backend {
             "app.info" => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "args": crate::ARGS.get(),
+                "warnings": crate::STARTUP_WARNINGS.get().cloned().unwrap_or_default(),
             })),
             "app.attentionSeen" => {
                 crate::integration::ATTENTION.store(false, std::sync::atomic::Ordering::Relaxed);
