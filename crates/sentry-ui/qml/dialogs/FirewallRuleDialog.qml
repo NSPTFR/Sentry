@@ -758,7 +758,7 @@ Kirigami.Dialog {
                 Layout.fillWidth: true
                 Layout.preferredWidth: Kirigami.Units.gridUnit * 20
                 text: qsTr("New rules go first in their chain.")
-                color: Kirigami.Theme.disabledTextColor
+                opacity: 0.7
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.Wrap
             }
@@ -960,7 +960,7 @@ Kirigami.Dialog {
                             .arg(root.currentChain.Name)
                             .arg(root.editing ? "" : qsTr(", first rule"))
                         : qsTr("No chain")
-                    color: Kirigami.Theme.disabledTextColor
+                    opacity: 0.7
                     font: Kirigami.Theme.smallFont
                     elide: Text.ElideRight
                 }

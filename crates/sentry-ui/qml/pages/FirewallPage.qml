@@ -51,6 +51,9 @@ Kirigami.ScrollablePage {
     property var errorUuids: ({})
     /// Select this rule once the list shows it (uuid or key).
     property string _focusKey: ""
+    /// Search text: only the rules matching it are listed.
+    property string filterText: ""
+    onFilterTextChanged: page.reload()
 
     /// Request callbacks may outlive the page.
     property var _life: ({ alive: true })
@@ -100,13 +103,23 @@ Kirigami.ScrollablePage {
 
         QQC2.ToolBar {
             Layout.fillWidth: true
-            visible: page.multiNode
             contentItem: RowLayout {
                 spacing: Kirigami.Units.smallSpacing
+                Kirigami.SearchField {
+                    id: searchField
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 18
+                    placeholderText: qsTr("Search rules…")
+                    delaySearch: true
+                    onAccepted: page.filterText = text.trim()
+                }
                 QQC2.Label {
+                    visible: page.multiNode
+                    leftPadding: Kirigami.Units.largeSpacing
                     text: qsTr("Node:")
                 }
                 QQC2.ComboBox {
+                    visible: page.multiNode
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 16
                     textRole: "text"
                     valueRole: "value"
@@ -469,28 +482,55 @@ Kirigami.ScrollablePage {
         }))
         // legacy iptables rules (chainIndex -1) are not shown, like upstream
         const rows = page.node.length > 0 ? page.rowsOf(fwModel).filter(r => r.chainIndex >= 0) : []
-        const counts = {}
-        for (const c of page.chains) {
-            counts[c.key] = c.count
-        }
-        for (let i = 0; i < rows.length; i++) {
-            const r = rows[i]
+        const bySection = {}
+        for (const r of rows) {
             const section = r.group + ":" + r.chainIndex
-            const item = {
-                key: r.uuid ? r.uuid : section + ":" + r.ruleIndex,
-                section: section,
-                uuid: r.uuid || "",
-                group: r.group,
-                chainIndex: r.chainIndex,
-                ruleIndex: r.ruleIndex,
-                ruleEnabled: r.enabled === true,
-                description: r.description || "",
-                expressions: r.expressions || "",
-                target: r.target || "",
-                targetParameters: r.targetParameters || "",
-                first: r.ruleIndex === 0,
-                last: r.ruleIndex >= (counts[section] || 0) - 1
+            if (!bySection[section]) {
+                bySection[section] = []
             }
+            bySection[section].push(r)
+        }
+        // chains in hook order (inbound first), each with its rules in
+        // order; a chain without rules shows too (its policy and its "+"),
+        // unless searching
+        const hooks = ["input", "output", "forward", "prerouting", "postrouting"]
+        const rank = c => {
+            const h = hooks.indexOf(page.lower(c.Hook))
+            return h < 0 ? hooks.length : h
+        }
+        const ordered = page.chains.slice().sort((a, b) => rank(a) - rank(b) || a.group - b.group || a.chainIndex - b.chainIndex)
+        const items = []
+        for (const c of ordered) {
+            const all = bySection[c.key] || []
+            for (const r of all.filter(x => page.matches(x, c, page.filterText))) {
+                items.push({
+                    key: r.uuid ? r.uuid : c.key + ":" + r.ruleIndex,
+                    section: c.key,
+                    uuid: r.uuid || "",
+                    group: r.group,
+                    chainIndex: r.chainIndex,
+                    ruleIndex: r.ruleIndex,
+                    ruleEnabled: r.enabled === true,
+                    description: r.description || "",
+                    expressions: r.expressions || "",
+                    target: r.target || "",
+                    targetParameters: r.targetParameters || "",
+                    // moving is within the whole chain, whatever is shown
+                    first: r.ruleIndex === 0,
+                    last: r.ruleIndex >= c.count - 1,
+                    placeholder: false
+                })
+            }
+            if (all.length === 0 && page.filterText.length === 0) {
+                items.push({
+                    key: c.key + ":empty", section: c.key, uuid: "", group: c.group, chainIndex: c.chainIndex,
+                    ruleIndex: -1, ruleEnabled: false, description: "", expressions: "", target: "",
+                    targetParameters: "", first: true, last: true, placeholder: true
+                })
+            }
+        }
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i]
             item.sig = JSON.stringify(item)
             if (i < view.count) {
                 if (view.get(i).sig !== item.sig) {
@@ -500,8 +540,8 @@ Kirigami.ScrollablePage {
                 view.append(item)
             }
         }
-        if (view.count > rows.length) {
-            view.remove(rows.length, view.count - rows.length)
+        if (view.count > items.length) {
+            view.remove(items.length, view.count - items.length)
         }
         if (list.currentIndex >= view.count) {
             list.currentIndex = view.count - 1
@@ -516,6 +556,18 @@ Kirigami.ScrollablePage {
                 }
             }
         }
+    }
+
+    /// Whether rule row `r` of chain `c` matches the search `text`, like
+    /// upstream's filter: its UUID, description, statements, target and
+    /// parameters, or its chain's name, hook and family.
+    function matches(r, c, text) {
+        if (text.length === 0) {
+            return true
+        }
+        const t = text.toLowerCase()
+        return [r.uuid, r.description, r.expressions, r.target, r.targetParameters, c.Name, c.Hook, c.Family]
+            .some(v => String(v || "").toLowerCase().indexOf(t) >= 0)
     }
 
     function chainOf(section) {
@@ -538,7 +590,7 @@ Kirigami.ScrollablePage {
         case "accept": return Kirigami.Theme.positiveTextColor
         case "drop":
         case "reject": return Kirigami.Theme.negativeTextColor
-        case "": return Kirigami.Theme.disabledTextColor
+        case "": return Kirigami.Theme.textColor
         }
         return Kirigami.Theme.neutralTextColor
     }
@@ -957,7 +1009,7 @@ Kirigami.ScrollablePage {
         return {
             key: v.key, section: v.section, uuid: v.uuid, group: v.group, chainIndex: v.chainIndex,
             ruleIndex: v.ruleIndex, ruleEnabled: v.ruleEnabled, description: v.description, target: v.target,
-            first: v.first, last: v.last
+            first: v.first, last: v.last, placeholder: v.placeholder
         }
     }
 
@@ -971,7 +1023,7 @@ Kirigami.ScrollablePage {
     }
 
     function openMenu(index, item, x, y) {
-        if (index < 0 || index >= view.count) {
+        if (index < 0 || index >= view.count || view.get(index).placeholder) {
             return
         }
         list.currentIndex = index
@@ -986,6 +1038,16 @@ Kirigami.ScrollablePage {
         }
         const row = page.rowAt(i)
         const alt = (event.modifiers & Qt.AltModifier) !== 0
+        // "No rules": Enter adds one
+        if (row.placeholder) {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                if (!page.readOnly) {
+                    page.newRule(row.section)
+                }
+                event.accepted = true
+            }
+            return
+        }
         switch (event.key) {
         case Qt.Key_Up:
         case Qt.Key_Down:
@@ -1046,6 +1108,14 @@ Kirigami.ScrollablePage {
             width: list.width
             spacing: Kirigami.Units.largeSpacing
 
+            // the card appears (or grows) after the rows are in: keep the
+            // top in view unless scrolled down
+            onHeightChanged: {
+                if (!list.moving && list.contentY < list.originY + height) {
+                    list.positionViewAtBeginning()
+                }
+            }
+
             Item {
                 Layout.preferredHeight: Kirigami.Units.smallSpacing
             }
@@ -1087,7 +1157,7 @@ Kirigami.ScrollablePage {
                                     const type = page.nodeInfo && page.nodeInfo.firewallType ? page.nodeInfo.firewallType + " · " : ""
                                     return (page.fwEnabled ? qsTr("Enabled") : qsTr("Disabled")) + " · " + type + what
                                 }
-                                color: Kirigami.Theme.disabledTextColor
+                                opacity: 0.7
                                 elide: Text.ElideRight
                             }
                         }
@@ -1169,7 +1239,7 @@ Kirigami.ScrollablePage {
                     ? qsTr("%1 %2 · %3 · policy %4").arg(sectionHeader.chain.Family).arg(sectionHeader.chain.Table)
                         .arg(sectionHeader.chain.Type).arg(sectionHeader.chain.Policy || qsTr("none"))
                     : ""
-                color: Kirigami.Theme.disabledTextColor
+                opacity: 0.7
                 font: Kirigami.Theme.smallFont
             }
             QQC2.ToolButton {
@@ -1202,8 +1272,12 @@ Kirigami.ScrollablePage {
             required property string targetParameters
             required property bool first
             required property bool last
+            /// "No rules": a chain without rules.
+            required property bool placeholder
 
             readonly property bool failed: d.uuid.length > 0 && page.errorUuids[d.uuid] === true
+            /// What screen readers call the rule.
+            readonly property string label: d.description || d.expressions || qsTr("No description")
             readonly property bool isCurrent: ListView.isCurrentItem
             readonly property var row: ({
                 key: d.key, section: d.section, uuid: d.uuid, group: d.group, chainIndex: d.chainIndex,
@@ -1212,10 +1286,12 @@ Kirigami.ScrollablePage {
             })
 
             width: ListView.view.width
-            implicitHeight: content.implicitHeight + Kirigami.Units.largeSpacing * 2
+            implicitHeight: (d.placeholder ? emptyLabel.implicitHeight : content.implicitHeight) + Kirigami.Units.largeSpacing * 2
 
             Accessible.role: Accessible.ListItem
-            Accessible.name: qsTr("%1, %2").arg(d.description || d.expressions).arg(page.targetText(d.target))
+            Accessible.name: d.placeholder ? qsTr("No rules in %1").arg(page.chainOf(d.section) ? page.chainOf(d.section).Name : "")
+                : d.ruleEnabled ? qsTr("%1, %2").arg(d.label).arg(page.targetText(d.target))
+                : qsTr("%1, %2, disabled").arg(d.label).arg(page.targetText(d.target))
             Accessible.description: d.expressions
 
             Rectangle {
@@ -1245,10 +1321,30 @@ Kirigami.ScrollablePage {
                 }
                 onDoubleClicked: m => {
                     if (m.button === Qt.LeftButton && !page.readOnly) {
-                        page.edit(d.row)
+                        if (d.placeholder) {
+                            page.newRule(d.section)
+                        } else {
+                            page.edit(d.row)
+                        }
                     }
                 }
                 onPressAndHold: m => page.openMenu(d.index, d, m.x, m.y)
+            }
+
+            QQC2.Label {
+                id: emptyLabel
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    verticalCenter: parent.verticalCenter
+                    leftMargin: Kirigami.Units.largeSpacing
+                    rightMargin: Kirigami.Units.largeSpacing
+                }
+                visible: d.placeholder
+                text: qsTr("No rules")
+                font.italic: true
+                opacity: 0.7
+                elide: Text.ElideRight
             }
 
             RowLayout {
@@ -1260,6 +1356,7 @@ Kirigami.ScrollablePage {
                     leftMargin: Kirigami.Units.largeSpacing
                     rightMargin: Kirigami.Units.smallSpacing
                 }
+                visible: !d.placeholder
                 spacing: Kirigami.Units.largeSpacing
 
                 QQC2.Switch {
@@ -1267,7 +1364,7 @@ Kirigami.ScrollablePage {
                     focusPolicy: Qt.NoFocus
                     enabled: !page.readOnly
                     checked: d.ruleEnabled
-                    Accessible.name: qsTr("Rule enabled")
+                    Accessible.name: qsTr("Enable rule “%1”").arg(d.label)
                     QQC2.ToolTip.text: d.ruleEnabled ? qsTr("Enabled") : qsTr("Disabled")
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
@@ -1280,7 +1377,6 @@ Kirigami.ScrollablePage {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 0
-                    opacity: d.ruleEnabled ? 1 : 0.6
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -1302,14 +1398,21 @@ Kirigami.ScrollablePage {
                             text: d.description.length > 0 ? d.description : qsTr("No description")
                             font.weight: Font.DemiBold
                             font.italic: d.description.length === 0
-                            color: d.description.length > 0 ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
+                            opacity: d.description.length > 0 ? 1 : 0.7
                             elide: Text.ElideRight
+                        }
+                        // disabled rules stay readable: marked, not faded
+                        QQC2.Label {
+                            visible: !d.ruleEnabled
+                            text: qsTr("Disabled")
+                            font.italic: true
+                            opacity: 0.7
                         }
                     }
                     QQC2.Label {
                         Layout.fillWidth: true
                         text: d.expressions.length > 0 ? d.expressions : qsTr("Every packet")
-                        color: Kirigami.Theme.disabledTextColor
+                        opacity: 0.7
                         font.family: Kirigami.Theme.fixedWidthFont.family
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
                         elide: Text.ElideRight
@@ -1321,7 +1424,6 @@ Kirigami.ScrollablePage {
                     Layout.minimumWidth: Kirigami.Units.gridUnit * 9
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 9
                     spacing: Kirigami.Units.smallSpacing
-                    opacity: d.ruleEnabled ? 1 : 0.6
 
                     HoverHandler {
                         id: targetHover
@@ -1350,7 +1452,7 @@ Kirigami.ScrollablePage {
                             Layout.fillWidth: true
                             visible: d.targetParameters.length > 0
                             text: d.targetParameters
-                            color: Kirigami.Theme.disabledTextColor
+                            opacity: 0.7
                             font.family: Kirigami.Theme.fixedWidthFont.family
                             font.pointSize: Kirigami.Theme.smallFont.pointSize
                             elide: Text.ElideRight
@@ -1363,6 +1465,7 @@ Kirigami.ScrollablePage {
                     icon.name: "go-up"
                     text: qsTr("Move up")
                     display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: qsTr("Move “%1” up").arg(d.label)
                     enabled: !page.readOnly && !d.first
                     onClicked: page.move(d.row, -1)
                     QQC2.ToolTip.text: qsTr("Move up (Alt+Up)")
@@ -1374,6 +1477,7 @@ Kirigami.ScrollablePage {
                     icon.name: "go-down"
                     text: qsTr("Move down")
                     display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: qsTr("Move “%1” down").arg(d.label)
                     enabled: !page.readOnly && !d.last
                     onClicked: page.move(d.row, 1)
                     QQC2.ToolTip.text: qsTr("Move down (Alt+Down)")
@@ -1386,6 +1490,7 @@ Kirigami.ScrollablePage {
                     icon.name: "overflow-menu"
                     text: qsTr("Actions")
                     display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: qsTr("Actions for “%1”").arg(d.label)
                     onClicked: page.openMenu(d.index, menuButton, 0, menuButton.height)
                     QQC2.ToolTip.text: text
                     QQC2.ToolTip.visible: hovered
@@ -1416,15 +1521,20 @@ Kirigami.ScrollablePage {
             visible: list.count === 0
             // the server can't listen: daemons can't connect
             readonly property bool down: page.nodes.length === 0 && Api.serverError.length > 0
-            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low" : "view-filter"
+            readonly property bool searching: page.fw !== null && page.filterText.length > 0
+            icon.name: down ? "dialog-error" : page.nodes.length === 0 ? "network-disconnect" : page.fw === null ? "security-low"
+                : searching ? "edit-find" : "view-filter"
             text: down ? qsTr("Not listening for daemons") : page.nodes.length === 0 ? qsTr("No node connected")
                 : page.fw === null ? qsTr("No firewall configuration")
+                : searching ? qsTr("No matching rules")
                 : qsTr("No firewall rules")
             explanation: down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("The system firewall of nodes can be configured here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
                 : page.fw === null ? qsTr("This node did not send a system firewall configuration.")
+                : searching ? qsTr("No rule of this node matches “%1”.").arg(page.filterText)
                 : qsTr("Rules added to the system firewall chains appear here.")
             helpfulAction: down ? applicationWindow().serverSettingsAction
+                : searching ? clearSearchAction
                 : page.fw !== null && !page.readOnly ? newRuleAction : null
         }
     }
@@ -1481,7 +1591,8 @@ Kirigami.ScrollablePage {
         QQC2.Label {
             Layout.fillWidth: true
             text: box.policy.length === 0 ? box.missing : box.explanation
-            color: box.policy.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.disabledTextColor
+            color: box.policy.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            opacity: box.policy.length === 0 ? 1 : 0.7
             font: Kirigami.Theme.smallFont
             wrapMode: Text.Wrap
         }
@@ -1701,17 +1812,42 @@ Kirigami.ScrollablePage {
         visible: false
     }
 
+    readonly property Kirigami.Action clearSearchAction: Kirigami.Action {
+        text: qsTr("Clear Search")
+        icon.name: "edit-clear"
+        onTriggered: {
+            searchField.clear()
+            page.filterText = ""
+        }
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Find]
+        onActivated: searchField.forceActiveFocus()
+    }
+
     /// --selftest: "discard" (the editor's question about unsaved
-    /// changes), "delete" (deleting from the editor asks above it).
+    /// changes), "delete" (deleting from the editor asks above it),
+    /// "search" (rules matching "dport 22").
     function selftestStep(name) {
-        if (name === "discard") {
+        if (name === "search") {
+            searchField.text = "dport 22"
+            page.filterText = "dport 22"
+        } else if (name === "discard") {
             if (!ruleDialog.opened) {
                 page.newRule("")
             }
             ruleDialog.edited()
             ruleDialog.cancel()
-        } else if (name === "delete" && view.count > 0) {
-            page.edit(page.rowAt(0))
+        } else if (name === "delete") {
+            let i = 0
+            while (i < view.count && view.get(i).placeholder) {
+                i++
+            }
+            if (i >= view.count) {
+                return
+            }
+            page.edit(page.rowAt(i))
             if (ruleDialog.location !== null) {
                 ruleDialog.deleteRequested(ruleDialog.location, ruleDialog.uuid)
             }

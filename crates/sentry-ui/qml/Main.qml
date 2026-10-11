@@ -563,6 +563,7 @@ Kirigami.ApplicationWindow {
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
         { name: "FirewallPage-discard", run: () => root.pageStack.items[0].selftestStep("discard") },
         { name: "FirewallPage-delete", run: () => root.showPage("FirewallPage", { selftestCase: "delete" }) },
+        { name: "FirewallPage-search", run: () => root.showPage("FirewallPage", { selftestCase: "search" }) },
         { name: "AlertsPage-selection", run: () => root.showPage("AlertsPage", { selftest: true }) },
         { name: "AlertsPage-export", run: () => {
             const alerts = root.pageStack.items[0]

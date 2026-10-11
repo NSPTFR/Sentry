@@ -212,7 +212,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.preferredWidth: Kirigami.Units.gridUnit * 8
             text: qsTr("Matching packets are not tracked by conntrack.")
-            color: Kirigami.Theme.disabledTextColor
+            opacity: 0.7
             elide: Text.ElideRight
         }
 
