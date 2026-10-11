@@ -314,6 +314,10 @@ Kirigami.ApplicationWindow {
         topContent: ColumnLayout {
             spacing: Kirigami.Units.smallSpacing
             Layout.fillWidth: true
+            // The actions set the drawer's width, not the counters: else it
+            // grows with each digit, shifting the page (and near the minimum
+            // window width, flipping wideScreen in a binding loop).
+            Layout.preferredWidth: 0
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             visible: !drawer.collapsed
@@ -342,13 +346,30 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
             }
             QQC2.Button {
+                id: questionsButton
                 visible: (Api.status.pendingPrompts || 0) > 0
                 flat: true
-                icon.name: "question"
-                icon.color: Kirigami.Theme.neutralTextColor
                 text: qsTr("%n question(s) waiting", "", Api.status.pendingPrompts || 0)
                 font: Kirigami.Theme.smallFont
+                Layout.fillWidth: true
                 Layout.leftMargin: -leftPadding
+                // wraps rather than widening the drawer
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon {
+                        source: "question"
+                        isMask: true
+                        color: Kirigami.Theme.neutralTextColor
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    }
+                    QQC2.Label {
+                        text: questionsButton.text
+                        font: questionsButton.font
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                }
                 onClicked: root.raisePrompt()
                 QQC2.ToolTip.text: qsTr("Show the connection request")
                 QQC2.ToolTip.visible: hovered
@@ -360,7 +381,7 @@ Kirigami.ApplicationWindow {
                     .arg(Number(Api.status.dropped || 0).toLocaleString(Qt.locale(), "f", 0))
                 color: Kirigami.Theme.disabledTextColor
                 font: Kirigami.Theme.smallFont
-                elide: Text.ElideRight
+                wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
             Kirigami.Separator {
