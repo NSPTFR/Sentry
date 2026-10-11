@@ -89,10 +89,6 @@ Kirigami.Dialog {
         return []
     }
 
-    /// Callbacks may outlive the dialog (page closed while saving).
-    property var _life: ({ alive: true })
-    Component.onDestruction: _life.alive = false
-
     // ---- what a condition can match ----------------------------------------
 
     readonly property var networks: ["LAN", "MULTICAST", "127.0.0.0/8", "192.168.0.0/24", "192.168.1.0/24",
@@ -492,24 +488,22 @@ Kirigami.Dialog {
             args.oldName = root.origName
         }
         root.busy = true
-        const life = root._life
         const session = root._session
         const target = root.applyAll ? "" : root.node
         const editing = root.editing
-        // a failure is shown in the dialog (quiet: no notification as well)
+        // A failure is shown in the form while it is open on this rule;
+        // otherwise (closed, reopened, or destroyed: the callback is then
+        // skipped) Api.failed reports it.
         Api.request("rules.save", args, (ok, res) => {
-            if (!life.alive) {
-                return
-            }
             if (ok) {
-                applicationWindow().showPassiveNotification(editing
+                const w = applicationWindow()
+                w.showPassiveNotification(w.plainText(editing
                     ? qsTr("Rule “%1” saved").arg(b.rule.name)
-                    : qsTr("Rule “%1” created").arg(b.rule.name))
+                    : qsTr("Rule “%1” created").arg(b.rule.name)))
                 root.saved(target, b.rule.name)
             }
-            // the form may show another rule by now (closed and reopened)
-            if (session !== root._session) {
-                return
+            if (session !== root._session || !root.opened) {
+                return false
             }
             root.busy = false
             if (ok) {
@@ -519,7 +513,7 @@ Kirigami.Dialog {
                 root.ensureVisible(messageBox)
                 return true // shown in the form
             }
-        }, true)
+        }, root)
     }
 
     title: root.editing ? qsTr("Edit Rule") : qsTr("New Rule")
