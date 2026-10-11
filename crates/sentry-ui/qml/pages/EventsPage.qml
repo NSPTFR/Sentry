@@ -27,7 +27,8 @@ Kirigami.ScrollablePage {
     /// A node address, or "" for every node.
     property string nodeFilter: ""
     property int limit: 100
-    /// Older events loaded with "Show More" (reset when the query changes).
+    /// Older events loaded with "Show More" (reset when the query changes,
+    /// and by going back to the newest events).
     property int extraRows: 0
     readonly property int shownLimit: Math.min(page.maxRows, limit + extraRows)
     /// The most events the core returns at once.
@@ -69,11 +70,12 @@ Kirigami.ScrollablePage {
     property real anchorOffset: 0
 
     /// The list stops changing while the user reads it: paused, scrolled
-    /// away from the newest events, or a menu or dialog is open.
+    /// away from the newest events, a menu or dialog is open, or older
+    /// events were loaded ("Show More": not re-read on each event).
     readonly property bool browsing: restoring || !eventsView.atYBeginning || contextMenu.visible
         || columnsMenu.visible || detailsDialog.visible || ruleDialog.visible || clearDialog.visible
         || ruleEditor.visible || deleteDialog.visible || exportDialog.visible
-    readonly property bool frozen: paused || browsing || customSort
+    readonly property bool frozen: paused || browsing || customSort || extraRows > 0
     /// On screen: not refreshed while the window is hidden in the tray or
     /// minimized (like upstream).
     readonly property bool shown: {
@@ -289,6 +291,7 @@ Kirigami.ScrollablePage {
 
     function showNewest() {
         page.paused = false
+        page.extraRows = 0
         eventsView.positionViewAtBeginning()
         eventsModel.refresh()
     }
@@ -1308,7 +1311,7 @@ Kirigami.ScrollablePage {
         anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
         y: (page.header && page.header.visible ? page.header.height : 0) + (eventsView.headerItem ? eventsView.headerItem.height : 0)
             + Kirigami.Units.largeSpacing
-        visible: (page.paused || !eventsView.atYBeginning || page.customSort) && page.newEvents > 0
+        visible: (page.paused || !eventsView.atYBeginning || page.customSort || page.extraRows > 0) && page.newEvents > 0
         leftPadding: Kirigami.Units.largeSpacing * 2
         rightPadding: Kirigami.Units.largeSpacing * 2
         topPadding: Kirigami.Units.smallSpacing * 2
