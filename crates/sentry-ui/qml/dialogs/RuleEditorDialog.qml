@@ -457,6 +457,7 @@ Kirigami.Dialog {
             } else {
                 root.message = String(res)
                 root.ensureVisible(messageBox)
+                return true // shown in the form
             }
         })
     }

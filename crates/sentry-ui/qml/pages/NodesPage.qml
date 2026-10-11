@@ -155,7 +155,7 @@ Kirigami.ScrollablePage {
                     ? qsTr("%1: interception resumed").arg(page.nodeTitle(addr))
                     : qsTr("%1: interception paused, connections are no longer filtered").arg(page.nodeTitle(addr)))
             }
-        })
+        }, page)
     }
 
     // ---- node monitor -------------------------------------------------------

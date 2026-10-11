@@ -25,6 +25,9 @@ Kirigami.Dialog {
     property var onlineNodes: []
     property bool busy: false
     property string errorText: ""
+    /// Bumped when the form shows another configuration: replies to an
+    /// earlier Apply then leave the form alone.
+    property int generation: 0
 
     readonly property bool hasServer: dialog.config.Server !== null && typeof dialog.config.Server === "object"
     /// Current form values, by dotted JSON path.
@@ -134,6 +137,9 @@ Kirigami.Dialog {
     /// Loads the configuration of `addr` into the form, with the daemon's
     /// defaults for missing keys.
     function load(addr) {
+        // an Apply still running is for the previous configuration
+        dialog.generation++
+        dialog.busy = false
         let cfg = {}
         let logLevel = 1
         dialog.nodeName = ""
@@ -256,8 +262,22 @@ Kirigami.Dialog {
         dialog.errorText = ""
         let pending = targets.length
         const errors = []
+        const generation = dialog.generation
+        const name = dialog.nodeName || dialog.node
+        /// The form still shows this configuration (else, its errors go to
+        /// passive notifications).
+        const current = () => generation === dialog.generation
         const done = () => {
             if (--pending > 0) {
+                return
+            }
+            if (errors.length === 0) {
+                dialog.saved()
+                applicationWindow().showPassiveNotification(targets.length > 1
+                    ? qsTr("Configuration applied to %n node(s)", "", targets.length)
+                    : qsTr("Configuration applied to %1").arg(name))
+            }
+            if (!current()) {
                 return
             }
             dialog.busy = false
@@ -265,10 +285,6 @@ Kirigami.Dialog {
                 dialog.errorText = errors.join("\n")
                 return
             }
-            dialog.saved()
-            applicationWindow().showPassiveNotification(targets.length > 1
-                ? qsTr("Configuration applied to %n node(s)", "", targets.length)
-                : qsTr("Configuration applied to %1").arg(dialog.nodeName || dialog.node))
             dialog.close()
         }
         targets.forEach((addr, i) => {
@@ -282,7 +298,8 @@ Kirigami.Dialog {
                     errors.push(String(result))
                 }
                 done()
-            })
+                return current() // errors shown in the form
+            }, dialog)
         })
     }
 

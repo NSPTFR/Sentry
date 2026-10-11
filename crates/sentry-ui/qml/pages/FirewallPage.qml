@@ -617,6 +617,8 @@ Kirigami.ScrollablePage {
             if (done) {
                 done(ok, res)
             }
+            // shown on the page: no passive notification too
+            return !ok && node === page.node
         })
     }
 
@@ -857,6 +859,7 @@ Kirigami.ScrollablePage {
                 page.notify(enable ? qsTr("Firewall enabled") : qsTr("Firewall disabled"))
             } else {
                 page.showError(String(res), page.fw)
+                return true
             }
         })
     }

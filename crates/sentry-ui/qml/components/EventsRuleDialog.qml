@@ -93,7 +93,7 @@ Kirigami.Dialog {
                 applicationWindow().showPassiveNotification(qsTr("Rule “%1” created").arg(rule.name))
                 dialog.close()
             }
-        })
+        }, dialog)
     }
 
     /// The uid, with the user name for local nodes: uids belong to the

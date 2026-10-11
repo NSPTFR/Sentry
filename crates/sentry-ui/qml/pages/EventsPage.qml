@@ -229,7 +229,7 @@ Kirigami.ScrollablePage {
                     ? qsTr("Interception resumed: connections are filtered again")
                     : qsTr("Interception paused: connections are no longer filtered"))
             }
-        })
+        }, page)
     }
 
     function showDetails(row) {

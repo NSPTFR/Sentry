@@ -32,7 +32,12 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 
 `Api.call(method, args)` returns the result, or `undefined` after emitting
 `Api.failed(message)`. Commands that talk to daemons complete later:
-`Api.request(method, args, (ok, resultOrError) => ...)` works for both kinds.
+`Api.request(method, args, (ok, resultOrError) => ..., owner)` works for both
+kinds. A failure is also reported by `Api.failed` (Main shows it as a passive
+notification) unless the callback returns `true` because it shows the error
+itself. With `owner` (the page or dialog the callback works on) the
+callback is not called once the owner is destroyed (replies can take up to
+10 s); a callback that throws is logged and doesn't stop event delivery.
 `Api.query(source, params)` returns the rows of a memory source (`nodes`,
 `rules`, `firewall`) at once; database sources are never read on the GUI
 thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.

@@ -19,7 +19,15 @@ QtObject {
     /// Why the server can't listen ("" while listening or restarting).
     readonly property string serverError: listening ? "" : (status.error || "")
 
+    /// Callbacks of commands waiting for daemons: token -> {cb, guard}.
     property var _pending: ({})
+    /// Watches a callback's owner: `owner` turns null once it is destroyed
+    /// (a reference kept in a JS object would not).
+    readonly property Component _guard: Component {
+        QtObject {
+            property QtObject owner
+        }
+    }
 
     /// Runs a command synchronously. Returns the result, or undefined on
     /// error (and emits failed). For daemon round-trips use request().
@@ -37,17 +45,34 @@ QtObject {
 
     /// Runs a command and calls onDone(ok, resultOrError) when it completes,
     /// including commands that wait for daemons' replies.
-    function request(method, args, onDone) {
+    /// - A failure is reported by `failed` (a passive notification) unless
+    ///   onDone returns true: it shows the error itself.
+    /// - With `owner` (the page or dialog the callback works on), onDone is
+    ///   not called once the owner is destroyed (replies can take up to 10 s).
+    function request(method, args, onDone, owner) {
         const r = JSON.parse(Backend.call(method, JSON.stringify(args || {})))
+        const entry = { cb: onDone || null, guard: onDone && owner ? api._guard.createObject(api, { owner: owner }) : null }
         if (r.pending !== undefined) {
-            api._pending[r.pending] = onDone || null
+            api._pending[r.pending] = entry
             return
         }
-        if (!r.ok) {
-            api.failed(r.error)
+        api._complete(entry, r.ok, r.ok ? r.result : r.error)
+    }
+
+    function _complete(entry, ok, value) {
+        let handled = false
+        if (entry && entry.cb && (!entry.guard || entry.guard.owner !== null)) {
+            try {
+                handled = entry.cb(ok, value) === true
+            } catch (e) {
+                console.warn("Api.request callback failed:", e)
+            }
         }
-        if (onDone) {
-            onDone(r.ok, r.ok ? r.result : r.error)
+        if (entry && entry.guard) {
+            entry.guard.destroy()
+        }
+        if (!ok && !handled) {
+            api.failed(String(value))
         }
     }
 
@@ -68,14 +93,9 @@ QtObject {
         function onBusEvent(topic, payload) {
             const p = payload && payload.length ? JSON.parse(payload) : null
             if (topic === "result" && p) {
-                const cb = api._pending[p.token]
+                const entry = api._pending[p.token]
                 delete api._pending[p.token]
-                if (!p.ok) {
-                    api.failed(p.error)
-                }
-                if (cb) {
-                    cb(p.ok, p.ok ? p.result : p.error)
-                }
+                api._complete(entry, p.ok, p.ok ? p.result : p.error)
             }
             api.event(topic, p)
         }
