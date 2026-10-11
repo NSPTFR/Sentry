@@ -12,7 +12,7 @@ QtObject {
             n /= 1024
             i++
         }
-        return (i === 0 ? n : n.toFixed(1)) + " " + units[i]
+        return n.toLocaleString(Qt.locale(), "f", i === 0 ? 0 : 1) + " " + units[i]
     }
 
     function duration(secs) {

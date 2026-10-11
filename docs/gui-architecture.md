@@ -9,7 +9,7 @@ daemons connect to it.
 crates/sentry-ui-core   Rust, no Qt: gRPC server, node state, prompts, rules,
                         SQLite storage, settings. Unit and integration tested.
 crates/sentry-ui        the app: cxx-qt bridge (Backend, SentryListModel),
-                        cpp/app.cpp (QApplication, style), QML pages and dialogs.
+                        cpp/app.cpp (QApplication, style, plurals), QML pages and dialogs.
 ```
 
 ## Building and running

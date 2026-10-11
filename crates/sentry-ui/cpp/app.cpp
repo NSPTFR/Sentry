@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QIcon>
 #include <QStandardPaths>
+#include <QTranslator>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -31,6 +32,31 @@ static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const 
         s_previousHandler(type, ctx, msg);
     }
 }
+
+// English plurals of "%n item(s)" strings (qsTr with a count): without a
+// translator Qt shows them as written ("1 node(s) connected"). It is
+// installed first, so a catalogue for the user's language takes precedence.
+class PluralTranslator : public QTranslator
+{
+public:
+    bool isEmpty() const override
+    {
+        return false;
+    }
+
+    QString translate(const char *context, const char *sourceText, const char *disambiguation,
+                      int n) const override
+    {
+        Q_UNUSED(context)
+        Q_UNUSED(disambiguation)
+        if (n < 0 || !sourceText || !strstr(sourceText, "(s)")) {
+            return QString();
+        }
+        QString text = QString::fromUtf8(sourceText);
+        text.replace(QStringLiteral("(s)"), n == 1 ? QString() : QStringLiteral("s"));
+        return text;
+    }
+};
 
 // Whether a QML module (e.g. "org/kde/desktop") is in the engine's import path.
 static bool hasImport(const QQmlEngine &engine, const QString &dir)
@@ -76,6 +102,8 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.nsptfr.sentry-ui"),
                                                  QIcon::fromTheme(QStringLiteral("security-high"))));
     QApplication::setQuitOnLastWindowClosed(false);
+    PluralTranslator plurals;
+    QCoreApplication::installTranslator(&plurals);
 
     QQmlApplicationEngine engine;
     // Follow Plasma's look when its style (qqc2-desktop-style) is installed;

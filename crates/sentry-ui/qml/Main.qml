@@ -247,7 +247,9 @@ Kirigami.ApplicationWindow {
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
             QQC2.Label {
-                text: qsTr("%1 connections · %2 dropped").arg(Api.status.connections || 0).arg(Api.status.dropped || 0)
+                text: qsTr("%1 connections · %2 dropped")
+                    .arg(Number(Api.status.connections || 0).toLocaleString(Qt.locale(), "f", 0))
+                    .arg(Number(Api.status.dropped || 0).toLocaleString(Qt.locale(), "f", 0))
                 color: Kirigami.Theme.disabledTextColor
                 font: Kirigami.Theme.smallFont
                 elide: Text.ElideRight
