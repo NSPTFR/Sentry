@@ -72,6 +72,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
 | `events.clear` / `alerts.clear` | | |
 | `alerts.delete` | `{ids: []}` | |
+| `alerts.export` | `{path, ids?}` | async; `{exported, path}`. Writes the alerts with these ids (every stored one without `ids`), newest first, to `path` (absolute) as CSV: a `time,node,type,priority,source,text` header, upstream's names (`ERROR`, `HIGH`, `KERNEL EVENT`, ...) and the text without the `node:` header of remote nodes. A new file is created 0600 |
 
 ### Rules (JSON)
 
@@ -99,7 +100,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | --- | --- | --- |
 | `events` | `node, action, text, column, value, limit, offset` | `id, time, unixnano, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd` (newest first) |
 | `hosts`, `apps`, `addresses`, `ports`, `users`, `protocols`, `rules-hits` | `node, action, text, limit` | `what, hits, last, allowed, denied` (most hit first) |
-| `alerts` | `text, limit` | `id, time, node, type, action, priority, what, body` |
+| `alerts` | `text, type, limit` | `id, time, node, type, action, priority, what, body` (newest first; `text` matches the body or the node, `type` is 0 error, 1 warning, 2 information) |
 | `nodes` | | `addr, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
 | `rules` | `node, text` | rule fields + `node, summary` |
 | `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` |
@@ -197,6 +198,10 @@ expects a certificate valid for `localhost`). `maxMessageMiB` (4, 8, 16 or
 keepalive pings idle daemons every 5 s and drops them after 20 s without an
 answer. The events database file is created 0600, in directories created
 0700.
+
+`db.maxDays` and `db.maxRows` are applied every minute. Both also limit the
+alerts, and at most 10,000 alerts are kept (`db::MAX_ALERTS`) even without
+a size limit: daemons can send many (kernel events, task errors).
 
 ## Desktop integration (`src/integration.rs`)
 

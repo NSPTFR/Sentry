@@ -1080,7 +1080,8 @@ Kirigami.Page {
                         }
                     }
                     Hint {
-                        text: qsTr("Checked every minute. The age limit also applies to alerts.")
+                        text: qsTr("Checked every minute. The limits also apply to alerts, and at most %1 alerts are kept.")
+                            .arg(Number(10000).toLocaleString(Qt.locale(), "f", 0))
                     }
 
                     Kirigami.Separator {

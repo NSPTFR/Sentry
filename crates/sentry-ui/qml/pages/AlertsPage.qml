@@ -106,14 +106,14 @@ Kirigami.ScrollablePage {
         }
     }
 
-    onTypeFilterChanged: sync()
-
     // ---- data -----------------------------------------------------------------------
 
     SentryListModel {
         id: alertsModel
         source: "alerts"
-        params: JSON.stringify({ text: page.searchText, limit: page.limit })
+        // the type is filtered by the database, before the limit
+        params: JSON.stringify({ text: page.searchText, limit: page.limit,
+                                 type: page.typeFilter >= 0 ? page.typeFilter : undefined })
     }
 
     Connections {
@@ -194,7 +194,7 @@ Kirigami.ScrollablePage {
     }
 
     function sync() {
-        const rows = page.rowsOf(alertsModel).filter(r => page.typeFilter < 0 || Number(r.type) === page.typeFilter)
+        const rows = page.rowsOf(alertsModel)
         const names = {}
         for (const n of Api.query("nodes")) {
             names[n.addr] = n.name || ""

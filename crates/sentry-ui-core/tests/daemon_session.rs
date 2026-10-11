@@ -1307,3 +1307,66 @@ async fn database_queries_run_as_jobs() {
     assert!(core.call("query", json!({})).is_err());
     core.stop();
 }
+
+/// Alerts: the type is filtered by the database (before the limit), and
+/// `alerts.export` writes them as CSV to a private file, in a job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alerts_filter_and_export() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("al.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let (mut client, _tx, _stream) = local_daemon(sock).await;
+    for (t, text) in [(0, "eBPF, not loaded"), (2, "info 1"), (2, "info 2")] {
+        client
+            .post_alert(pb::Alert {
+                r#type: t,
+                action: pb::alert::Action::SaveToDb as i32,
+                data: Some(pb::alert::Data::Text(text.into())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let errors = core.query("alerts", &json!({"type": 0, "limit": 1})).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["body"], "eBPF, not loaded");
+    assert_eq!(core.query("alerts", &json!({"type": 2})).unwrap().len(), 2);
+    assert_eq!(core.query("alerts", &json!({})).unwrap().len(), 3);
+
+    let mut rx = core.bus.subscribe();
+    let path = dir.path().join("alerts.csv");
+    let export = |args: Value| core.call("alerts.export", args);
+    let r = export(json!({"path": path, "ids": [errors[0]["id"]]})).unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
+    assert_eq!(res["result"]["exported"], 1, "{res}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "time,node,type,priority,source,text\n{},unix:/local,ERROR,LOW,GENERIC,\"eBPF, not loaded\"\n",
+            errors[0]["time"].as_str().unwrap()
+        )
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    // Without ids: every stored alert, newest first (the file is replaced).
+    let r = export(json!({"path": path})).unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["result"]["exported"], 3, "{res}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 4);
+    assert!(
+        text.lines().nth(1).unwrap().ends_with(",INFO,LOW,GENERIC,info 2"),
+        "{text}"
+    );
+    // Errors: a relative path at once, a directory in the job.
+    assert!(export(json!({"path": "alerts.csv"})).is_err());
+    assert!(export(json!({"path": path, "ids": "x"})).is_err());
+    let r = export(json!({"path": dir.path()})).unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["ok"], false, "{res}");
+    assert!(res["error"].as_str().unwrap().contains("unable to write"), "{res}");
+    core.stop();
+}

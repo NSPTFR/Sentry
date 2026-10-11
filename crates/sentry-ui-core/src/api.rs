@@ -77,6 +77,31 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// `alerts.export`: writes the alerts (every stored one without `ids`) to
+/// `path` as CSV, mode 0600 when the file is created.
+fn export_alerts(db: &Db, path: &std::path::Path, ids: Option<&[i64]>) -> Result<Value, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let rows = match ids {
+        Some(ids) => db.alerts_by_id(ids),
+        None => db.alerts(&Filter {
+            limit: Some(100_000),
+            ..Default::default()
+        }),
+    }
+    .map_err(err)?;
+    let fail = |e: std::io::Error| format!("unable to write {}: {e}", path.display());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(fail)?;
+    f.write_all(db::alerts_csv(&rows).as_bytes()).map_err(fail)?;
+    Ok(json!({"exported": rows.len(), "path": path}))
+}
+
 impl Core {
     /// Creates the core; `start()` launches the gRPC server.
     pub fn new(settings: Settings, settings_path: PathBuf, rt: tokio::runtime::Handle) -> anyhow::Result<Arc<Core>> {
@@ -1017,6 +1042,24 @@ impl Core {
                 self.db().delete_alerts(&ids).map_err(err)?;
                 self.bus.publish(bus::TOPIC_ALERTS, Value::Null);
                 Ok(Value::Null)
+            }
+            "alerts.export" => {
+                // {path, ids?}: the alerts with these ids (every stored one
+                // without), as CSV, in a file readable by this user only.
+                let path = PathBuf::from(arg_str(&args, "path")?);
+                if !path.is_absolute() {
+                    return Err("the export file path must be absolute".into());
+                }
+                let ids: Option<Vec<i64>> = match args.get("ids") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(err)?),
+                };
+                let db = self.db();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || export_alerts(&db, &path, ids.as_deref()))
+                        .await
+                        .map_err(err)?
+                }))
             }
             "events.clear" => self
                 .db()

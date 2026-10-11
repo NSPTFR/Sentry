@@ -71,7 +71,13 @@ pub struct Filter {
     pub value: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Alerts of this type only (Alert.Type: 0 error, 1 warning, 2 info).
+    #[serde(rename = "type")]
+    pub alert_type: Option<i64>,
 }
+
+/// Alerts kept at most, whatever the size limit of the events.
+pub const MAX_ALERTS: u64 = 10_000;
 
 fn row_to_json(row: &rusqlite::Row<'_>, cols: &[String]) -> rusqlite::Result<Value> {
     let mut m = Map::new();
@@ -285,18 +291,48 @@ impl Db {
         self.select(&sql, &args)
     }
 
+    /// Latest alerts, newest first, matching the text (body or node) and
+    /// the type.
     pub fn alerts(&self, f: &Filter) -> anyhow::Result<Vec<Value>> {
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        let mut w = String::new();
+        let mut conds: Vec<String> = Vec::new();
         if let Some(t) = f.text.as_ref().filter(|t| !t.is_empty()) {
             args.push(Box::new(format!("%{t}%")));
-            w = "WHERE body LIKE ?1 OR node LIKE ?1".into();
+            conds.push(format!("(body LIKE ?{0} OR node LIKE ?{0})", args.len()));
         }
+        if let Some(t) = f.alert_type {
+            args.push(Box::new(t));
+            conds.push(format!("type = ?{}", args.len()));
+        }
+        let w = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
         let sql = format!(
             "SELECT id, time, node, type, action, priority, what, body FROM alerts {w} ORDER BY id DESC LIMIT {}",
             f.limit.unwrap_or(500).clamp(1, 100_000)
         );
         self.select(&sql, &args)
+    }
+
+    /// The alerts with these ids, newest first.
+    pub fn alerts_by_id(&self, ids: &[i64]) -> anyhow::Result<Vec<Value>> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = Vec::new();
+        // In chunks: SQLite limits the number of parameters.
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let args: Vec<Box<dyn ToSql>> = chunk.iter().map(|id| Box::new(*id) as Box<dyn ToSql>).collect();
+            rows.extend(self.select(
+                &format!("SELECT id, time, node, type, action, priority, what, body FROM alerts WHERE id IN ({marks})"),
+                &args,
+            )?);
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r["id"].as_i64().unwrap_or(0)));
+        Ok(rows)
     }
 
     pub fn delete_alerts(&self, ids: &[i64]) -> anyhow::Result<()> {
@@ -324,7 +360,9 @@ impl Db {
     }
 
     /// Deletes rows older than `max_days` (0 = keep) and keeps at most
-    /// `max_rows` connections (0 = unlimited).
+    /// `max_rows` connections (0 = unlimited). Alerts are limited too: at
+    /// most `max_rows`, and never more than `MAX_ALERTS` (daemons can send
+    /// many, e.g. kernel events).
     pub fn purge(&self, max_days: u32, max_rows: u64) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
         let mut n = 0;
@@ -340,8 +378,58 @@ impl Db {
                 [max_rows as i64],
             )?;
         }
+        let max_alerts = if max_rows > 0 {
+            max_rows.min(MAX_ALERTS)
+        } else {
+            MAX_ALERTS
+        };
+        n += conn.execute(
+            "DELETE FROM alerts WHERE id <= (SELECT id FROM alerts ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            [max_alerts as i64],
+        )?;
         Ok(n)
     }
+}
+
+/// Alerts as CSV (RFC 4180, "\n" line ends): a header, then one line per
+/// alert with upstream's names of the type, priority and source. The text
+/// is the body without the "node: <addr>" header added for remote nodes.
+pub fn alerts_csv(rows: &[Value]) -> String {
+    fn field(s: &str) -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    }
+    let num = |r: &Value, k: &str| r[k].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(-1);
+    let name = |n: Option<&str>| n.unwrap_or("").replace('_', " ");
+    let mut out = String::from("time,node,type,priority,source,text\n");
+    for r in rows {
+        let node = r["node"].as_str().unwrap_or("");
+        let body = r["body"].as_str().unwrap_or("");
+        let header = format!("node: {node}\n\n");
+        let text = body.strip_prefix(header.as_str()).unwrap_or(body);
+        let line = [
+            r["time"].as_str().unwrap_or("").to_string(),
+            node.to_string(),
+            name(pb::alert::Type::try_from(num(r, "type")).ok().map(|t| t.as_str_name())),
+            name(
+                pb::alert::Priority::try_from(num(r, "priority"))
+                    .ok()
+                    .map(|p| p.as_str_name()),
+            ),
+            name(pb::alert::What::try_from(num(r, "what")).ok().map(|w| w.as_str_name())),
+            text.to_string(),
+        ]
+        .iter()
+        .map(|f| field(f))
+        .collect::<Vec<_>>()
+        .join(",");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -496,5 +584,104 @@ mod tests {
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
         Db::open(old.to_str().unwrap()).unwrap();
         assert_eq!(mode(&old), 0o600);
+    }
+
+    fn alert(db: &Db, node: &str, atype: i32, body: &str) {
+        let a = pb::Alert {
+            r#type: atype,
+            priority: 2,
+            what: pb::alert::What::KernelEvent as i32,
+            ..Default::default()
+        };
+        db.insert_alert(node, &a, body).unwrap();
+    }
+
+    #[test]
+    fn alerts_are_limited() {
+        let db = Db::open("").unwrap();
+        for i in 0..30 {
+            alert(&db, "n", 2, &format!("a{i}"));
+        }
+        // The size limit of the events applies to alerts too.
+        db.purge(0, 20).unwrap();
+        assert_eq!(db.count("alerts"), 20);
+        let kept = db.alerts(&Filter::default()).unwrap();
+        assert_eq!(kept[0]["body"], "a29");
+        assert_eq!(kept[19]["body"], "a10");
+        // Without a size limit, at most MAX_ALERTS are kept.
+        {
+            let mut conn = db.conn.lock();
+            let tx = conn.transaction().unwrap();
+            for _ in 0..MAX_ALERTS {
+                tx.execute(
+                    "INSERT INTO alerts (time, unixnano, node, type, action, priority, what, body) \
+                     VALUES ('', 0, 'n', 2, 2, 0, 0, 'flood')",
+                    [],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        alert(&db, "n", 0, "last");
+        db.purge(0, 0).unwrap();
+        assert_eq!(db.count("alerts") as u64, MAX_ALERTS);
+        assert_eq!(db.alerts(&Filter::default()).unwrap()[0]["body"], "last");
+        // A size limit above MAX_ALERTS doesn't raise it.
+        alert(&db, "n", 0, "more");
+        db.purge(0, MAX_ALERTS * 5).unwrap();
+        assert_eq!(db.count("alerts") as u64, MAX_ALERTS);
+    }
+
+    #[test]
+    fn alerts_by_type() {
+        let db = Db::open("").unwrap();
+        alert(&db, "n", 0, "old error");
+        for i in 0..5 {
+            alert(&db, "n", 2, &format!("info {i}"));
+        }
+        alert(&db, "n", 1, "warning about the error");
+        // The type is filtered before the limit: older errors are found.
+        let only = |t: Option<i64>, text: &str| {
+            db.alerts(&serde_json::from_value(json!({"type": t, "text": text, "limit": 3})).unwrap())
+                .unwrap()
+                .iter()
+                .map(|r| r["body"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(only(Some(0), ""), ["old error"]);
+        assert_eq!(only(Some(1), ""), ["warning about the error"]);
+        assert_eq!(only(None, ""), ["warning about the error", "info 4", "info 3"]);
+        assert_eq!(only(None, "error"), ["warning about the error", "old error"]);
+        assert_eq!(only(Some(0), "warning"), Vec::<String>::new());
+        // Text matches the node too.
+        assert_eq!(only(Some(2), "n").len(), 3);
+    }
+
+    #[test]
+    fn alerts_export_as_csv() {
+        let db = Db::open("").unwrap();
+        alert(&db, "unix:/local", 0, "eBPF: \"probe\" failed, using proc");
+        alert(&db, "ipv4:10.0.0.5", 1, "node: ipv4:10.0.0.5\n\nline 1\nline 2");
+        alert(&db, "unix:/local", 2, "plain");
+        let ids: Vec<i64> = db
+            .alerts(&Filter::default())
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let rows = db.alerts_by_id(&[ids[2], ids[1], 9999]).unwrap();
+        assert_eq!(rows.len(), 2);
+        let csv = alerts_csv(&rows);
+        let time = rows[0]["time"].as_str().unwrap();
+        assert_eq!(
+            csv,
+            format!(
+                "time,node,type,priority,source,text\n\
+                 {time},ipv4:10.0.0.5,WARNING,HIGH,KERNEL EVENT,\"line 1\nline 2\"\n\
+                 {time},unix:/local,ERROR,HIGH,KERNEL EVENT,\"eBPF: \"\"probe\"\" failed, using proc\"\n"
+            )
+        );
+        let many: Vec<i64> = (0..1200).chain(ids.iter().copied()).collect();
+        assert_eq!(db.alerts_by_id(&many).unwrap().len(), 3);
     }
 }
