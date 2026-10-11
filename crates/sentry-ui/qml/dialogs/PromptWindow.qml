@@ -406,8 +406,10 @@ QQC2.ApplicationWindow {
                 if (ok) {
                     next()
                 } else {
+                    // Shown in the prompt: not reported again by Api.failed.
                     checksumError = String(res)
                     checksumState = "error"
+                    return true
                 }
             })
         }
