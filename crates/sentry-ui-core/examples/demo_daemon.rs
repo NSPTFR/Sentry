@@ -4,7 +4,8 @@
 //!
 //! It subscribes with the stock configuration, rules and firewall, pings
 //! realistic connection events every second, asks a question (AskRule)
-//! periodically, acknowledges notifications and streams task results.
+//! periodically, posts alerts, acknowledges notifications and streams task
+//! results.
 
 use sentry_proto::protocol as pb;
 use sentry_proto::protocol::ui_client::UiClient;
@@ -106,6 +107,18 @@ fn conn(i: usize) -> pb::Connection {
     }
 }
 
+/// An alert the GUI stores (without a desktop notification).
+fn alert(t: pb::alert::Type, p: pb::alert::Priority, w: pb::alert::What, text: &str) -> pb::Alert {
+    pb::Alert {
+        r#type: t as i32,
+        action: pb::alert::Action::SaveToDb as i32,
+        priority: p as i32,
+        what: w as i32,
+        data: Some(pb::alert::Data::Text(text.into())),
+        ..Default::default()
+    }
+}
+
 async fn connect(addr: &str) -> anyhow::Result<UiClient<Channel>> {
     let ch = if let Some(path) = addr.strip_prefix("unix://").or_else(|| addr.strip_prefix("unix:")) {
         let path = path.to_string();
@@ -193,6 +206,28 @@ async fn main() -> anyhow::Result<()> {
             continue;
         }
         eprintln!("demo-daemon: connected to {addr}");
+        for (t, p, w, text) in [
+            (
+                pb::alert::Type::Error,
+                pb::alert::Priority::High,
+                pb::alert::What::Firewall,
+                "Error while adding the interception rules: table inet mangle not found",
+            ),
+            (
+                pb::alert::Type::Warning,
+                pb::alert::Priority::Medium,
+                pb::alert::What::ProcMonitor,
+                "eBPF process monitor not available, using /proc instead.\nCheck that the kernel has CONFIG_BPF_EVENTS.",
+            ),
+            (
+                pb::alert::Type::Info,
+                pb::alert::Priority::Low,
+                pb::alert::What::Generic,
+                "Daemon started with the default configuration",
+            ),
+        ] {
+            let _ = client.post_alert(alert(t, p, w, text)).await;
+        }
         let (tx, rx) = mpsc::channel(64);
         tx.send(pb::NotificationReply::default()).await?;
         let mut stream = client.notifications(ReceiverStream::new(rx)).await?.into_inner();
@@ -282,6 +317,15 @@ async fn main() -> anyhow::Result<()> {
                 .is_err()
             {
                 break;
+            }
+            if i.is_multiple_of(5) {
+                let a = alert(
+                    pb::alert::Type::Info,
+                    pb::alert::Priority::Low,
+                    pb::alert::What::KernelEvent,
+                    &format!("bind 0.0.0.0:{} by /usr/sbin/cupsd", 600 + i),
+                );
+                let _ = client.post_alert(a).await;
             }
             if ask_every > 0 && (i as u64).is_multiple_of(ask_every) {
                 let mut c2 = client.clone();

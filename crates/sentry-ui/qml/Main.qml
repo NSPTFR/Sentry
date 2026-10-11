@@ -379,7 +379,7 @@ Kirigami.ApplicationWindow {
                 text: qsTr("%1 connections · %2 dropped")
                     .arg(Number(Api.status.connections || 0).toLocaleString(Qt.locale(), "f", 0))
                     .arg(Number(Api.status.dropped || 0).toLocaleString(Qt.locale(), "f", 0))
-                color: Kirigami.Theme.disabledTextColor
+                opacity: 0.7
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -561,6 +561,7 @@ Kirigami.ApplicationWindow {
         { name: "RulesPage-dialogs", run: () => root.showPage("RulesPage", { selftest: true }) },
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
+        { name: "AlertsPage-selection", run: () => root.showPage("AlertsPage", { selftest: true }) },
         { name: "SettingsPage-server", run: () => root.showServerSettings() },
         { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) },
         { name: "SettingsPage-behavior-notray", run: () => {

@@ -846,7 +846,7 @@ Kirigami.Page {
                         QQC2.Label {
                             visible: Api.listening && page.restartingOn.length === 0
                             text: qsTr("· %n node(s)", "", Api.onlineNodes)
-                            color: Kirigami.Theme.disabledTextColor
+                            opacity: 0.7
                         }
                         Item {
                             Layout.fillWidth: true
@@ -1221,7 +1221,8 @@ Kirigami.Page {
         Layout.fillWidth: true
         Layout.maximumWidth: page.fieldWidth
         font: Kirigami.Theme.smallFont
-        color: Kirigami.Theme.disabledTextColor
+        // secondary text (disabledTextColor is for disabled controls)
+        opacity: 0.7
         wrapMode: Text.Wrap
     }
 

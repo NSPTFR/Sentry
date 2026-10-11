@@ -19,10 +19,12 @@ Kirigami.ScrollablePage {
     /// Most recent alerts loaded.
     readonly property int limit: 1000
 
-    /// Selected alerts by id, and the anchor of Shift+click ranges.
+    /// Selected alerts by id. The current row and the anchor of Shift
+    /// ranges are kept by id too: new alerts move rows down.
     property var selection: ({})
     readonly property int selectionCount: Object.keys(selection).length
-    property int anchorIndex: -1
+    property string currentKey: ""
+    property string anchorKey: ""
     /// id -> alert row.
     property var _rows: ({})
     /// addr -> node name, for labels.
@@ -80,7 +82,7 @@ Kirigami.ScrollablePage {
                     : alertsModel.count >= page.limit
                         ? qsTr("Latest %n alert(s)", "", view.count)
                         : qsTr("%n alert(s)", "", view.count)
-                color: Kirigami.Theme.disabledTextColor
+                opacity: 0.7
                 rightPadding: Kirigami.Units.largeSpacing
             }
 
@@ -193,6 +195,26 @@ Kirigami.ScrollablePage {
         return rows
     }
 
+    /// The row of the list for this model row.
+    function itemOf(r) {
+        const lines = page.bodyText(r).split("\n").map(l => l.trim()).filter(l => l.length > 0)
+        return {
+            key: String(r.id),
+            time: r.time || "",
+            node: r.node || "",
+            type: Number(r.type) || 0,
+            priority: Number(r.priority) || 0,
+            what: Number(r.what) || 0,
+            headline: lines.length > 0 ? lines[0] : page.whatOf(Number(r.what) || 0).text,
+            more: lines.slice(1).join("  "),
+            sig: JSON.stringify(r)
+        }
+    }
+
+    /// Merges the model's rows into the list by id: alerts that are gone
+    /// are removed, new ones inserted where they belong (usually at the
+    /// top) and changed ones updated. The list then keeps the rows a
+    /// reader looks at in place, and the current row stays on its alert.
     function sync() {
         const rows = page.rowsOf(alertsModel)
         const names = {}
@@ -202,32 +224,36 @@ Kirigami.ScrollablePage {
         page._nodeNames = names
         const map = {}
         const nodes = {}
-        for (let i = 0; i < rows.length; i++) {
-            const r = rows[i]
-            const lines = page.bodyText(r).split("\n").map(l => l.trim()).filter(l => l.length > 0)
-            const item = {
-                key: String(r.id),
-                time: r.time || "",
-                node: r.node || "",
-                type: Number(r.type) || 0,
-                priority: Number(r.priority) || 0,
-                what: Number(r.what) || 0,
-                headline: lines.length > 0 ? lines[0] : page.whatOf(Number(r.what) || 0).text,
-                more: lines.slice(1).join("  "),
-                sig: JSON.stringify(r)
-            }
+        const items = rows.map(r => {
+            const item = page.itemOf(r)
             map[item.key] = r
             nodes[item.node] = true
-            if (i < view.count) {
-                if (view.get(i).sig !== item.sig) {
-                    view.set(i, item)
-                }
-            } else {
-                view.append(item)
+            return item
+        })
+        for (let i = view.count - 1; i >= 0; i--) {
+            if (map[view.get(i).key] === undefined) {
+                view.remove(i)
             }
         }
-        if (view.count > rows.length) {
-            view.remove(rows.length, view.count - rows.length)
+        // Both are newest first: what is left of the list comes in the
+        // same order in `items`.
+        let j = 0
+        for (const item of items) {
+            if (j < view.count && view.get(j).key === item.key) {
+                if (view.get(j).sig !== item.sig) {
+                    view.set(j, item)
+                }
+            } else if (j === view.count) {
+                view.append(item)
+            } else {
+                view.insert(j, item)
+            }
+            j++
+        }
+        if (view.count !== items.length) {
+            // not in the same order after all
+            view.clear()
+            view.append(items)
         }
         page._rows = map
         const nodeList = Object.keys(nodes)
@@ -236,12 +262,42 @@ Kirigami.ScrollablePage {
         if (kept.length !== page.selectionCount) {
             page.setSelection(kept)
         }
-        if (list.currentIndex >= view.count) {
-            list.currentIndex = view.count - 1
+        const current = page.indexOfKey(page.currentKey)
+        if (current >= 0) {
+            list.currentIndex = current
+        } else if (page.currentKey.length > 0) {
+            // its alert is gone: the row now there
+            page.setCurrent(Math.min(list.currentIndex, view.count - 1))
         }
         if (details.opened && !map[String(details.row.id)]) {
             details.close()
         }
+        if (page.selftest && page.selectionCount === 0 && view.count > 1) {
+            // shows the selected rows' colors
+            page.selectOnly(0)
+            page.selectRange(0, Math.min(2, view.count - 1))
+        }
+    }
+
+    /// The index of the alert with this key in the list, or -1.
+    function indexOfKey(key) {
+        if (key.length > 0) {
+            for (let i = 0; i < view.count; i++) {
+                if (view.get(i).key === key) {
+                    return i
+                }
+            }
+        }
+        return -1
+    }
+
+    function keyAt(i) {
+        return i >= 0 && i < view.count ? view.get(i).key : ""
+    }
+
+    function setCurrent(i) {
+        list.currentIndex = i
+        page.currentKey = page.keyAt(i)
     }
 
     // ---- selection ------------------------------------------------------------------
@@ -255,8 +311,8 @@ Kirigami.ScrollablePage {
     }
 
     function selectOnly(i) {
-        list.currentIndex = i
-        page.anchorIndex = i
+        page.setCurrent(i)
+        page.anchorKey = page.keyAt(i)
         page.setSelection(i >= 0 && i < view.count ? [view.get(i).key] : [])
     }
 
@@ -265,7 +321,7 @@ Kirigami.ScrollablePage {
         for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
             keys.push(view.get(i).key)
         }
-        list.currentIndex = to
+        page.setCurrent(to)
         page.setSelection(keys)
     }
 
@@ -275,8 +331,8 @@ Kirigami.ScrollablePage {
         if (page.selection[key] !== true) {
             keys.push(key)
         }
-        list.currentIndex = i
-        page.anchorIndex = i
+        page.setCurrent(i)
+        page.anchorKey = key
         page.setSelection(keys)
     }
 
@@ -292,8 +348,8 @@ Kirigami.ScrollablePage {
         list.forceActiveFocus()
         if (modifiers & Qt.ControlModifier) {
             page.toggleSelected(i)
-        } else if ((modifiers & Qt.ShiftModifier) && page.anchorIndex >= 0 && page.anchorIndex < view.count) {
-            page.selectRange(page.anchorIndex, i)
+        } else if ((modifiers & Qt.ShiftModifier) && page.indexOfKey(page.anchorKey) >= 0) {
+            page.selectRange(page.indexOfKey(page.anchorKey), i)
         } else {
             page.selectOnly(i)
         }
@@ -380,12 +436,14 @@ Kirigami.ScrollablePage {
         }
         event.accepted = true
         if (shift) {
-            if (page.anchorIndex < 0) {
-                page.anchorIndex = Math.max(0, cur)
+            let anchor = page.indexOfKey(page.anchorKey)
+            if (anchor < 0) {
+                anchor = Math.max(0, cur)
+                page.anchorKey = page.keyAt(anchor)
             }
-            page.selectRange(page.anchorIndex, next)
+            page.selectRange(anchor, next)
         } else if (ctrl) {
-            list.currentIndex = next
+            page.setCurrent(next)
         } else {
             page.selectOnly(next)
         }
@@ -396,7 +454,7 @@ Kirigami.ScrollablePage {
         if (page.selection[view.get(i).key] !== true) {
             page.selectOnly(i)
         } else {
-            list.currentIndex = i
+            page.setCurrent(i)
         }
         alertMenu.rows = page.selectedRows()
         alertMenu.popup(item, x, y)
@@ -408,7 +466,7 @@ Kirigami.ScrollablePage {
     /// clipboard export, without its extra empty column).
     function lineOf(row) {
         return [row.time, row.node, page.typeOf(row.type).wire, page.whatOf(row.what).wire,
-                (row.body || "").replace(/\s*\n+\s*/g, " ").trim()].join(",")
+                page.bodyText(row).replace(/\s*\n+\s*/g, " ").trim()].join(",")
     }
 
     function copyRows(rows) {
@@ -583,7 +641,8 @@ Kirigami.ScrollablePage {
                             text: "· " + (page.showNodes
                                 ? qsTr("%1 · %2").arg(page.whatOf(d.what).text).arg(page.nodeLabel(d.node))
                                 : page.whatOf(d.what).text)
-                            color: Kirigami.Theme.disabledTextColor
+                            // secondary text, readable on the selection too
+                            opacity: d.selected ? 0.9 : 0.7
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideRight
                         }
@@ -593,7 +652,7 @@ Kirigami.ScrollablePage {
                 QQC2.Label {
                     Layout.alignment: Qt.AlignTop
                     text: page.shortTime(d.time)
-                    color: Kirigami.Theme.disabledTextColor
+                    opacity: d.selected ? 0.9 : 0.7
                     QQC2.ToolTip.text: d.time
                     QQC2.ToolTip.visible: timeHover.hovered
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
@@ -801,8 +860,8 @@ Kirigami.ScrollablePage {
         id: clearDialog
 
         title: qsTr("Delete All Alerts?")
-        subtitle: page.searchText.length > 0
-            ? qsTr("Every stored alert is deleted, not only those matching the search. This cannot be undone.")
+        subtitle: page.filtered
+            ? qsTr("Every stored alert is deleted, not only those shown. This cannot be undone.")
             : qsTr("Every stored alert is deleted. This cannot be undone.")
         preferredWidth: Kirigami.Units.gridUnit * 22
         dialogType: Kirigami.PromptDialog.Warning
