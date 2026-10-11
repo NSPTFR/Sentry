@@ -32,7 +32,10 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 
 `Api.call(method, args)` returns the result, or `undefined` after emitting
 `Api.failed(message)`. Commands that talk to daemons complete later:
-`Api.request(method, args, (ok, resultOrError) => ...)` works for both kinds.
+`Api.request(method, args, (ok, resultOrError) => ...)` works for both kinds;
+`Api.request(method, args, onDone, true)` (quiet) does not emit
+`Api.failed`, for callers that show the error themselves (a dialog, or one
+summary for many requests).
 `Api.query(source, params)` returns rows (plain JS objects).
 
 | Method | Arguments | Result |

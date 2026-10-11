@@ -21,6 +21,11 @@ ColumnLayout {
     property var original: null
     /// Show errors of untouched fields too (after a save attempt).
     property bool showErrors: false
+    /// Values offered besides the kind's own presets (e.g. this host's
+    /// users or interfaces, for a local node).
+    property var extraPresets: []
+    /// The node is this host: directories of lists must exist here.
+    property bool checkDirs: false
 
     signal removeRequested()
     /// Enter was pressed in a field.
@@ -40,11 +45,25 @@ ColumnLayout {
     readonly property string error: result.error
     readonly property bool errorVisible: error.length > 0 && (dirty || showErrors)
 
-    readonly property bool hasPresets: spec !== null && (spec.presets || []).length > 0
+    readonly property var presets: spec === null ? [] : row.extraPresets.concat((spec.presets || [])
+        .filter(p => !row.extraPresets.includes(p)))
+    readonly property bool hasPresets: presets.length > 0
+    /// A remark on a valid value (not an error).
+    readonly property string note: spec !== null && spec.key === "source.ip" && result.op
+        && result.op.operand === "source.network"
+        ? qsTr("OpenSnitch daemons do not accept source networks: only Sentry daemons apply this condition.")
+        : ""
     readonly property bool isDir: spec !== null && spec.check === "dir"
     readonly property bool isEnv: spec !== null && spec.check === "env"
 
     readonly property var aliases: ["LAN", "MULTICAST"]
+    /// Upstream's regular expressions for the LAN and MULTICAST source
+    /// aliases (OpenSnitch daemons only take network aliases for
+    /// destinations); they must match upstream's byte for byte.
+    readonly property var aliasRegexps: ({
+        LAN: String.raw`^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.1[6-9]\.\d+\.\d+|172\.2[0-9]\.\d+\.\d+|172\.3[0-1]+\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|f[cde].*::.*)$`,
+        MULTICAST: String.raw`^(2[32][23459]\.\d{1,3}\.\d{1,3}\.\d{1,3})$`
+    })
     readonly property string regexpHint: qsTr("This looks like a regular expression: turn on “.*” to use one.")
 
     spacing: Kirigami.Units.smallSpacing
@@ -53,10 +72,22 @@ ColumnLayout {
     function setText(t) {
         row.text = t
         row.dirty = true
+        row.showText()
+    }
+
+    /// Puts row.text into the visible field.
+    function showText() {
         if (row.hasPresets) {
-            presetField.editText = t
+            presetField.editText = row.text
         } else {
-            textField.text = t
+            textField.text = row.text
+        }
+    }
+
+    // presets of a local node come and go with the node chosen
+    onHasPresetsChanged: {
+        if (row.ready) {
+            row.showText()
         }
     }
 
@@ -105,7 +136,11 @@ ColumnLayout {
         }
         let text = op.data || ""
         let regexp = op.type === "regexp"
-        if (regexp && row.spec.comma) {
+        const alias = Object.keys(row.aliasRegexps).find(k => row.aliasRegexps[k] === text)
+        if (regexp && row.spec.check === "addr" && alias) {
+            text = alias
+            regexp = false
+        } else if (regexp && row.spec.comma) {
             const list = row.regexpToComma(text)
             if (list.length > 0) {
                 text = list
@@ -194,6 +229,9 @@ ColumnLayout {
             if (!text.startsWith("/")) {
                 return row.fail(qsTr("Enter the absolute path of a directory."))
             }
+            if (row.checkDirs && Api.call("fs.isDir", { path: text }) !== true) {
+                return row.fail(qsTr("This directory does not exist on this computer."))
+            }
             return row.done(op)
         }
         if (row.regexp) {
@@ -241,7 +279,11 @@ ColumnLayout {
             break
         }
         case "addr":
-            if (row.aliases.includes(text.toUpperCase())) {
+            if (row.aliases.includes(text.toUpperCase()) && spec.key === "source.ip") {
+                // as upstream: OpenSnitch daemons refuse source network aliases
+                op.type = "regexp"
+                op.data = row.aliasRegexps[text.toUpperCase()]
+            } else if (row.aliases.includes(text.toUpperCase())) {
                 op.type = "network"
                 op.operand = spec.networkOperand
                 op.data = text.toUpperCase()
@@ -321,11 +363,7 @@ ColumnLayout {
 
     Component.onCompleted: {
         row.load()
-        if (row.hasPresets) {
-            presetField.editText = row.text
-        } else {
-            textField.text = row.text
-        }
+        row.showText()
         envField.text = row.envName
         row.ready = true
     }
@@ -377,7 +415,7 @@ ColumnLayout {
             Layout.fillWidth: true
             editable: true
             currentIndex: -1
-            model: row.spec ? row.spec.presets || [] : []
+            model: row.presets
             font: Kirigami.Theme.fixedWidthFont
             Accessible.name: row.spec ? row.spec.label : ""
             onEditTextChanged: {
@@ -478,6 +516,15 @@ ColumnLayout {
         Layout.fillWidth: true
         text: row.error
         color: Kirigami.Theme.negativeTextColor
+        wrapMode: Text.Wrap
+        font: Kirigami.Theme.smallFont
+    }
+
+    QQC2.Label {
+        visible: !row.errorVisible && row.note.length > 0
+        Layout.fillWidth: true
+        text: row.note
+        color: Kirigami.Theme.neutralTextColor
         wrapMode: Text.Wrap
         font: Kirigami.Theme.smallFont
     }

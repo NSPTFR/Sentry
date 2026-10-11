@@ -34,14 +34,15 @@ QtObject {
     }
 
     /// Runs a command and calls onDone(ok, resultOrError) when it completes,
-    /// including commands that wait for daemons' replies.
-    function request(method, args, onDone) {
+    /// including commands that wait for daemons' replies. `quiet`: the
+    /// caller reports errors itself (no failed signal).
+    function request(method, args, onDone, quiet) {
         const r = JSON.parse(Backend.call(method, JSON.stringify(args || {})))
         if (r.pending !== undefined) {
-            api._pending[r.pending] = onDone || null
+            api._pending[r.pending] = { cb: onDone || null, quiet: quiet === true }
             return
         }
-        if (!r.ok) {
+        if (!r.ok && quiet !== true) {
             api.failed(r.error)
         }
         if (onDone) {
@@ -58,13 +59,13 @@ QtObject {
         function onBusEvent(topic, payload) {
             const p = payload && payload.length ? JSON.parse(payload) : null
             if (topic === "result" && p) {
-                const cb = api._pending[p.token]
+                const pending = api._pending[p.token]
                 delete api._pending[p.token]
-                if (!p.ok) {
+                if (!p.ok && !(pending && pending.quiet)) {
                     api.failed(p.error)
                 }
-                if (cb) {
-                    cb(p.ok, p.ok ? p.result : p.error)
+                if (pending && pending.cb) {
+                    pending.cb(p.ok, p.ok ? p.result : p.error)
                 }
             }
             api.event(topic, p)
