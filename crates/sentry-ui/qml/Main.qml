@@ -94,11 +94,18 @@ Kirigami.ApplicationWindow {
         if (root.selftest || Api.serverError.length === 0) {
             return
         }
-        root.raise()
+        root.bringToFront()
         if (root.currentPage !== "SettingsPage") {
-            root.showPassiveNotification(qsTr("Daemons cannot connect: %1").arg(Api.serverError), "long",
-                qsTr("Server Settings"), root.showServerSettings)
+            root.showPassiveNotification(root.plainText(qsTr("Daemons cannot connect: %1").arg(Api.serverError)),
+                "long", qsTr("Server Settings"), root.showServerSettings)
         }
+    }
+
+    /// `text` for showPassiveNotification, whose label renders rich text:
+    /// markup from daemons or processes (e.g. a command line) must not
+    /// turn into links or formatting.
+    function plainText(text) {
+        return String(text).replace(/</g, "\u2039")
     }
 
     /// Pushes a sub page (e.g. process details) on top of the current one.
@@ -109,10 +116,59 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    function raise() {
-        root.show()
+    /// The window was maximized before being minimized or hidden.
+    property bool _wasMaximized: false
+    onVisibilityChanged: {
+        if (root.visibility === Window.Maximized) {
+            root._wasMaximized = true
+        } else if (root.visibility === Window.Windowed || root.visibility === Window.FullScreen) {
+            root._wasMaximized = false
+        }
+    }
+
+    /// Uses the XDG activation token another program gave us (a second
+    /// launch, a notification), so that Wayland compositors let the next
+    /// window activation through.
+    function _useActivationToken(token) {
+        if (token) {
+            Api.call("app.activationToken", { token: token })
+        }
+    }
+
+    /// Shows the main window (restored when minimized) in front of the
+    /// others and activates it, or the question waiting on top of it.
+    function bringToFront(token) {
+        root._useActivationToken(token)
+        if (root.visibility === Window.Minimized) {
+            if (root._wasMaximized) {
+                root.showMaximized()
+            } else {
+                root.showNormal()
+            }
+        } else {
+            root.show()
+        }
         root.raise()
-        root.requestActivate()
+        if (promptWindow.visible) {
+            root.raisePrompt()
+        } else {
+            root.requestActivate()
+        }
+    }
+
+    /// Brings the waiting question to the front (it can end up behind
+    /// other windows: on Wayland "stay on top" is not honoured).
+    function raisePrompt(token) {
+        if (!promptWindow.visible) {
+            root.checkPrompt()
+            return
+        }
+        root._useActivationToken(token)
+        if (promptWindow.visibility === Window.Minimized) {
+            promptWindow.showNormal()
+        }
+        promptWindow.raise()
+        promptWindow.requestActivate()
     }
 
     function checkPrompt() {
@@ -168,11 +224,18 @@ Kirigami.ApplicationWindow {
                 font: Kirigami.Theme.smallFont
                 Layout.fillWidth: true
             }
-            QQC2.Label {
+            QQC2.Button {
                 visible: (Api.status.pendingPrompts || 0) > 0
+                flat: true
+                icon.name: "question"
+                icon.color: Kirigami.Theme.neutralTextColor
                 text: qsTr("%n question(s) waiting", "", Api.status.pendingPrompts || 0)
-                color: Kirigami.Theme.neutralTextColor
                 font: Kirigami.Theme.smallFont
+                Layout.leftMargin: -leftPadding
+                onClicked: root.raisePrompt()
+                QQC2.ToolTip.text: qsTr("Show the connection request")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
             QQC2.Label {
                 text: qsTr("%1 connections · %2 dropped").arg(Api.status.connections || 0).arg(Api.status.dropped || 0)
@@ -213,10 +276,14 @@ Kirigami.ApplicationWindow {
                 root.checkPrompt()
                 break
             case "prompt-timeout":
-                root.showPassiveNotification(payload.title + ": " + payload.body.split("\n")[0])
+                // Like the desktop notification, unless turned off; only
+                // while the window is shown (the tray signals it otherwise).
+                if (root.visible && root.settings.ui && root.settings.ui.notifyMissedPrompts) {
+                    root.showPassiveNotification(root.plainText(payload.title + ": " + payload.body.split("\n")[0]))
+                }
                 break
             case "warning":
-                root.showPassiveNotification(payload.body, "long")
+                root.showPassiveNotification(root.plainText(payload.body), "long")
                 break
             case "server-error":
                 // Api.status is refreshed by the "status" event sent before.
@@ -227,20 +294,22 @@ Kirigami.ApplicationWindow {
                 break
             case "ui":
                 if (payload.action === "show") {
-                    root.raise()
+                    root.bringToFront(payload.token)
                 } else if (payload.action === "toggle") {
-                    if (root.visible && root.active) root.hide(); else root.raise()
+                    if (root.visible && root.active) root.hide(); else root.bringToFront(payload.token)
+                } else if (payload.action === "prompt") {
+                    root.raisePrompt(payload.token)
                 } else if (payload.action === "quit") {
                     Qt.quit()
                 } else if (payload.action === "page") {
-                    root.raise()
                     root.showPage(payload.page, payload.props)
+                    root.bringToFront(payload.token)
                 }
                 break
             }
         }
         function onFailed(message) {
-            root.showPassiveNotification(message, "long")
+            root.showPassiveNotification(root.plainText(message), "long")
         }
     }
 
@@ -273,7 +342,8 @@ Kirigami.ApplicationWindow {
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
         { name: "SettingsPage-server", run: () => root.showServerSettings() },
-        { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) }
+        { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) },
+        { name: "BringToFront", run: () => { root.showMinimized(); root.bringToFront() } }
     ]
 
     function _grab(step, done) {
@@ -329,7 +399,7 @@ Kirigami.ApplicationWindow {
         Qt.callLater(root.checkPrompt)
         // e.g. settings that could not be read
         for (const w of appInfo.warnings || []) {
-            root.showPassiveNotification(w.body, "long")
+            root.showPassiveNotification(root.plainText(w.body), "long")
         }
         Qt.callLater(root.reportServerError)
     }
