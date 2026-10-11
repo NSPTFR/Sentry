@@ -1,0 +1,1333 @@
+//! nftables backend (port of `firewall/nftables`).
+//!
+//! Instead of talking netlink, the desired state is rendered as an nft script
+//! and applied atomically with `nft -f -`:
+//! - tables we own (`inet opensnitch`, plus any table created for the system
+//!   rules) are deleted and re-created as a whole;
+//! - in pre-existing tables, our chains are created if missing and our rules
+//!   are inserted with a comment (`opensnitch-key-system`), so they can be
+//!   deleted by handle later on.
+
+use super::config::{FwChain, SystemConfig};
+use super::{exprs, INTERCEPTION_KEY, SYSTEM_KEY};
+use crate::core;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::{self, Write};
+
+pub const NAME: &str = "nftables";
+pub const TABLE: &str = "opensnitch";
+pub const CHAIN_FILTER_INPUT: &str = "filter_input";
+pub const CHAIN_MANGLE_OUTPUT: &str = "mangle_output";
+
+const FAMILIES: &[&str] = &["inet", "ip", "ip6", "bridge", "arp", "netdev"];
+const PRIORITY_NAMES: &[&str] = &["raw", "mangle", "dstnat", "filter", "security", "srcnat", "out"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TableId {
+    pub family: String,
+    pub name: String,
+}
+
+impl TableId {
+    pub fn new(family: &str, name: &str) -> TableId {
+        TableId {
+            family: family.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    pub fn opensnitch() -> TableId {
+        TableId::new("inet", TABLE)
+    }
+}
+
+impl fmt::Display for TableId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.family, self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseChain {
+    pub ctype: &'static str,
+    pub hook: String,
+    pub priority: String,
+    pub policy: &'static str,
+}
+
+impl BaseChain {
+    fn new(ctype: &'static str, hook: &str, priority: i32) -> BaseChain {
+        BaseChain {
+            ctype,
+            hook: hook.to_string(),
+            priority: priority.to_string(),
+            policy: "accept",
+        }
+    }
+
+    pub fn spec(&self) -> String {
+        format!(
+            "type {} hook {} priority {}; policy {};",
+            self.ctype, self.hook, self.priority, self.policy
+        )
+    }
+}
+
+/// A rule to add. `n` identifies it within the plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RulePlan {
+    pub n: usize,
+    pub text: String,
+    pub key: &'static str,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainPlan {
+    pub n: usize,
+    pub name: String,
+    pub base: Option<BaseChain>,
+    /// Holds interception rules: always kept.
+    pub intercept: bool,
+    pub rules: Vec<RulePlan>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TablePlan {
+    pub id: TableId,
+    pub counters: Vec<String>,
+    pub chains: Vec<ChainPlan>,
+}
+
+/// The desired state, built from the configuration (pure, no system access).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    pub tables: Vec<TablePlan>,
+    /// Chains and rules that couldn't be translated.
+    pub errors: Vec<String>,
+    seq: usize,
+}
+
+impl Plan {
+    /// `queue` is `Some((queue_num, bypass))` to add the interception rules.
+    pub fn new(cfg: Option<&SystemConfig>, queue: Option<(u16, bool)>) -> Plan {
+        let mut plan = Plan::default();
+        if let Some(cfg) = cfg.filter(|c| c.enabled) {
+            for chain in cfg.system_rules.iter().flat_map(|g| &g.chains) {
+                if let Err(e) = plan.add_chain(chain) {
+                    plan.errors.push(e);
+                }
+            }
+        }
+        if let Some((num, bypass)) = queue {
+            plan.add_interception(num, bypass);
+        }
+        plan
+    }
+
+    fn next(&mut self) -> usize {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn chain(&mut self, table: &TableId, name: &str, base: Option<BaseChain>) -> &mut ChainPlan {
+        let n = self.next();
+        let ti = match self.tables.iter().position(|t| t.id == *table) {
+            Some(i) => i,
+            None => {
+                self.tables.push(TablePlan {
+                    id: table.clone(),
+                    counters: Vec::new(),
+                    chains: Vec::new(),
+                });
+                self.tables.len() - 1
+            }
+        };
+        let chains = &mut self.tables[ti].chains;
+        let ci = match chains.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                chains.push(ChainPlan {
+                    n,
+                    name: name.to_string(),
+                    base: None,
+                    intercept: false,
+                    rules: Vec::new(),
+                });
+                chains.len() - 1
+            }
+        };
+        let chain = &mut chains[ci];
+        if chain.base.is_none() {
+            chain.base = base;
+        }
+        chain
+    }
+
+    fn add_chain(&mut self, chain: &FwChain) -> Result<(), String> {
+        if chain.name.is_empty() || chain.table.is_empty() || chain.family.is_empty() {
+            return Err(format!(
+                "invalid chain {:?} (table {:?}, family {:?}): Name, Table and Family cannot be empty",
+                chain.name, chain.table, chain.family
+            ));
+        }
+        let family = chain.family.trim().to_ascii_lowercase();
+        if !FAMILIES.contains(&family.as_str()) {
+            return Err(format!("invalid family {} (chain {})", chain.family, chain.name));
+        }
+        let table = TableId::new(&family, exprs::ident(chain.table.trim(), "table name")?);
+        let name = exprs::ident(chain.name.trim(), "chain name")?;
+        let base = chain_base(chain).map_err(|e| format!("{e} (chain {name})"))?;
+
+        let mut rules = Vec::new();
+        let mut counters = Vec::new();
+        for r in chain.rules.iter().filter(|r| r.enabled) {
+            let id = if r.uuid.is_empty() {
+                r.description.clone()
+            } else {
+                r.uuid.clone()
+            };
+            match exprs::rule(r, &family) {
+                Ok(Some(t)) => {
+                    counters.extend(t.counters);
+                    rules.push(RulePlan {
+                        n: self.next(),
+                        text: t.text,
+                        key: SYSTEM_KEY,
+                        id,
+                    });
+                }
+                Ok(None) => crate::debug!("nftables: rule without expressions skipped ({})", id),
+                Err(e) => self.errors.push(format!("{e} ({id})")),
+            }
+        }
+        self.chain(&table, name, base).rules.extend(rules);
+        if let Some(t) = self.tables.iter_mut().find(|t| t.id == table) {
+            for c in counters {
+                if !t.counters.contains(&c) {
+                    t.counters.push(c);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// DNS responses are queued before any other input rule, new connections
+    /// after the system rules of mangle_output, so they can exclude traffic.
+    fn add_interception(&mut self, num: u16, bypass: bool) {
+        let queue = format!("queue num {num}{}", if bypass { " bypass" } else { "" });
+        let rule = |n, text: String| RulePlan {
+            n,
+            text,
+            key: INTERCEPTION_KEY,
+            id: String::new(),
+        };
+        let (dns, other, syn) = (self.next(), self.next(), self.next());
+        let table = TableId::opensnitch();
+
+        let input = self.chain(&table, CHAIN_FILTER_INPUT, Some(BaseChain::new("filter", "input", 0)));
+        input.intercept = true;
+        input.rules.insert(0, rule(dns, format!("udp sport 53 {queue}")));
+
+        let output = self.chain(
+            &table,
+            CHAIN_MANGLE_OUTPUT,
+            Some(BaseChain::new("route", "output", -150)),
+        );
+        output.intercept = true;
+        output
+            .rules
+            .push(rule(other, format!("meta l4proto != tcp ct state related,new {queue}")));
+        // only SYN packets: "ct state new" also matches packets out of order (ACK, SYN+ACK, ...)
+        output
+            .rules
+            .push(rule(syn, format!("tcp flags & (fin|syn|rst|ack) == syn {queue}")));
+    }
+
+    /// Some kernels (4.x) refuse `type route` chains; use `type filter` instead.
+    fn downgrade_route(&mut self) -> bool {
+        let mut changed = false;
+        for chain in self.tables.iter_mut().flat_map(|t| t.chains.iter_mut()) {
+            if let Some(base) = chain.base.as_mut().filter(|b| b.ctype == "route") {
+                base.ctype = "filter";
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn chains(&self) -> impl Iterator<Item = &ChainPlan> {
+        self.tables.iter().flat_map(|t| t.chains.iter())
+    }
+}
+
+/// Base chain definition from type + hook (port of `GetChainPriority`), or
+/// `None` for regular chains. A non-empty `Priority` overrides the default.
+pub fn chain_base(chain: &FwChain) -> Result<Option<BaseChain>, String> {
+    let family = chain.family.trim().to_ascii_lowercase();
+    let ctype = chain.r#type.trim().to_ascii_lowercase();
+    let hook = chain.hook.trim().to_ascii_lowercase();
+    if ctype.is_empty() && hook.is_empty() {
+        return Ok(None);
+    }
+    let (priority, kind) = priority(&family, &ctype, &hook).ok_or(format!(
+        "invalid system firewall combination: {}, {}",
+        chain.r#type, chain.hook
+    ))?;
+    let hook = match hook.as_str() {
+        "input" | "prerouting" | "postrouting" | "forward" | "ingress" => hook,
+        _ => "output".to_string(),
+    };
+    let priority = match chain.priority.trim() {
+        "" => priority.to_string(),
+        p if p.parse::<i32>().is_ok() || PRIORITY_NAMES.contains(&p) => p.to_string(),
+        p => return Err(format!("invalid chain priority: {p}")),
+    };
+    let policy = if chain.policy.trim().eq_ignore_ascii_case("drop") {
+        "drop"
+    } else {
+        "accept"
+    };
+    Ok(Some(BaseChain {
+        ctype: kind,
+        hook,
+        priority,
+        policy,
+    }))
+}
+
+/// https://wiki.nftables.org/wiki-nftables/index.php/Netfilter_hooks#Priority_within_hook
+fn priority(family: &str, ctype: &str, hook: &str) -> Option<(i32, &'static str)> {
+    let nat = ctype == "natdest" || ctype == "natsource";
+    if (nat && hook == "forward")
+        || (family == "netdev" && (ctype != "filter" || hook != "ingress"))
+        || (family == "arp" && (ctype != "filter" || (hook != "output" && hook != "input")))
+        || (family == "bridge" && (ctype != "filter" || hook == "egress" || hook == "ingress"))
+    {
+        return None;
+    }
+    Some(match ctype {
+        "filter" if family == "bridge" => match hook {
+            "prerouting" => (-300, "filter"),
+            "output" => (100, "filter"),
+            "postrouting" => (300, "filter"),
+            _ => (-200, "filter"),
+        },
+        // mangle chains must be of type filter, otherwise some kernels (4.19) refuse them
+        "mangle" => (-150, "filter"),
+        "raw" => (-300, "filter"),
+        "conntrack" => match hook {
+            "output" => (100, "filter"),
+            "postrouting" => (300, "nat"),
+            "input" => (i32::MAX, "filter"),
+            _ => (-200, "filter"),
+        },
+        "natdest" if hook == "output" => (100, "nat"),
+        "natdest" => (-100, "nat"),
+        "natsource" => (100, "nat"),
+        "security" => (50, "filter"),
+        "selinux" if hook == "postrouting" => (-225, "filter"),
+        "selinux" => (225, "filter"),
+        _ => (0, "filter"),
+    })
+}
+
+/// The loaded ruleset, parsed from `nft -a list ruleset`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Ruleset {
+    pub tables: Vec<LTable>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct LTable {
+    pub id: TableId,
+    pub counters: Vec<String>,
+    pub chains: Vec<LChain>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct LChain {
+    pub name: String,
+    /// `type filter hook input priority filter;` for base chains.
+    pub spec: Option<String>,
+    pub policy: Option<String>,
+    pub rules: Vec<LRule>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct LRule {
+    pub handle: u64,
+    pub comment: Option<String>,
+}
+
+impl LRule {
+    fn ours(&self) -> bool {
+        matches!(self.comment.as_deref(), Some(INTERCEPTION_KEY | SYSTEM_KEY))
+    }
+}
+
+impl Ruleset {
+    pub fn parse(out: &str) -> Ruleset {
+        let mut rs = Ruleset::default();
+        let mut depth = 0i64;
+        let mut in_chain = false;
+        for line in out.lines() {
+            let unquoted = strip_quoted(line);
+            let code = unquoted.split('#').next().unwrap_or_default();
+            let words: Vec<&str> = code.split_whitespace().collect();
+            match (depth, words.as_slice()) {
+                (0, ["table", family, name, ..]) => {
+                    rs.tables.push(LTable {
+                        id: TableId::new(family, name),
+                        ..Default::default()
+                    });
+                }
+                (1, ["chain", name, ..]) => {
+                    if let Some(t) = rs.tables.last_mut() {
+                        t.chains.push(LChain {
+                            name: name.to_string(),
+                            ..Default::default()
+                        });
+                        in_chain = true;
+                    }
+                }
+                (1, ["counter", name, ..]) => {
+                    if let Some(t) = rs.tables.last_mut() {
+                        t.counters.push(name.to_string());
+                    }
+                }
+                (2, ["type", ..]) if in_chain => {
+                    if let Some(c) = rs.tables.last_mut().and_then(|t| t.chains.last_mut()) {
+                        let spec = line.trim();
+                        let (spec, policy) = match spec.split_once(" policy ") {
+                            Some((s, p)) => (s, Some(p.trim().trim_end_matches(';').trim().to_string())),
+                            None => (spec, None),
+                        };
+                        c.spec = Some(spec.trim().to_string());
+                        c.policy = policy;
+                    }
+                }
+                (2, _) if in_chain => {
+                    let handle = line.rsplit_once("# handle ").and_then(|(_, h)| h.trim().parse().ok());
+                    if let (Some(handle), Some(c)) = (handle, rs.tables.last_mut().and_then(|t| t.chains.last_mut())) {
+                        let comment = line
+                            .rsplit_once(" comment \"")
+                            .and_then(|(_, rest)| rest.split('"').next())
+                            .map(str::to_string);
+                        c.rules.push(LRule { handle, comment });
+                    }
+                }
+                _ => {}
+            }
+            depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
+            if depth <= 1 {
+                in_chain = false;
+            }
+        }
+        rs
+    }
+
+    pub fn table(&self, id: &TableId) -> Option<&LTable> {
+        self.tables.iter().find(|t| t.id == *id)
+    }
+
+    pub fn chain(&self, id: &TableId, name: &str) -> Option<&LChain> {
+        self.table(id).and_then(|t| t.chains.iter().find(|c| c.name == name))
+    }
+}
+
+fn strip_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in s.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// We expect 3 interception rules: the DNS one first in filter_input, and the
+/// 2 queue rules last in mangle_output.
+pub fn interception_ok(rs: &Ruleset) -> bool {
+    let Some(table) = rs.table(&TableId::opensnitch()) else {
+        return false;
+    };
+    let mut found = 0;
+    for chain in &table.chains {
+        let ours = chain
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.comment.as_deref() == Some(INTERCEPTION_KEY));
+        for (i, _) in ours {
+            if chain.name == CHAIN_FILTER_INPUT && i != 0 {
+                crate::warning!("nftables DNS rule not in 1st position ({})", i);
+                return false;
+            }
+            if chain.name == CHAIN_MANGLE_OUTPUT && i + 2 < chain.rules.len() {
+                crate::warning!(
+                    "nftables queue rule is not the latest of the list ({}/{})",
+                    i,
+                    chain.rules.len()
+                );
+                return false;
+            }
+            found += 1;
+        }
+    }
+    if found != 3 {
+        crate::warning!("nftables interception rules not loaded: {}", found);
+    }
+    found == 3
+}
+
+/// A chain of a pre-existing table that we created or whose policy we changed.
+#[derive(Debug, Clone, PartialEq)]
+struct ForeignChain {
+    table: TableId,
+    name: String,
+    created: bool,
+    spec: Option<String>,
+    policy: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Script {
+    text: String,
+    owned: BTreeSet<TableId>,
+    chains: Vec<ForeignChain>,
+    counters: BTreeSet<(TableId, String)>,
+}
+
+#[derive(Debug, Default)]
+pub struct Nft {
+    bin: String,
+    pub queue_num: u16,
+    pub bypass: bool,
+    /// Tables we created and own entirely.
+    owned: BTreeSet<TableId>,
+    chains: Vec<ForeignChain>,
+    counters: BTreeSet<(TableId, String)>,
+}
+
+impl Nft {
+    pub fn new(bin: String, queue_num: u16, bypass: bool) -> Nft {
+        Nft {
+            bin,
+            queue_num,
+            bypass,
+            ..Default::default()
+        }
+    }
+
+    /// Renders the script turning `cur` into `plan`. Chains and rules not
+    /// selected by `keep_chain`/`keep_rule` are left out, except for the
+    /// interception ones.
+    fn script(
+        &self,
+        plan: &Plan,
+        cur: &Ruleset,
+        keep_chain: &dyn Fn(&ChainPlan) -> bool,
+        keep_rule: &dyn Fn(&RulePlan) -> bool,
+    ) -> Script {
+        let osn = TableId::opensnitch();
+        let ours = |id: &TableId| *id == osn || self.owned.contains(id);
+        let keep_chain = |c: &ChainPlan| c.intercept || keep_chain(c);
+        let keep_rule = |r: &RulePlan| r.key == INTERCEPTION_KEY || keep_rule(r);
+        let planned_chain = |id: &TableId, name: &str| {
+            plan.tables
+                .iter()
+                .filter(|t| t.id == *id)
+                .flat_map(|t| &t.chains)
+                .any(|c| c.name == name && keep_chain(c))
+        };
+        let mut s = Script::default();
+        let out = &mut s.text;
+
+        // our tables that are not needed anymore
+        for t in cur
+            .tables
+            .iter()
+            .filter(|t| ours(&t.id) && !plan.tables.iter().any(|p| p.id == t.id))
+        {
+            let _ = writeln!(out, "delete table {}", t.id);
+        }
+        // our rules in other tables, stale ones included
+        for t in cur.tables.iter().filter(|t| !ours(&t.id)) {
+            for c in &t.chains {
+                for r in c.rules.iter().filter(|r| r.ours()) {
+                    let _ = writeln!(out, "delete rule {} {} handle {}", t.id, c.name, r.handle);
+                }
+            }
+        }
+        // chains and counters added to other tables that are not needed anymore
+        for fc in self.chains.iter().filter(|fc| !planned_chain(&fc.table, &fc.name)) {
+            let Some(lc) = cur.chain(&fc.table, &fc.name) else {
+                continue;
+            };
+            if fc.created {
+                if lc.rules.iter().all(LRule::ours) {
+                    let _ = writeln!(out, "delete chain {} {}", fc.table, fc.name);
+                }
+            } else if let (Some(spec), Some(policy)) = (&fc.spec, &fc.policy) {
+                if lc.policy.as_ref() != Some(policy) {
+                    let _ = writeln!(out, "add chain {} {} {{ {spec} policy {policy}; }}", fc.table, fc.name);
+                }
+            }
+        }
+        for (tid, name) in &self.counters {
+            let planned = plan.tables.iter().any(|t| t.id == *tid && t.counters.contains(name));
+            if !planned && cur.table(tid).is_some_and(|t| t.counters.contains(name)) {
+                let _ = writeln!(out, "delete counter {tid} {name}");
+            }
+        }
+
+        for t in &plan.tables {
+            let chains: Vec<&ChainPlan> = t.chains.iter().filter(|c| keep_chain(c)).collect();
+            if ours(&t.id) || cur.table(&t.id).is_none() {
+                s.owned.insert(t.id.clone());
+                let _ = writeln!(out, "add table {0}\ndelete table {0}\ntable {0} {{", t.id);
+                for c in &t.counters {
+                    let _ = writeln!(out, "\tcounter {c} {{\n\t}}");
+                }
+                for c in chains {
+                    let _ = writeln!(out, "\tchain {} {{", c.name);
+                    if let Some(b) = &c.base {
+                        let _ = writeln!(out, "\t\t{}", b.spec());
+                    }
+                    for r in c.rules.iter().filter(|r| keep_rule(r)) {
+                        let _ = writeln!(out, "\t\t{} comment \"{}\"", r.text, r.key);
+                    }
+                    let _ = writeln!(out, "\t}}");
+                }
+                let _ = writeln!(out, "}}");
+                continue;
+            }
+
+            // a table that existed before us
+            let lt = cur.table(&t.id);
+            for name in &t.counters {
+                let key = (t.id.clone(), name.clone());
+                if lt.is_some_and(|lt| lt.counters.contains(name)) && !self.counters.contains(&key) {
+                    continue;
+                }
+                let _ = writeln!(out, "add counter {} {name}", t.id);
+                s.counters.insert(key);
+            }
+            for c in chains {
+                let prev = self.chains.iter().find(|p| p.table == t.id && p.name == c.name);
+                match cur.chain(&t.id, &c.name) {
+                    Some(lc) if !prev.is_some_and(|p| p.created) => {
+                        // not ours: only its policy may change, the original one is restored later
+                        let (spec, policy) = match prev {
+                            Some(p) => (p.spec.clone(), p.policy.clone()),
+                            None => (lc.spec.clone(), lc.policy.clone()),
+                        };
+                        if let (Some(b), Some(sp)) = (&c.base, &lc.spec) {
+                            if lc.policy.as_deref() != Some(b.policy) {
+                                let _ = writeln!(out, "add chain {} {} {{ {sp} policy {}; }}", t.id, c.name, b.policy);
+                            }
+                        }
+                        let (table, name) = (t.id.clone(), c.name.clone());
+                        s.chains.push(ForeignChain {
+                            table,
+                            name,
+                            created: false,
+                            spec,
+                            policy,
+                        });
+                    }
+                    _ => {
+                        match &c.base {
+                            Some(b) => writeln!(out, "add chain {} {} {{ {} }}", t.id, c.name, b.spec()),
+                            None => writeln!(out, "add chain {} {}", t.id, c.name),
+                        }
+                        .ok();
+                        let (table, name) = (t.id.clone(), c.name.clone());
+                        s.chains.push(ForeignChain {
+                            table,
+                            name,
+                            created: true,
+                            spec: None,
+                            policy: None,
+                        });
+                    }
+                }
+                // inserted in reverse order, so they end up on top in the configured order
+                for r in c.rules.iter().rev().filter(|r| keep_rule(r)) {
+                    let _ = writeln!(out, "insert rule {} {} {} comment \"{}\"", t.id, c.name, r.text, r.key);
+                }
+            }
+        }
+        s
+    }
+
+    fn commit(&mut self, s: Script) {
+        self.owned = s.owned;
+        self.chains = s.chains;
+        self.counters = s.counters;
+    }
+
+    fn run(&self, script: &str, check: bool) -> anyhow::Result<()> {
+        if script.trim().is_empty() {
+            return Ok(());
+        }
+        let args: &[&str] = if check { &["-c", "-f", "-"] } else { &["-f", "-"] };
+        crate::trace!("nftables script:\n{}", script);
+        core::exec_stdin(&self.bin, args, script)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!(nft_error(&e.to_string())))
+    }
+
+    fn list(&self) -> anyhow::Result<Ruleset> {
+        Ok(Ruleset::parse(&core::exec(&self.bin, &["-a", "list", "ruleset"])?))
+    }
+
+    /// Applies the plan. Returns the errors of the chains and rules that
+    /// couldn't be added, which are left out; fails only if the tables and
+    /// interception rules can't be added.
+    pub fn apply(&mut self, mut plan: Plan) -> anyhow::Result<Vec<String>> {
+        let mut errors = std::mem::take(&mut plan.errors);
+        let mut cur = self.list()?;
+        let all = self.script(&plan, &cur, &|_| true, &|_| true);
+        let err = match self.run(&all.text, false) {
+            Ok(()) => {
+                self.commit(all);
+                return Ok(errors);
+            }
+            Err(e) => e,
+        };
+        crate::warning!(
+            "nftables: error applying the firewall rules ({}), checking them one by one",
+            err
+        );
+
+        let base = |plan: &Plan| self.run(&self.script(plan, &cur, &|_| false, &|_| false).text, true);
+        if let Err(e) = base(&plan) {
+            if !plan.downgrade_route() || base(&plan).is_err() {
+                anyhow::bail!("error adding the interception tables and chains: {}", e);
+            }
+            crate::error!("Error adding interception chain mangle_output-opensnitch-inet, using type filter");
+        }
+
+        // 1. find the invalid chains and rules without touching the ruleset
+        let mut bad_chains = HashSet::new();
+        for c in plan.chains().filter(|c| !c.intercept) {
+            if let Err(e) = self.run(&self.script(&plan, &cur, &|x| x.n == c.n, &|_| false).text, true) {
+                errors.push(format!("chain {}: {}", c.name, e));
+                bad_chains.insert(c.n);
+            }
+        }
+        let mut bad_rules = HashSet::new();
+        let keep_chain = |c: &ChainPlan| !bad_chains.contains(&c.n);
+        for r in plan
+            .chains()
+            .filter(|c| keep_chain(c))
+            .flat_map(|c| &c.rules)
+            .filter(|r| r.key == SYSTEM_KEY)
+        {
+            if let Err(e) = self.run(&self.script(&plan, &cur, &keep_chain, &|x| x.n == r.n).text, true) {
+                errors.push(format!("{} ({})", e, r.id));
+                bad_rules.insert(r.n);
+            }
+        }
+        let fin = self.script(&plan, &cur, &keep_chain, &|r| !bad_rules.contains(&r.n));
+        let err = match self.run(&fin.text, false) {
+            Ok(()) => {
+                self.commit(fin);
+                return Ok(errors);
+            }
+            Err(e) => e,
+        };
+
+        // 2. some errors (hooks validation) are only detected when committing:
+        // add the chains and rules one at a time, each step replacing the whole state
+        crate::warning!(
+            "nftables: error applying the firewall rules ({}), adding them one by one",
+            err
+        );
+        let base = self.script(&plan, &cur, &|_| false, &|_| false);
+        if let Err(e) = self.run(&base.text, false) {
+            anyhow::bail!("error adding the interception tables and chains: {}", e);
+        }
+        self.commit(base);
+        let (mut chains, mut rules) = (HashSet::new(), HashSet::new());
+        for c in plan.chains().filter(|c| !c.intercept && keep_chain(c)) {
+            cur = self.list()?;
+            let s = self.script(&plan, &cur, &|x| x.n == c.n || chains.contains(&x.n), &|_| false);
+            match self.run(&s.text, false) {
+                Ok(()) => {
+                    self.commit(s);
+                    chains.insert(c.n);
+                }
+                Err(e) => errors.push(format!("chain {}: {}", c.name, e)),
+            }
+        }
+        let keep_chain = |c: &ChainPlan| chains.contains(&c.n);
+        let candidates = plan.chains().filter(|c| keep_chain(c)).flat_map(|c| &c.rules);
+        for r in candidates.filter(|r| r.key == SYSTEM_KEY && !bad_rules.contains(&r.n)) {
+            cur = self.list()?;
+            let s = self.script(&plan, &cur, &keep_chain, &|x| x.n == r.n || rules.contains(&x.n));
+            match self.run(&s.text, false) {
+                Ok(()) => {
+                    self.commit(s);
+                    rules.insert(r.n);
+                }
+                Err(e) => errors.push(format!("{} ({})", e, r.id)),
+            }
+        }
+        Ok(errors)
+    }
+
+    /// Removes everything we added.
+    pub fn clear(&mut self) {
+        if let Err(e) = self.apply(Plan::default()) {
+            crate::warning!("nftables: error deleting the firewall rules: {}", e);
+        }
+    }
+
+    pub fn interception_loaded(&self) -> bool {
+        match core::exec(&self.bin, &["-a", "list", "table", "inet", TABLE]) {
+            Ok(out) => interception_ok(&Ruleset::parse(&out)),
+            Err(e) => {
+                crate::debug!("nftables: error listing the interception rules: {}", e);
+                false
+            }
+        }
+    }
+}
+
+/// Keeps the "Error: ..." parts of nft's stderr.
+fn nft_error(msg: &str) -> String {
+    let errors: Vec<&str> = msg
+        .lines()
+        .filter_map(|l| l.split_once("Error: ").map(|(_, e)| e.trim()))
+        .collect();
+    if errors.is_empty() {
+        msg.trim().to_string()
+    } else {
+        errors.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firewall::config::{ExprStatement, ExprValues, Expressions, FwChains, FwRule};
+
+    const SYSTEM_FW: &str = include_str!("../../../../data/system-fw.json");
+
+    fn chain(name: &str, table: &str, family: &str, ctype: &str, hook: &str) -> FwChain {
+        FwChain {
+            name: name.to_string(),
+            table: table.to_string(),
+            family: family.to_string(),
+            r#type: ctype.to_string(),
+            hook: hook.to_string(),
+            policy: "accept".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn rule(uuid: &str, name: &str, values: &[(&str, &str)], target: &str) -> FwRule {
+        let values = values
+            .iter()
+            .map(|(k, v)| ExprValues {
+                key: k.to_string(),
+                value: v.to_string(),
+            })
+            .collect();
+        FwRule {
+            uuid: uuid.to_string(),
+            enabled: true,
+            expressions: vec![Expressions {
+                statement: Some(ExprStatement {
+                    op: String::new(),
+                    name: name.to_string(),
+                    values,
+                }),
+            }],
+            target: target.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn config(chains: Vec<FwChain>) -> SystemConfig {
+        SystemConfig {
+            enabled: true,
+            version: 1,
+            system_rules: vec![FwChains { rule: None, chains }],
+        }
+    }
+
+    #[test]
+    fn interception_script() {
+        let plan = Plan::new(None, Some((0, true)));
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        assert_eq!(
+            s.text,
+            "add table inet opensnitch
+delete table inet opensnitch
+table inet opensnitch {
+\tchain filter_input {
+\t\ttype filter hook input priority 0; policy accept;
+\t\tudp sport 53 queue num 0 bypass comment \"opensnitch-key-interception\"
+\t}
+\tchain mangle_output {
+\t\ttype route hook output priority -150; policy accept;
+\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"opensnitch-key-interception\"
+\t}
+}
+"
+        );
+        assert_eq!(s.owned, BTreeSet::from([TableId::opensnitch()]));
+
+        let plan = Plan::new(None, Some((3, false)));
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        assert!(s.text.contains("udp sport 53 queue num 3 comment"));
+        assert!(!s.text.contains("bypass"));
+    }
+
+    #[test]
+    fn default_config_plan() {
+        let cfg = SystemConfig::parse(SYSTEM_FW).unwrap();
+        let plan = Plan::new(Some(&cfg), Some((0, true)));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.tables.len(), 1);
+        let t = &plan.tables[0];
+        assert_eq!(t.id, TableId::opensnitch());
+        let names: Vec<&str> = t.chains.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "filter_forward",
+                "filter_output",
+                "filter_input",
+                "filter_prerouting",
+                "mangle_prerouting",
+                "mangle_postrouting",
+                "nat_prerouting",
+                "nat_postrouting",
+                "nat_input",
+                "nat_output",
+                "mangle_output",
+                "mangle_forward"
+            ]
+        );
+        let spec = |n: &str| {
+            t.chains
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap()
+                .base
+                .as_ref()
+                .unwrap()
+                .spec()
+        };
+        assert_eq!(
+            spec("filter_forward"),
+            "type filter hook forward priority 0; policy accept;"
+        );
+        assert_eq!(
+            spec("mangle_prerouting"),
+            "type filter hook prerouting priority -150; policy accept;"
+        );
+        // the configured mangle_output (type filter) wins over the interception one (type route)
+        assert_eq!(
+            spec("mangle_output"),
+            "type filter hook output priority -150; policy accept;"
+        );
+        assert_eq!(
+            spec("nat_prerouting"),
+            "type nat hook prerouting priority -100; policy accept;"
+        );
+        assert_eq!(
+            spec("nat_postrouting"),
+            "type nat hook postrouting priority 100; policy accept;"
+        );
+        assert_eq!(spec("nat_input"), "type nat hook input priority 100; policy accept;");
+        assert_eq!(spec("nat_output"), "type nat hook output priority 100; policy accept;");
+
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        let expected_input = "\tchain filter_input {
+\t\ttype filter hook input priority 0; policy accept;
+\t\tudp sport 53 queue num 0 bypass comment \"opensnitch-key-interception\"
+\t}
+";
+        assert!(s.text.contains(expected_input), "{}", s.text);
+        let expected_output = "\tchain mangle_output {
+\t\ttype filter hook output priority -150; policy accept;
+\t\ticmp type { echo-request, echo-reply, destination-unreachable } accept comment \"opensnitch-key-system\"
+\t\ticmpv6 type { echo-request, echo-reply, destination-unreachable } accept comment \"opensnitch-key-system\"
+\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"opensnitch-key-interception\"
+\t}
+";
+        assert!(s.text.contains(expected_output), "{}", s.text);
+        // disabled rules are not added
+        assert!(!s.text.contains("51820"));
+        assert!(!s.text.contains("127.0.0.0"));
+
+        // without interception the system chains are kept
+        let plan = Plan::new(Some(&cfg), None);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        assert!(s.text.contains("\tchain mangle_output {"));
+        assert!(!s.text.contains(INTERCEPTION_KEY));
+
+        // disabled firewall: only interception
+        let cfg = SystemConfig { enabled: false, ..cfg };
+        assert_eq!(Plan::new(Some(&cfg), Some((0, true))), Plan::new(None, Some((0, true))));
+    }
+
+    #[test]
+    fn invalid_rules_are_reported() {
+        let mut c = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        c.rules = vec![
+            rule("good", "tcp", &[("dport", "22")], "accept"),
+            rule("bad-port", "tcp", &[("dport", "ssh")], "accept"),
+            rule("bad-verdict", "udp", &[("dport", "53")], "stop"),
+            rule("bad-stmt", "foo", &[], "accept"),
+        ];
+        let mut disabled = rule("disabled", "foo", &[], "accept");
+        disabled.enabled = false;
+        c.rules.push(disabled);
+        let plan = Plan::new(Some(&config(vec![c])), None);
+        assert_eq!(plan.errors.len(), 3, "{:?}", plan.errors);
+        assert!(plan.errors[0].ends_with("(bad-port)"));
+        assert!(plan.errors[1].ends_with("(bad-verdict)"));
+        assert!(plan.errors[2].ends_with("(bad-stmt)"));
+        let rules = &plan.tables[0].chains[0].rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].text, "tcp dport 22 accept");
+
+        let bad_chains = vec![
+            chain("", "opensnitch", "inet", "filter", "input"),
+            chain("c", "opensnitch", "", "filter", "input"),
+            chain("c", "opensnitch", "foo", "filter", "input"),
+            chain("c", "bad table", "inet", "filter", "input"),
+            chain("c", "t", "inet", "natdest", "forward"),
+            chain("c", "t", "netdev", "filter", "input"),
+            chain("c", "t", "arp", "filter", "forward"),
+            chain("c", "t", "bridge", "filter", "ingress"),
+            FwChain {
+                priority: "10; flush ruleset".to_string(),
+                ..chain("c", "t", "inet", "filter", "input")
+            },
+        ];
+        let plan = Plan::new(Some(&config(bad_chains)), None);
+        assert_eq!(plan.errors.len(), 9, "{:?}", plan.errors);
+        assert!(plan.tables.is_empty());
+    }
+
+    #[test]
+    fn chain_priorities() {
+        let base = |family: &str, ctype: &str, hook: &str| {
+            chain_base(&chain("c", "t", family, ctype, hook))
+                .unwrap()
+                .map(|b| (b.ctype, b.hook, b.priority))
+        };
+        let b = |t: &'static str, h: &str, p: i32| Some((t, h.to_string(), p.to_string()));
+        assert_eq!(base("inet", "", ""), None);
+        assert_eq!(base("inet", "filter", "input"), b("filter", "input", 0));
+        assert_eq!(base("inet", "mangle", "output"), b("filter", "output", -150));
+        assert_eq!(base("inet", "raw", "prerouting"), b("filter", "prerouting", -300));
+        assert_eq!(base("inet", "conntrack", "prerouting"), b("filter", "prerouting", -200));
+        assert_eq!(base("inet", "conntrack", "postrouting"), b("nat", "postrouting", 300));
+        assert_eq!(base("inet", "conntrack", "input"), b("filter", "input", i32::MAX));
+        assert_eq!(base("ip", "natdest", "prerouting"), b("nat", "prerouting", -100));
+        assert_eq!(base("ip", "natsource", "postrouting"), b("nat", "postrouting", 100));
+        assert_eq!(base("inet", "security", "input"), b("filter", "input", 50));
+        assert_eq!(base("inet", "selinux", "input"), b("filter", "input", 225));
+        assert_eq!(base("inet", "selinux", "postrouting"), b("filter", "postrouting", -225));
+        assert_eq!(base("bridge", "filter", "prerouting"), b("filter", "prerouting", -300));
+        assert_eq!(base("bridge", "filter", "forward"), b("filter", "forward", -200));
+        assert_eq!(base("netdev", "filter", "ingress"), b("filter", "ingress", 0));
+        assert_eq!(base("inet", "Filter", "OUTPUT"), b("filter", "output", 0));
+        assert_eq!(base("inet", "filter", "egress"), b("filter", "output", 0));
+
+        let mut c = chain("c", "t", "inet", "filter", "input");
+        c.priority = "-5".to_string();
+        c.policy = "DROP".to_string();
+        assert_eq!(
+            chain_base(&c).unwrap().unwrap().spec(),
+            "type filter hook input priority -5; policy drop;"
+        );
+        c.priority = "mangle".to_string();
+        assert_eq!(chain_base(&c).unwrap().unwrap().priority, "mangle");
+    }
+
+    #[test]
+    fn regular_chains_counters_and_jumps() {
+        let mut out = chain("output", "mytable", "ip", "filter", "output");
+        let mut cnt = rule("cnt", "counter", &[("name", "out-counter")], "");
+        cnt.expressions.push(Expressions {
+            statement: Some(ExprStatement {
+                name: "notrack".to_string(),
+                ..Default::default()
+            }),
+        });
+        out.rules = vec![rule("j", "tcp", &[("dport", "80")], "jump"), cnt];
+        out.rules[0].target_parameters = "web".to_string();
+        let mut web = chain("web", "mytable", "ip", "", "");
+        web.rules = vec![rule("l", "log", &[("prefix", "web")], "accept")];
+        let plan = Plan::new(Some(&config(vec![out, web])), None);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        assert_eq!(
+            s.text,
+            "add table ip mytable
+delete table ip mytable
+table ip mytable {
+\tcounter out-counter {
+\t}
+\tchain output {
+\t\ttype filter hook output priority 0; policy accept;
+\t\ttcp dport 80 jump web comment \"opensnitch-key-system\"
+\t\tcounter name \"out-counter\" notrack comment \"opensnitch-key-system\"
+\t}
+\tchain web {
+\t\tlog prefix \"web\" accept comment \"opensnitch-key-system\"
+\t}
+}
+"
+        );
+        assert_eq!(s.owned, BTreeSet::from([TableId::new("ip", "mytable")]));
+    }
+
+    const LISTING: &str = r#"table inet filter { # handle 1
+	counter cnt1 { # handle 3
+		packets 0 bytes 0
+	}
+
+	counter opensnitch { # handle 8
+		packets 0 bytes 0
+	}
+
+	set blocked { # handle 4
+		type ipv4_addr
+		elements = { 1.1.1.1, 2.2.2.2,
+			     3.3.3.3 }
+	}
+
+	chain input { # handle 1
+		type filter hook input priority filter; policy drop;
+		tcp dport 443 accept comment "opensnitch-key-system" # handle 10
+		tcp dport { 80, 8080 } counter name "opensnitch" accept comment "opensnitch-key-system" # handle 9
+		tcp dport 22 accept comment "my { rule # handle 99" # handle 5
+		ip saddr @blocked drop # handle 6
+	}
+
+	chain newchain { # handle 7
+		tcp dport 443 accept comment "opensnitch-key-system" # handle 11
+	}
+}
+table inet opensnitch { # handle 2
+	chain filter_input { # handle 1
+		type filter hook input priority filter; policy accept;
+		udp sport 53 queue flags bypass to 0 comment "opensnitch-key-interception" # handle 4
+		tcp dport 22 accept comment "opensnitch-key-system" # handle 5
+	}
+	chain mangle_output { # handle 2
+		type route hook output priority mangle; policy accept;
+		icmp type echo-request accept comment "opensnitch-key-system" # handle 6
+		meta l4proto != tcp ct state established,related queue flags bypass to 0 comment "opensnitch-key-interception" # handle 7
+		tcp flags & (fin | syn | rst | ack) == syn queue flags bypass to 0 comment "opensnitch-key-interception" # handle 8
+	}
+}
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+table ip filter { # handle 3
+	chain OUTPUT { # handle 1
+		type filter hook output priority filter; policy accept;
+		meta l4proto icmp counter packets 0 bytes 0 accept # handle 2
+	}
+}
+"#;
+
+    #[test]
+    fn parse_listing() {
+        let rs = Ruleset::parse(LISTING);
+        assert_eq!(rs.tables.len(), 3);
+        let filter = &rs.tables[0];
+        assert_eq!(filter.id, TableId::new("inet", "filter"));
+        assert_eq!(filter.counters, ["cnt1", "opensnitch"]);
+        assert_eq!(filter.chains.len(), 2);
+        let input = &filter.chains[0];
+        assert_eq!(input.spec.as_deref(), Some("type filter hook input priority filter;"));
+        assert_eq!(input.policy.as_deref(), Some("drop"));
+        let handles: Vec<(u64, bool)> = input.rules.iter().map(|r| (r.handle, r.ours())).collect();
+        assert_eq!(handles, [(10, true), (9, true), (5, false), (6, false)]);
+        assert_eq!(input.rules[2].comment.as_deref(), Some("my { rule # handle 99"));
+        assert_eq!(filter.chains[1].spec, None);
+        assert_eq!(
+            rs.chain(&TableId::new("ip", "filter"), "OUTPUT").unwrap().rules[0].handle,
+            2
+        );
+        assert!(interception_ok(&rs));
+    }
+
+    #[test]
+    fn interception_checks() {
+        assert!(!interception_ok(&Ruleset::default()));
+        // DNS rule not first
+        let moved = LISTING.replace("comment \"opensnitch-key-interception\" # handle 4", "# handle 4");
+        let moved = moved.replace(
+            "tcp dport 22 accept comment \"opensnitch-key-system\" # handle 5",
+            "udp sport 53 queue comment \"opensnitch-key-interception\" # handle 5",
+        );
+        assert!(!interception_ok(&Ruleset::parse(&moved)));
+        // a rule appended after the queue rules
+        let last = "== syn queue flags bypass to 0 comment \"opensnitch-key-interception\" # handle 8\n";
+        let appended = LISTING.replace(last, &format!("{last}\t\taccept # handle 9\n"));
+        assert!(!interception_ok(&Ruleset::parse(&appended)));
+        // missing rule
+        let missing = LISTING.replace("comment \"opensnitch-key-interception\" # handle 4", "# handle 4");
+        assert!(!interception_ok(&Ruleset::parse(&missing)));
+    }
+
+    #[test]
+    fn foreign_tables() {
+        let cur = Ruleset::parse(LISTING);
+        let mut input = chain("input", "filter", "inet", "filter", "input");
+        input.rules = vec![
+            rule("a", "tcp", &[("dport", "80")], "accept"),
+            rule("b", "udp", &[("dport", "53")], "drop"),
+        ];
+        let mut new = chain("mychain", "filter", "inet", "", "");
+        new.rules = vec![rule("c", "counter", &[("name", "mine")], "accept")];
+        let nat = chain("post", "nat", "ip", "natsource", "postrouting");
+        let plan = Plan::new(Some(&config(vec![input, new, nat])), Some((0, true)));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+
+        let mut nft = Nft::default();
+        let s = nft.script(&plan, &cur, &|_| true, &|_| true);
+        // stale rules of ours in other tables are deleted, the user's chain policy is changed,
+        // a missing table is created (and owned), the opensnitch table is re-created
+        let (head, osn) = s.text.split_once("add table inet opensnitch\n").unwrap();
+        assert_eq!(
+            head,
+            "delete rule inet filter input handle 10
+delete rule inet filter input handle 9
+delete rule inet filter newchain handle 11
+add counter inet filter mine
+add chain inet filter input { type filter hook input priority filter; policy accept; }
+insert rule inet filter input udp dport 53 drop comment \"opensnitch-key-system\"
+insert rule inet filter input tcp dport 80 accept comment \"opensnitch-key-system\"
+add chain inet filter mychain
+insert rule inet filter mychain counter name \"mine\" accept comment \"opensnitch-key-system\"
+add table ip nat
+delete table ip nat
+table ip nat {
+\tchain post {
+\t\ttype nat hook postrouting priority 100; policy accept;
+\t}
+}
+"
+        );
+        assert!(osn.starts_with("delete table inet opensnitch\ntable inet opensnitch {\n\tchain filter_input {"));
+        assert_eq!(
+            s.owned,
+            BTreeSet::from([TableId::opensnitch(), TableId::new("ip", "nat")])
+        );
+        assert_eq!(
+            s.chains,
+            [
+                ForeignChain {
+                    table: TableId::new("inet", "filter"),
+                    name: "input".to_string(),
+                    created: false,
+                    spec: Some("type filter hook input priority filter;".to_string()),
+                    policy: Some("drop".to_string()),
+                },
+                ForeignChain {
+                    table: TableId::new("inet", "filter"),
+                    name: "mychain".to_string(),
+                    created: true,
+                    spec: None,
+                    policy: None,
+                },
+            ]
+        );
+        assert_eq!(
+            s.counters,
+            BTreeSet::from([(TableId::new("inet", "filter"), "mine".to_string())])
+        );
+        nft.commit(s);
+
+        // cleaning up: owned tables deleted, policy restored, created chain and counter deleted
+        let after = r#"table inet filter { # handle 1
+	counter mine { # handle 12
+	}
+	chain input { # handle 1
+		type filter hook input priority filter; policy accept;
+		tcp dport 80 accept comment "opensnitch-key-system" # handle 20
+		udp dport 53 drop comment "opensnitch-key-system" # handle 21
+		tcp dport 22 accept # handle 5
+	}
+	chain mychain { # handle 7
+		counter name "mine" accept comment "opensnitch-key-system" # handle 22
+	}
+}
+table inet opensnitch { # handle 30
+}
+table ip nat { # handle 31
+}
+"#;
+        let s = nft.script(&Plan::default(), &Ruleset::parse(after), &|_| true, &|_| true);
+        assert_eq!(
+            s.text,
+            "delete table inet opensnitch
+delete table ip nat
+delete rule inet filter input handle 20
+delete rule inet filter input handle 21
+delete rule inet filter mychain handle 22
+add chain inet filter input { type filter hook input priority filter; policy drop; }
+delete chain inet filter mychain
+delete counter inet filter mine
+"
+        );
+        assert_eq!(
+            s,
+            Script {
+                text: s.text.clone(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn keep_filters() {
+        let mut c = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        c.rules = vec![
+            rule("a", "tcp", &[("dport", "1")], "accept"),
+            rule("b", "tcp", &[("dport", "2")], "accept"),
+        ];
+        let other = chain("other", "opensnitch", "inet", "filter", "forward");
+        let plan = Plan::new(Some(&config(vec![c, other])), Some((0, false)));
+        let b = plan.chains().flat_map(|c| &c.rules).find(|r| r.id == "b").unwrap().n;
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| false, &|r| r.n == b);
+        assert!(s.text.contains("udp sport 53 queue num 0 comment"));
+        assert!(s.text.contains("tcp dport 2 accept"));
+        assert!(!s.text.contains("tcp dport 1 accept"));
+        assert!(!s.text.contains("chain other"));
+    }
+
+    #[test]
+    fn nft_errors() {
+        let msg = "nft: /dev/stdin:3:3-14: Error: Could not process rule: Operation not supported\n\
+                   \t\tmeta nftrace 1 accept\n\t\t^^^^^^^^^^^^";
+        assert_eq!(nft_error(msg), "Could not process rule: Operation not supported");
+        assert_eq!(nft_error("nft: boom"), "nft: boom");
+    }
+}

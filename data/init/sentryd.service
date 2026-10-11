@@ -1,0 +1,17 @@
+[Unit]
+Description=Sentry application firewall daemon (OpenSnitch compatible)
+Documentation=https://github.com/nsptfr/sentry
+Wants=network.target
+After=network.target
+
+[Service]
+Type=simple
+PermissionsStartOnly=true
+ExecStartPre=/bin/mkdir -p /etc/opensnitchd/rules
+ExecStart=/usr/local/bin/sentryd --rules-path /etc/opensnitchd/rules
+Restart=always
+RestartSec=30
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

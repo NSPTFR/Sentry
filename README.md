@@ -1,2 +1,155 @@
 # Sentry
-rewritting OpenSnitch in Rust
+
+Sentry is a rewrite in Rust of the [OpenSnitch](https://github.com/evilsocket/opensnitch)
+daemon: an interactive application firewall for Linux. It intercepts every new
+outgoing connection, finds the process behind it, and allows or denies it
+according to your rules. Connections no rule covers are sent to the GUI so you
+can decide what to do.
+
+Sentry speaks the same gRPC protocol (`proto/ui.proto`) and reads the same
+configuration, rule and firewall files as OpenSnitch. The upstream Python GUI
+(`opensnitch-ui`) can drive it as is, and existing `/etc/opensnitchd` setups
+keep working.
+
+## Features
+
+| Area | Status |
+| --- | --- |
+| NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
+| Process lookup | `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and validated by start time, so a reused PID is never mistaken for the old process. |
+| Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
+| Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
+| DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. |
+| GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
+| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. The daemon only deletes what it created; it never flushes the ruleset. |
+| Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
+| Event loggers | syslog, remote and remote_syslog (TCP/UDP), in CSV, JSON, RFC5424 or RFC3164 format. |
+| Socket kill / conntrack flush | `SOCK_DESTROY` for `reject` verdicts and conntrack flush (`FlushConnsOnStart`). |
+
+### Not ported
+
+- **eBPF and audit process monitors**: only the `proc` method exists. If the
+  config asks for `ebpf` or `audit`, Sentry warns and falls back to `proc`.
+- **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
+  intercepted DNS responses only, as in upstream's default path.
+- Profiling flags (`-cpu-profile`, `-mem-profile`, `-trace-file`).
+- The downloader and IOC-scanner tasks: they're recognized in the tasks file
+  but skipped with a warning.
+
+### Differences from upstream
+
+- **nftables queue syntax:** queue rules use `queue num N bypass`, which old
+  `nft` releases (0.9.x) also accept.
+- **Rule placement:** the `Position` of system firewall rules is kept in the
+  file but not used. Rules are applied in file order.
+- **iptables system rules:** only the legacy `Rule` entries of
+  `system-fw.json` are applied, directly in the named chain. They now honour
+  `Enabled`.
+- **`stop` verdict:** `nft` can't express it, so rules using it are reported as
+  errors.
+- **pid-monitor:** the task ends with an error when the process exits.
+
+## Layout
+
+```
+proto/ui.proto              gRPC protocol shared with the GUI (unchanged from upstream)
+crates/sentry-proto         generated tonic/prost bindings (protoc is vendored)
+crates/sentryd              the daemon (library + `sentryd` binary)
+  src/netfilter             NFQUEUE over raw nfnetlink
+  src/netlink               sock_diag lookups, SOCK_DESTROY, conntrack flush
+  src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
+  src/procmon               /proc inspection, inode -> pid lookup, process cache
+  src/conman.rs             connection = packet + process
+  src/rule                  operators, lists, aliases, loader (live reload)
+  src/firewall              nftables / iptables management, system-fw.json
+  src/ui                    gRPC client to the GUI: ping, ask, alerts, notifications
+  src/tasks                 GUI-driven monitor tasks
+  src/statistics.rs, loggers.rs, config.rs, log.rs
+data/                       default config, system firewall config, aliases, rules, systemd unit
+scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
+```
+
+## Building
+
+```sh
+cargo build --release
+# binary: target/release/sentryd
+```
+
+You need Rust 1.80 or newer. `protoc` comes vendored through `protoc-bin-vendored`,
+so no system packages are required to build.
+
+## Installing
+
+```sh
+sudo install -m 755 target/release/sentryd /usr/local/bin/
+sudo mkdir -p /etc/opensnitchd/rules
+sudo cp data/default-config.json data/system-fw.json data/network_aliases.json /etc/opensnitchd/
+sudo cp data/rules/*.json /etc/opensnitchd/rules/
+sudo cp data/init/sentryd.service /etc/systemd/system/
+sudo systemctl enable --now sentryd
+```
+
+Then start the OpenSnitch GUI (`opensnitch-ui`). By default it listens on
+`unix:///tmp/osui.sock`, which is the address in `default-config.json`.
+
+Requirements: Linux with `CONFIG_NETFILTER_NETLINK_QUEUE`, `CONFIG_INET_DIAG`
+(plus `CONFIG_INET_DIAG_DESTROY` for `reject`), and `nft` or `iptables`
+installed. Run `sentryd --check-requirements` to check your kernel.
+
+## Usage
+
+```
+sentryd [--config-file /etc/opensnitchd/default-config.json] [--rules-path DIR]
+        [--ui-socket unix:///tmp/osui.sock] [--queue-num N] [--workers 16]
+        [--fw-config-file FILE] [--aliases-file FILE] [--no-live-reload]
+        [--log-file FILE] [--log-utc true|false] [--log-micro]
+        [--debug | --warning | --important | --error] [--check-requirements]
+```
+
+Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
+
+### Configuration
+
+`default-config.json` uses the same schema as OpenSnitch. Notable keys:
+
+- `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` or `host:port`.
+- `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
+  `SkipVerify` isn't supported; Sentry always verifies the server certificate.
+- `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
+- `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
+  which leaves the system firewall alone. In that case you must queue traffic
+  to `FwOptions.QueueNum` yourself.
+- `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
+  `MonitorInterval`.
+- `Rules.Path`, `Rules.EnableChecksums`, `Stats`, `Server.Loggers`,
+  `Internal.FlushConnsOnStart`, `Tasks.ConfigPath`.
+
+Edits to the file are picked up live, and so are changes the GUI pushes.
+
+## Testing
+
+```sh
+cargo test                       # unit tests + gRPC client integration test (no root needed)
+cargo build
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+```
+
+The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI
+gRPC server on a unix socket. It covers subscription, pings with statistics,
+queued alerts, AskRule, rule changes and deletions, config changes, and
+starting and stopping tasks.
+
+The e2e script runs the real daemon inside a throw-away network namespace. It
+queues UDP traffic with iptables and checks that a deny rule matched on the
+process path really drops packets, while other traffic gets the default action.
+In `iptables` mode the daemon also installs its own interception rules, and the
+script checks that they're removed when it exits.
+
+The firewall tests check the generated nft scripts and iptables commands. They
+don't need root and never touch the live ruleset.
+
+## License
+
+GPL-3.0-or-later, like OpenSnitch, from which this project is derived.
