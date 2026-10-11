@@ -70,7 +70,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `rules.save` | `{node \| all:true, rule, oldName?}` | async; CHANGE_RULE (+ DELETE_RULE of `oldName` when renamed). Validated first. Listed once the daemon accepted it |
 | `rules.enable` | `{node, name, enabled}` | async; ENABLE_RULE / DISABLE_RULE |
 | `rules.delete` | `{node, name}` | async; DELETE_RULE |
-| `rules.duplicate` | `{node, names: [] \| name}` | async; `{names, name}` (`name`: the first); saves copies named `<base>-duplicated-N`, unique among the node's rules and the copies being sent (also by earlier calls still running) |
+| `rules.duplicate` | `{node, names: [] \| name}` | async; `{names, name, errors}` (`name`: the first copy; `errors`: one line per rule that could not be copied: unknown, invalid or refused by the daemon); saves copies named `<base>-duplicated-N`, unique among the node's rules and the copies being sent (also by earlier calls still running). An error only when no copy was made |
 | `rules.exportText` | `{node, names: []}` | text for the clipboard (upstream JSON) |
 | `rules.export` | `{dir, node?, names?}` | `{exported}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700) |
 | `rules.import` | `{dir, node? \| all}` | async; `{nodes, rules}`. The `*.json` files of `dir`, or of its only subfolder with some (the Export All layout; several: an error naming them). One CHANGE_RULE per node; when the daemon refuses some, each rule is sent again alone: the error names the refused ones, and only the accepted ones are listed |

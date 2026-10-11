@@ -2273,3 +2273,51 @@ async fn exports_are_private() {
         "{done}"
     );
 }
+
+/// rules.duplicate copies what it can: an unknown, invalid or refused rule
+/// is reported in `errors` beside the copies made; nothing copied is an
+/// error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_copies_what_it_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut weird = simple_rule("weird", "dest.port", "22");
+    weird.action = "maybe".into();
+    let rules = vec![
+        simple_rule("a", "dest.port", "80"),
+        simple_rule("bad-b", "dest.port", "81"),
+        weird,
+    ];
+    let (core, node, _) = rules_daemon(dir.path(), rules).await;
+    let mut bus = core.bus.subscribe();
+    let run = |args: Value| {
+        core.call("rules.duplicate", args)
+            .map(|r| r["pending"].as_u64().unwrap())
+    };
+
+    let t = run(json!({"node": node, "names": ["gone", "a", "weird", "bad-b"]})).unwrap();
+    let res = job_result(&mut bus, t).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["result"]["names"], json!(["a-duplicated-0"]));
+    let errors = res["result"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3, "{res}");
+    assert_eq!(errors[0], "unknown rule gone");
+    assert!(errors[1].as_str().unwrap().starts_with("weird: "), "{res}");
+    assert!(errors[2].as_str().unwrap().starts_with("bad-b-duplicated-0: "), "{res}");
+    let listed = names(&core.query("rules", &json!({})).unwrap());
+    assert!(listed.contains(&"a-duplicated-0".to_string()), "{listed:?}");
+
+    // nothing to copy, or nothing copied: an error
+    assert_eq!(
+        run(json!({"node": node, "names": ["gone", "weird"]})).unwrap_err(),
+        "unknown rule gone\nweird: invalid action \"maybe\""
+    );
+    assert!(run(json!({"node": node, "names": []})).is_err());
+    let t = run(json!({"node": node, "name": "bad-b"})).unwrap();
+    let res = job_result(&mut bus, t).await;
+    assert_eq!(res["ok"], false);
+    assert!(res["error"].as_str().unwrap().starts_with("bad-b-duplicated-"), "{res}");
+    // the names reserved for the refused copies are free again
+    let t = run(json!({"node": node, "name": "a"})).unwrap();
+    assert_eq!(job_result(&mut bus, t).await["result"]["name"], "a-duplicated-1");
+    core.stop();
+}

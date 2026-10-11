@@ -1110,24 +1110,31 @@ impl Core {
             "rules.duplicate" => {
                 // {node, names: [] | name}: copies named <base>-duplicated-N,
                 // unique among the node's rules and the copies being sent.
+                // A rule that can't be copied doesn't stop the others: the
+                // result lists the copies made ("names") and the "errors";
+                // it is an error only when nothing was copied.
                 let addr = arg_str(&args, "node")?.to_string();
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
                 let names: Vec<String> = match args.get("names") {
                     Some(v) => serde_json::from_value(v.clone()).map_err(err)?,
                     None => vec![arg_str(&args, "name")?.to_string()],
                 };
+                if names.is_empty() {
+                    return Err("missing argument \"names\"".into());
+                }
                 let mut copies = Vec::new();
+                let mut errors = Vec::new();
                 for name in &names {
-                    let r = n
-                        .rules
-                        .get(name)
-                        .cloned()
-                        .ok_or_else(|| format!("unknown rule {name}"))?;
-                    rulebuilder::validate(&r).map_err(|e| format!("{name}: {e}"))?;
-                    copies.push(r);
+                    match n.rules.get(name) {
+                        None => errors.push(format!("unknown rule {name}")),
+                        Some(r) => match rulebuilder::validate(r) {
+                            Ok(()) => copies.push(r.clone()),
+                            Err(e) => errors.push(format!("{name}: {e}")),
+                        },
+                    }
                 }
                 if copies.is_empty() {
-                    return Err("missing argument \"names\"".into());
+                    return Err(errors.join("\n"));
                 }
                 let mut taken = Vec::new();
                 for r in &mut copies {
@@ -1146,7 +1153,7 @@ impl Core {
                 let bus = self.bus.clone();
                 Ok(self.spawn_job(async move {
                     let mut done = Vec::new();
-                    let mut errors = Vec::new();
+                    let mut errors = errors;
                     for r in &copies {
                         match n.change_rule(&addr, r).await {
                             Ok(()) => done.push(r.name.clone()),
@@ -1157,10 +1164,10 @@ impl Core {
                     if !done.is_empty() {
                         bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
                     }
-                    if errors.is_empty() {
-                        Ok(json!({"name": done[0], "names": done}))
-                    } else {
+                    if done.is_empty() {
                         Err(errors.join("\n"))
+                    } else {
+                        Ok(json!({"name": done[0], "names": done, "errors": errors}))
                     }
                 }))
             }
