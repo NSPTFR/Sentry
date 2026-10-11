@@ -1215,3 +1215,44 @@ async fn tls_on_a_unix_socket() {
     assert!(plain.is_err());
     core.stop();
 }
+
+/// A daemon refusing to pause interception keeps it on: the node shows
+/// that again once the job fails (the tray relies on it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_interception_change_is_reverted() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("t.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let (_client, tx, mut stream) = local_daemon(sock).await;
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+    let interception = || core.call("node.get", json!({"node": "unix:/local"})).unwrap()["interception"].clone();
+    assert_eq!(interception(), true);
+
+    let mut rx = core.bus.subscribe();
+    let r = core
+        .call("node.interception", json!({"all": true, "enable": false}))
+        .unwrap();
+    let token = r["pending"].as_u64().unwrap();
+    assert_eq!(interception(), false);
+    let ntf = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("notification")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ntf.r#type, pb::Action::DisableInterception as i32);
+    tx.send(pb::NotificationReply {
+        id: ntf.id,
+        code: pb::NotificationReplyCode::Error as i32,
+        data: "permission denied".into(),
+    })
+    .await
+    .unwrap();
+    let res = job_result(&mut rx, token).await;
+    assert_eq!(res["ok"], false);
+    assert!(res["error"].as_str().unwrap().contains("permission denied"), "{res}");
+    assert_eq!(interception(), true);
+    core.stop();
+}

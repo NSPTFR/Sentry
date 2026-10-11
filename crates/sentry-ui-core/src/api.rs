@@ -445,16 +445,27 @@ impl Core {
 
     /// Sends a notification to each node and collects their replies.
     fn notify_nodes(&self, nodes: Vec<String>, ntf: pb::Notification) -> Value {
+        self.notify_nodes_or(nodes, ntf, |_| {})
+    }
+
+    /// `notify_nodes`, calling `failed(addr)` for each node that didn't
+    /// apply the notification.
+    fn notify_nodes_or<F>(&self, nodes: Vec<String>, ntf: pb::Notification, failed: F) -> Value
+    where
+        F: Fn(&str) + Send + 'static,
+    {
         let n = self.nodes.clone();
         self.spawn_job(async move {
             let mut errors = Vec::new();
             for addr in &nodes {
-                match n.request(addr, ntf.clone(), REPLY_TIMEOUT).await {
-                    Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
-                        errors.push(format!("{addr}: {}", r.data))
-                    }
-                    Ok(_) => {}
-                    Err(e) => errors.push(format!("{addr}: {e}")),
+                let error = match n.request(addr, ntf.clone(), REPLY_TIMEOUT).await {
+                    Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => Some(r.data),
+                    Ok(_) => None,
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(e) = error {
+                    failed(addr);
+                    errors.push(format!("{addr}: {e}"));
                 }
             }
             if errors.is_empty() {
@@ -744,11 +755,17 @@ impl Core {
                     }
                 }
                 self.bus.publish(bus::TOPIC_NODES, Value::Null);
-                Ok(self.notify_nodes(
+                let (n, b) = (self.nodes.clone(), self.bus.clone());
+                Ok(self.notify_nodes_or(
                     nodes,
                     pb::Notification {
                         r#type: action as i32,
                         ..Default::default()
+                    },
+                    // The daemon kept its state (e.g. the tray's switch).
+                    move |addr| {
+                        n.update(addr, |node| node.firewall_running = !enable);
+                        b.publish(bus::TOPIC_NODES, Value::Null);
                     },
                 ))
             }
