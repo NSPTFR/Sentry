@@ -121,7 +121,7 @@ impl Core {
                 };
                 core.nodes.expire(timeout.max(2));
                 purge_at += 1;
-                if purge_at % 30 == 0 {
+                if purge_at.is_multiple_of(30) {
                     if let Err(e) = core.db().purge(max_days, max_rows) {
                         eprintln!("database purge error: {e}");
                     }

@@ -283,7 +283,7 @@ async fn main() -> anyhow::Result<()> {
             {
                 break;
             }
-            if ask_every > 0 && i as u64 % ask_every == 0 {
+            if ask_every > 0 && (i as u64).is_multiple_of(ask_every) {
                 let mut c2 = client.clone();
                 let c = conn(i);
                 tokio::spawn(async move {
