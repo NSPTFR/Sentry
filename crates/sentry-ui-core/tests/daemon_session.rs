@@ -2210,3 +2210,38 @@ async fn node_changes_apply_once_accepted() {
     assert!(core.call("node.forget", json!({"node": node})).is_err());
     core.stop();
 }
+
+/// rules.fromEvent returns the choices the rule really uses: no port
+/// condition for a port-less event, the fallback target of a path-less one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_from_event_answer_matches_the_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let icmp = json!({"node": "unix:/local", "protocol": "icmp", "dst_ip": "198.51.100.10", "dst_port": 0,
+        "uid": 0, "pid": 2000, "process": "/usr/bin/ping"});
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": icmp, "action": "deny", "target": "process_path", "checkDstPort": true}),
+        )
+        .unwrap();
+    assert_eq!(r["summary"], "deny always: process.path is /usr/bin/ping");
+    assert_eq!(r["answer"]["checkDstPort"], false);
+    assert_eq!(r["answer"]["target"], "process_path");
+
+    let pathless = json!({"node": "unix:/local", "protocol": "tcp", "dst_ip": "198.51.100.10", "dst_port": 443});
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": pathless, "action": "deny", "target": "process_path", "checkDstPort": true}),
+        )
+        .unwrap();
+    assert_eq!(r["answer"]["target"], "dst_port");
+    assert_eq!(r["answer"]["checkDstPort"], false);
+    assert_eq!(r["rule"]["operator"]["operand"], "dest.port");
+}

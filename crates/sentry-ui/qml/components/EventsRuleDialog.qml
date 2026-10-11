@@ -91,7 +91,7 @@ Kirigami.Dialog {
             action: dialog.action,
             duration: dialog.duration,
             target: dialog.target,
-            checkDstPort: dialog.checkDstPort && dialog.target !== "dst_port",
+            checkDstPort: dialog.checkDstPort && dialog.target !== "dst_port" && (dialog.event.dst_port || 0) > 0,
             checkUid: dialog.checkUid && dialog.target !== "user_id",
             checkDstIp: dialog.checkDstIp && !dialog.targetIsDestination
         })
@@ -211,11 +211,12 @@ Kirigami.Dialog {
             // the label stays
             ColumnLayout {
                 Kirigami.FormData.label: qsTr("Also require:")
-                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : uidCheck
+                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : uidCheck.visible ? uidCheck : dstCheck
                 spacing: 0
                 QQC2.CheckBox {
                     id: portCheck
-                    visible: dialog.target !== "dst_port"
+                    // port-less events (ICMP): no "dest.port is 0" condition
+                    visible: dialog.target !== "dst_port" && (dialog.event.dst_port || 0) > 0
                     text: qsTr("Destination port %1").arg(dialog.event.dst_port || 0)
                     checked: dialog.checkDstPort
                     onToggled: {
@@ -234,6 +235,7 @@ Kirigami.Dialog {
                     }
                 }
                 QQC2.CheckBox {
+                    id: dstCheck
                     visible: !dialog.targetIsDestination
                     text: qsTr("Destination %1").arg(Format.destination(dialog.event.dst_host, dialog.event.dst_ip) || "")
                     checked: dialog.checkDstIp

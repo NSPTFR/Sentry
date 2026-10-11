@@ -1406,6 +1406,9 @@ impl Core {
                 if ans.dst_ip_target.is_empty() {
                     ans.dst_ip_target = ip_targets.first().map(|t| t.key.clone()).unwrap_or_default();
                 }
+                // the choices the rule really uses (a port-less event has no
+                // port condition...), so the dialog shows what it builds
+                let ans = rulebuilder::normalize(&ans, &c);
                 let existing = self.nodes.get(&text("node")).map(|n| n.rules).unwrap_or_default();
                 let rule = rulebuilder::build(&c, &ans, &existing);
                 Ok(json!({
