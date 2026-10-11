@@ -119,10 +119,10 @@ impl Statistics {
         inc(&mut c.by_uid, &con.user_id.to_string(), max_stats);
         inc(&mut c.by_executable, &con.process.path, max_stats);
 
+        let Some(r) = matched else { return };
         while c.events.len() >= max_events {
             c.events.pop_front();
         }
-        let Some(r) = matched else { return };
         let now = chrono::Local::now();
         c.events.push_back(pb::Event {
             time: now.format("%Y-%m-%d %H:%M:%S").to_string(),
