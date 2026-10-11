@@ -1,4 +1,593 @@
 import QtQuick
+import QtQuick.Controls as QQC2
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import org.sentry.ui
 
-Kirigami.Dialog {}
+/// Editor of a daemon's configuration (its default-config.json), sent with
+/// CHANGE_CONFIG. The keys it doesn't edit are kept as they are. With
+/// several nodes, the changes can be applied to all of them: each node keeps
+/// its own configuration and only gets the changed settings.
+Kirigami.Dialog {
+    id: dialog
+
+    /// Emitted once the configuration was sent and acknowledged.
+    signal saved()
+
+    /// Address of the node being edited ("": a sample configuration).
+    property string node: ""
+    property string nodeName: ""
+    /// The node's configuration as received.
+    property var config: ({})
+    /// Form values right after loading: the reference for changes.
+    property var initial: ({})
+    /// Connected nodes: [{addr, name}].
+    property var onlineNodes: []
+    property bool busy: false
+    property string errorText: ""
+
+    readonly property bool hasServer: dialog.config.Server !== null && typeof dialog.config.Server === "object"
+    /// Current form values, by dotted JSON path.
+    readonly property var values: dialog.readForm()
+    readonly property var changedKeys: Object.keys(dialog.values).filter(k => dialog.values[k] !== dialog.initial[k])
+    readonly property bool addressValid: !dialog.hasServer || String(dialog.values["Server.Address"] || "").trim().length > 0
+    readonly property bool serverChanged: dialog.changedKeys.some(k => k.startsWith("Server.Address") || k.startsWith("Server.Authentication"))
+    readonly property bool tls: authCombo.currentIndex > 0
+
+    readonly property var monitorMethods: [
+        { value: "ebpf", text: qsTr("eBPF (recommended)") },
+        { value: "proc", text: qsTr("/proc") },
+        { value: "audit", text: qsTr("Audit") }
+    ]
+    readonly property var logLevels: [
+        { value: 0, text: qsTr("Debug") },
+        { value: 1, text: qsTr("Info") },
+        { value: 2, text: qsTr("Important") },
+        { value: 3, text: qsTr("Warning") },
+        { value: 4, text: qsTr("Error") },
+        { value: 5, text: qsTr("Fatal") }
+    ]
+    readonly property var authTypes: [
+        { value: "simple", text: qsTr("None (plain connection)") },
+        { value: "tls-simple", text: qsTr("TLS") },
+        { value: "tls-mutual", text: qsTr("Mutual TLS") }
+    ]
+    readonly property var clientAuthTypes: [
+        { value: "no-client-cert", text: qsTr("No client certificate") },
+        { value: "req-cert", text: qsTr("Request a certificate") },
+        { value: "req-any-cert", text: qsTr("Require any certificate") },
+        { value: "verify-cert", text: qsTr("Verify the certificate if given") },
+        { value: "req-and-verify-cert", text: qsTr("Require and verify a certificate") }
+    ]
+    readonly property var firewalls: [
+        { value: "nftables", text: qsTr("nftables") },
+        { value: "iptables", text: qsTr("iptables") }
+    ]
+
+    title: dialog.node
+        ? qsTr("Configure %1").arg(dialog.nodeName || dialog.node)
+        : qsTr("Node Configuration")
+    preferredWidth: Kirigami.Units.gridUnit * 34
+    // room for the opening animation, which moves the dialog down
+    maximumHeight: Math.min(Kirigami.Units.gridUnit * 36,
+        (parent ? parent.height : Infinity) - Kirigami.Units.gridUnit * 5)
+    padding: Kirigami.Units.largeSpacing
+    standardButtons: Kirigami.Dialog.Cancel
+
+    customFooterActions: [
+        Kirigami.Action {
+            text: applyAll.checked ? qsTr("Apply to All Nodes") : qsTr("Apply")
+            icon.name: "dialog-ok-apply"
+            enabled: dialog.node !== "" && !dialog.busy && dialog.addressValid && dialog.changedKeys.length > 0
+            onTriggered: dialog.apply()
+        }
+    ]
+
+    // ---- JSON helpers -------------------------------------------------------
+
+    function setPath(obj, key, value) {
+        const parts = key.split(".")
+        let o = obj
+        for (let i = 0; i < parts.length - 1; i++) {
+            if (o[parts[i]] === null || typeof o[parts[i]] !== "object") {
+                o[parts[i]] = {}
+            }
+            o = o[parts[i]]
+        }
+        o[parts[parts.length - 1]] = value
+    }
+
+    /// Seconds of a Go duration ("15s", "1m30s", "500ms"); NaN if invalid.
+    function durationSecs(text) {
+        const s = String(text || "").trim()
+        const re = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g
+        const scale = { ns: 1e-9, us: 1e-6, "µs": 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600 }
+        let total = 0
+        let consumed = 0
+        let m
+        while ((m = re.exec(s)) !== null) {
+            total += parseFloat(m[1]) * scale[m[2]]
+            consumed += m[0].length
+        }
+        return s.length > 0 && consumed === s.length ? total : NaN
+    }
+
+    function setCombo(combo, value) {
+        combo.currentIndex = Math.max(0, combo.indexOfValue(value))
+    }
+
+    function setEditable(combo, value) {
+        const v = String(value || "")
+        combo.currentIndex = combo.find(v)
+        combo.editText = v
+    }
+
+    // ---- loading and saving -------------------------------------------------
+
+    function openFor(addr) {
+        dialog.onlineNodes = Api.query("nodes").filter(n => n.online).map(n => ({ addr: n.addr, name: n.name }))
+        applyAll.checked = false
+        dialog.load(addr)
+        dialog.open()
+    }
+
+    /// Loads the configuration of `addr` into the form, with the daemon's
+    /// defaults for missing keys.
+    function load(addr) {
+        let cfg = {}
+        let logLevel = 1
+        dialog.nodeName = ""
+        if (addr) {
+            const n = Api.call("node.get", { node: addr })
+            if (n) {
+                cfg = n.config !== null && typeof n.config === "object" ? n.config : {}
+                logLevel = n.logLevel || 0
+                dialog.nodeName = n.name || ""
+            }
+        }
+        dialog.errorText = ""
+        dialog.node = addr || ""
+        dialog.config = cfg
+        nodeCombo.currentIndex = Math.max(0, dialog.onlineNodes.findIndex(n => n.addr === dialog.node))
+
+        // upstream labels "deny" as "drop"
+        const action = cfg.DefaultAction === "drop" ? "deny" : cfg.DefaultAction
+        setCombo(actionCombo, action || "allow")
+        setCombo(methodCombo, cfg.ProcMonitorMethod || "ebpf")
+        interceptUnknown.checked = cfg.InterceptUnknown === true
+        setCombo(logLevelCombo, cfg.LogLevel !== undefined ? Number(cfg.LogLevel) : logLevel)
+        logUtc.checked = cfg.LogUTC !== undefined ? cfg.LogUTC === true : true
+        logMicro.checked = cfg.LogMicro === true
+
+        const server = dialog.hasServer ? cfg.Server : {}
+        const auth = server.Authentication || {}
+        const tlsOpts = auth.TLSOptions || {}
+        addressCombo.model = [...new Set([server.Address || "", Api.status.address || "", "unix:///tmp/osui.sock"].filter(a => a))]
+        setEditable(addressCombo, server.Address || "")
+        setEditable(logFileCombo, server.LogFile || "")
+        setCombo(authCombo, auth.Type || "simple")
+        caCert.text = tlsOpts.CACert || ""
+        serverCert.text = tlsOpts.ServerCert || ""
+        clientCert.text = tlsOpts.ClientCert || ""
+        clientKey.text = tlsOpts.ClientKey || ""
+        skipVerify.checked = tlsOpts.SkipVerify === true
+        setCombo(clientAuthCombo, tlsOpts.ClientAuthType || "no-client-cert")
+
+        const rules = cfg.Rules || {}
+        rulesPath.text = rules.Path || "/etc/opensnitchd/rules"
+        checksums.checked = rules.EnableChecksums === true
+
+        const fw = cfg.FwOptions || {}
+        setCombo(firewallCombo, cfg.Firewall || "nftables")
+        const secs = durationSecs(fw.MonitorInterval)
+        monitorInterval.value = isNaN(secs) ? 15 : Math.round(secs)
+        // checked: block traffic when the daemon dies (no queue bypass)
+        blockOnCrash.checked = fw.QueueBypass === false
+
+        const internal = cfg.Internal || {}
+        flushConns.checked = internal.FlushConnsOnStart === true
+        gcPercent.value = internal.GCPercent !== undefined ? Number(internal.GCPercent) : 100
+        const stats = cfg.Stats || {}
+        maxEvents.value = stats.MaxEvents !== undefined ? Number(stats.MaxEvents) : 250
+        maxStats.value = stats.MaxStats !== undefined ? Number(stats.MaxStats) : 50
+
+        dialog.initial = dialog.readForm()
+    }
+
+    /// Form values by dotted JSON path (only the Server keys when the
+    /// configuration has a Server section).
+    function readForm() {
+        const v = {
+            "DefaultAction": actionCombo.currentValue,
+            "ProcMonitorMethod": methodCombo.currentValue,
+            "InterceptUnknown": interceptUnknown.checked,
+            "LogLevel": logLevelCombo.currentValue,
+            "LogUTC": logUtc.checked,
+            "LogMicro": logMicro.checked,
+            "Firewall": firewallCombo.currentValue,
+            "FwOptions.MonitorInterval": monitorInterval.value + "s",
+            "FwOptions.QueueBypass": !blockOnCrash.checked,
+            "Rules.Path": rulesPath.text,
+            "Rules.EnableChecksums": checksums.checked,
+            "Internal.FlushConnsOnStart": flushConns.checked,
+            "Internal.GCPercent": gcPercent.value,
+            "Stats.MaxEvents": maxEvents.value,
+            "Stats.MaxStats": maxStats.value
+        }
+        if (dialog.hasServer) {
+            v["Server.Address"] = addressCombo.editText.trim()
+            v["Server.LogFile"] = logFileCombo.editText.trim()
+            v["Server.Authentication.Type"] = authCombo.currentValue
+            v["Server.Authentication.TLSOptions.CACert"] = caCert.text
+            v["Server.Authentication.TLSOptions.ServerCert"] = serverCert.text
+            v["Server.Authentication.TLSOptions.ClientCert"] = clientCert.text
+            v["Server.Authentication.TLSOptions.ClientKey"] = clientKey.text
+            v["Server.Authentication.TLSOptions.SkipVerify"] = skipVerify.checked
+            v["Server.Authentication.TLSOptions.ClientAuthType"] = clientAuthCombo.currentValue
+        }
+        return v
+    }
+
+    /// `base` (a node's configuration) with the form values of `keys`.
+    function build(base, keys) {
+        const cfg = JSON.parse(JSON.stringify(base !== null && typeof base === "object" ? base : {}))
+        for (const k of keys) {
+            if (k.startsWith("Server.") && (cfg.Server === null || typeof cfg.Server !== "object")) {
+                continue
+            }
+            dialog.setPath(cfg, k, dialog.values[k])
+        }
+        return cfg
+    }
+
+    function apply() {
+        // Only the changed settings are written, on top of each node's own
+        // configuration: other keys, and defaults the daemon applies to
+        // missing keys, are left as they are.
+        const targets = applyAll.checked ? dialog.onlineNodes.map(n => n.addr) : [dialog.node]
+        const configs = targets.map(addr => {
+            if (addr === dialog.node) {
+                return dialog.build(dialog.config, dialog.changedKeys)
+            }
+            const n = Api.call("node.get", { node: addr })
+            return n ? dialog.build(n.config, dialog.changedKeys) : null
+        })
+        dialog.busy = true
+        dialog.errorText = ""
+        let pending = targets.length
+        const errors = []
+        const done = () => {
+            if (--pending > 0) {
+                return
+            }
+            dialog.busy = false
+            if (errors.length > 0) {
+                dialog.errorText = errors.join("\n")
+                return
+            }
+            dialog.saved()
+            applicationWindow().showPassiveNotification(targets.length > 1
+                ? qsTr("Configuration applied to %n node(s)", "", targets.length)
+                : qsTr("Configuration applied to %1").arg(dialog.nodeName || dialog.node))
+            dialog.close()
+        }
+        targets.forEach((addr, i) => {
+            if (!configs[i]) {
+                errors.push(qsTr("%1: unknown node").arg(addr))
+                done()
+                return
+            }
+            Api.request("node.setConfig", { node: addr, config: configs[i] }, (ok, result) => {
+                if (!ok) {
+                    errors.push(String(result))
+                }
+                done()
+            })
+        })
+    }
+
+    ColumnLayout {
+        spacing: Kirigami.Units.largeSpacing
+
+        Kirigami.InlineMessage {
+            visible: dialog.node === ""
+            type: Kirigami.MessageType.Information
+            text: qsTr("No node is connected: these are the default settings of a daemon.")
+            Layout.fillWidth: true
+        }
+
+        Kirigami.InlineMessage {
+            visible: dialog.errorText.length > 0
+            type: Kirigami.MessageType.Error
+            text: qsTr("The configuration could not be applied:\n%1").arg(dialog.errorText)
+            Layout.fillWidth: true
+        }
+
+        Kirigami.InlineMessage {
+            visible: dialog.serverChanged && dialog.addressValid
+            type: Kirigami.MessageType.Warning
+            text: qsTr("The daemon reconnects with the new server settings. If they don't match this application's (%1), the node will stay disconnected.").arg(Api.status.address || "")
+            Layout.fillWidth: true
+        }
+
+        Kirigami.FormLayout {
+            Layout.fillWidth: true
+
+            QQC2.ComboBox {
+                id: nodeCombo
+                Kirigami.FormData.label: qsTr("Node:")
+                visible: dialog.onlineNodes.length > 1
+                model: dialog.onlineNodes.map(n => n.name ? qsTr("%1 (%2)").arg(n.name).arg(n.addr) : n.addr)
+                enabled: !dialog.busy
+                Layout.fillWidth: true
+                onActivated: index => dialog.load(dialog.onlineNodes[index].addr)
+            }
+
+            QQC2.CheckBox {
+                id: applyAll
+                visible: dialog.onlineNodes.length > 1
+                text: qsTr("Apply the changes to all the nodes")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Every connected node gets the settings changed here; their other settings are kept.")
+            }
+
+            Kirigami.Separator {
+                visible: dialog.onlineNodes.length > 1
+                Kirigami.FormData.isSection: true
+            }
+
+            QQC2.ComboBox {
+                id: actionCombo
+                Kirigami.FormData.label: qsTr("Default action:")
+                model: Format.actions
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+            QQC2.Label {
+                text: qsTr("Applied to new connections while no GUI can answer.")
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+
+            QQC2.ComboBox {
+                id: methodCombo
+                Kirigami.FormData.label: qsTr("Process monitor:")
+                model: dialog.monitorMethods
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.CheckBox {
+                id: interceptUnknown
+                Kirigami.FormData.label: qsTr("Connections:")
+                text: qsTr("Intercept connections of unknown processes")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Ask about connections whose process can't be identified (InterceptUnknown), to debug invalid connections.")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("Logging")
+            }
+
+            QQC2.ComboBox {
+                id: logLevelCombo
+                Kirigami.FormData.label: qsTr("Level:")
+                model: dialog.logLevels
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: logFileCombo
+                Kirigami.FormData.label: qsTr("File:")
+                editable: true
+                enabled: dialog.hasServer
+                model: ["/var/log/opensnitchd.log", "/dev/stdout"]
+                Layout.fillWidth: true
+            }
+
+            QQC2.CheckBox {
+                id: logUtc
+                Kirigami.FormData.label: qsTr("Timestamps:")
+                text: qsTr("In UTC")
+            }
+
+            QQC2.CheckBox {
+                id: logMicro
+                text: qsTr("With microseconds")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("Connection to the GUI")
+            }
+
+            QQC2.Label {
+                visible: !dialog.hasServer
+                Kirigami.FormData.label: qsTr("Server:")
+                text: qsTr("This configuration has no Server section: the daemon uses its defaults.")
+                wrapMode: Text.Wrap
+                color: Kirigami.Theme.disabledTextColor
+                Layout.fillWidth: true
+            }
+
+            QQC2.ComboBox {
+                id: addressCombo
+                Kirigami.FormData.label: qsTr("Address:")
+                visible: dialog.hasServer
+                editable: true
+                Layout.fillWidth: true
+            }
+            QQC2.Label {
+                visible: dialog.hasServer && !dialog.addressValid
+                text: qsTr("The address can't be empty.")
+                color: Kirigami.Theme.negativeTextColor
+                font: Kirigami.Theme.smallFont
+            }
+
+            QQC2.ComboBox {
+                id: authCombo
+                Kirigami.FormData.label: qsTr("Authentication:")
+                visible: dialog.hasServer
+                model: dialog.authTypes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.TextField {
+                id: caCert
+                Kirigami.FormData.label: qsTr("CA certificate:")
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                placeholderText: qsTr("Path on the node")
+                Layout.fillWidth: true
+            }
+            QQC2.TextField {
+                id: serverCert
+                Kirigami.FormData.label: qsTr("Server certificate:")
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                placeholderText: qsTr("Path on the node")
+                Layout.fillWidth: true
+            }
+            QQC2.TextField {
+                id: clientCert
+                Kirigami.FormData.label: qsTr("Client certificate:")
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                placeholderText: qsTr("Path on the node")
+                Layout.fillWidth: true
+            }
+            QQC2.TextField {
+                id: clientKey
+                Kirigami.FormData.label: qsTr("Client key:")
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                placeholderText: qsTr("Path on the node")
+                Layout.fillWidth: true
+            }
+            QQC2.ComboBox {
+                id: clientAuthCombo
+                Kirigami.FormData.label: qsTr("Client authentication:")
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                model: dialog.clientAuthTypes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+            QQC2.CheckBox {
+                id: skipVerify
+                visible: dialog.hasServer
+                enabled: dialog.tls
+                text: qsTr("Don't verify the certificates")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("Rules")
+            }
+
+            QQC2.TextField {
+                id: rulesPath
+                Kirigami.FormData.label: qsTr("Folder:")
+                placeholderText: "/etc/opensnitchd/rules"
+                Layout.fillWidth: true
+            }
+
+            QQC2.CheckBox {
+                id: checksums
+                text: qsTr("Verify the checksums of executables")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Rules can match the MD5 hash of an executable; the daemon computes them when this is enabled.")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("Firewall")
+            }
+
+            QQC2.ComboBox {
+                id: firewallCombo
+                Kirigami.FormData.label: qsTr("Backend:")
+                model: dialog.firewalls
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            RowLayout {
+                Kirigami.FormData.label: qsTr("Check the rules every:")
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.SpinBox {
+                    id: monitorInterval
+                    from: 1
+                    to: 99999
+                    editable: true
+                }
+                QQC2.Label {
+                    text: qsTr("seconds")
+                }
+            }
+
+            QQC2.CheckBox {
+                id: blockOnCrash
+                Kirigami.FormData.label: qsTr("Safety:")
+                text: qsTr("Block outgoing connections if the daemon dies unexpectedly")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Without it, connections bypass the daemon's queue while it isn't running (QueueBypass).")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("Advanced")
+            }
+
+            QQC2.CheckBox {
+                id: flushConns
+                Kirigami.FormData.label: qsTr("Start-up:")
+                text: qsTr("Close existing connections when the daemon starts")
+            }
+
+            QQC2.SpinBox {
+                id: gcPercent
+                Kirigami.FormData.label: qsTr("Garbage collector:")
+                from: 0
+                to: 200
+                editable: true
+                textFromValue: (value, locale) => qsTr("%1%").arg(value)
+                valueFromText: (text, locale) => parseInt(text) || 0
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Memory growth that triggers a collection (GCPercent): lower values use less memory and more CPU.")
+            }
+
+            QQC2.SpinBox {
+                id: maxEvents
+                Kirigami.FormData.label: qsTr("Events queue:")
+                from: 0
+                to: 999999
+                editable: true
+            }
+
+            QQC2.SpinBox {
+                id: maxStats
+                Kirigami.FormData.label: qsTr("Statistics entries:")
+                from: 0
+                to: 999999
+                editable: true
+            }
+        }
+    }
+}

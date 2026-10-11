@@ -461,3 +461,80 @@ async fn prompt_times_out_with_defaults() {
     assert_eq!(rule.operator.unwrap().data, "/bin/nc");
     core.stop();
 }
+
+/// OpenSnitch daemons reply to tasks only when the notification id is above
+/// 10000, and never reply to a successful TASK_STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opensnitch_task_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    let mut bus = core.bus.subscribe();
+    core.start();
+    let mut client = connect(sock).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "osnitch".into(),
+            config: "{}".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (reply_tx, reply_rx) = mpsc::channel::<pb::NotificationReply>(16);
+    reply_tx.send(pb::NotificationReply::default()).await.unwrap();
+    let mut stream = client
+        .notifications(ReceiverStream::new(reply_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let node = "unix:/local";
+    wait_for("notifier", || core.nodes.is_connected(node).then_some(())).await;
+    tokio::spawn(async move {
+        while let Some(Ok(n)) = stream.next().await {
+            if n.r#type == pb::Action::TaskStart as i32 && n.id > 10000 {
+                let r = pb::NotificationReply {
+                    id: n.id,
+                    code: 0,
+                    data: "{\"Procs\":1}".into(),
+                };
+                reply_tx.send(r).await.unwrap();
+            }
+        }
+    });
+    let t = core
+        .call(
+            "task.start",
+            json!({"node": node, "name": "node-monitor", "data": {"node": node, "interval": "5s"}}),
+        )
+        .unwrap();
+    let task = t["task"].as_str().unwrap().to_string();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .expect("task result")
+            .unwrap();
+        if ev.topic == "task" && ev.payload["task"] == task.as_str() {
+            assert_eq!(ev.payload["data"], "{\"Procs\":1}");
+            break;
+        }
+    }
+    let r = core
+        .call(
+            "task.stop",
+            json!({"node": node, "task": task, "name": "node-monitor", "data": {"node": node, "interval": "5s"}}),
+        )
+        .unwrap();
+    let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["ok"], true, "{res}");
+    // Stopping a task of a node that is gone is a no-op.
+    assert!(core
+        .call(
+            "task.stop",
+            json!({"node": "ipv4:192.0.2.1", "task": "x", "name": "sockets-monitor"})
+        )
+        .unwrap()
+        .is_null());
+    core.stop();
+}

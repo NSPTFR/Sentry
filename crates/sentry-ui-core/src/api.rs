@@ -18,6 +18,8 @@ use tokio::sync::oneshot;
 
 /// How long to wait for a daemon to acknowledge a notification.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for an error reply to TASK_STOP (none on success).
+const TASK_STOP_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ServerState {
@@ -726,12 +728,24 @@ impl Core {
                 let name = arg_str(&args, "name")?.to_string();
                 let data = args.get("data").cloned().unwrap_or(json!({}));
                 self.nodes.stop_task_tracking(&task);
+                if !self.nodes.is_connected(&addr) {
+                    // Gone: its tasks can't report to us anymore.
+                    return Ok(Value::Null);
+                }
                 let ntf = pb::Notification {
                     r#type: pb::Action::TaskStop as i32,
                     data: json!({"name": name, "data": data}).to_string(),
                     ..Default::default()
                 };
-                Ok(self.notify_nodes(vec![addr], ntf))
+                // OpenSnitch daemons only reply to TASK_STOP on error: no
+                // reply means stopped.
+                let n = self.nodes.clone();
+                Ok(self.spawn_job(async move {
+                    match n.request(&addr, ntf, TASK_STOP_WAIT).await {
+                        Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => Err(r.data),
+                        _ => Ok(Value::Null),
+                    }
+                }))
             }
             "rules.get" => {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
