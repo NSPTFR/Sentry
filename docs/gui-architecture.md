@@ -39,7 +39,9 @@ notification, once while the same text shows) unless the callback returns
 callback is not called once the owner is destroyed (replies can take up to
 10 s); a callback that throws is logged and doesn't stop event delivery.
 `true` instead of an owner (quiet) never emits `Api.failed`, for callers that
-report every error themselves (one summary for many requests).
+report every error themselves (one summary for many requests, itself sent
+with `Api.failed(summary)`, even once the page is gone, so that Main shows
+it as plain text, once).
 `app.*` commands are the GUI bridge's (`src/bridge/backend.rs`), the others
 the core's; the bridge runs its async commands with `Core::spawn_job`, like
 the core. `Api.query(source, params)` returns the rows of a memory source (`nodes`,

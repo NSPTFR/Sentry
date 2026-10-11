@@ -148,7 +148,8 @@ Kirigami.ScrollablePage {
                 text: page.selectionCount > 1
                     ? qsTr("%1 of %n rule(s) selected", "", list.count).arg(page.selectionCount)
                     : qsTr("%n rule(s)", "", list.count)
-                color: Kirigami.Theme.disabledTextColor
+                color: Kirigami.Theme.textColor
+                opacity: 0.7
                 rightPadding: Kirigami.Units.largeSpacing
             }
 
@@ -261,12 +262,15 @@ Kirigami.ScrollablePage {
         return i >= 0 ? summary.substring(i + 2) : summary
     }
 
+    /// Merges the model's rows into the list by key: rules that are gone are
+    /// removed, new ones inserted, moved ones (sorted by last match) moved
+    /// and changed ones updated, so that the other rows, the current row
+    /// and the Shift anchor stay on their rules.
     function sync() {
         const rows = page.rowsOf(rulesModel).filter(r => page.durationFilter === "all"
             || (page.durationFilter === "permanent") === (r.duration === "always"))
         const map = {}
-        for (let i = 0; i < rows.length; i++) {
-            const r = rows[i]
+        const items = rows.map(r => {
             const item = {
                 key: page.keyOf(r.node, r.name),
                 node: r.node,
@@ -284,16 +288,38 @@ Kirigami.ScrollablePage {
                 sig: JSON.stringify(r) + page.isOnline(r.node)
             }
             map[item.key] = r
-            if (i < view.count) {
-                if (view.get(i).sig !== item.sig) {
-                    view.set(i, item)
-                }
-            } else {
-                view.append(item)
+            return item
+        })
+        const keyAt = i => i >= 0 && i < view.count ? view.get(i).key : ""
+        const oldCurrent = list.currentIndex
+        const currentKey = keyAt(oldCurrent)
+        const anchorKey = keyAt(page.anchorIndex)
+        // the list's keys, kept in step with it
+        const keys = []
+        for (let i = 0; i < view.count; i++) {
+            keys.push(view.get(i).key)
+        }
+        for (let i = keys.length - 1; i >= 0; i--) {
+            if (map[keys[i]] === undefined) {
+                view.remove(i)
+                keys.splice(i, 1)
             }
         }
-        if (view.count > rows.length) {
-            view.remove(rows.length, view.count - rows.length)
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            if (keys[i] !== item.key) {
+                const from = keys.indexOf(item.key, i + 1)
+                keys.splice(i, 0, item.key)
+                if (from < 0) {
+                    view.insert(i, item)
+                    continue
+                }
+                keys.splice(from + 1, 1)
+                view.move(from, i, 1)
+            }
+            if (view.get(i).sig !== item.sig) {
+                view.set(i, item)
+            }
         }
         page._rows = map
         const pending = Object.assign({}, page.pendingEnabled)
@@ -310,9 +336,14 @@ Kirigami.ScrollablePage {
         if (kept.length !== page.selectionCount) {
             page.setSelection(kept)
         }
-        if (list.currentIndex >= view.count) {
-            list.currentIndex = view.count - 1
+        const current = keys.indexOf(currentKey)
+        if (current >= 0) {
+            list.currentIndex = current
+        } else if (oldCurrent >= 0) {
+            // its rule is gone: the row now there
+            list.currentIndex = Math.min(oldCurrent, view.count - 1)
         }
+        page.anchorIndex = anchorKey ? keys.indexOf(anchorKey) : -1
         if (page._focusName) {
             for (let i = 0; i < view.count; i++) {
                 const v = view.get(i)
@@ -539,8 +570,10 @@ Kirigami.ScrollablePage {
 
     /// Runs one request per item of `calls` ({method, args, count?: rules
     /// in it, 1 by default}); `done(okCount, results)` once they all
-    /// completed. Failures make one notification, `failText(failed, total,
-    /// firstError)`, rather than one per request.
+    /// completed, while the page exists. Failures, including the `errors`
+    /// of a partly done request, make one notification, `failText(failed,
+    /// total, firstError)`, rather than one per request, even once the page
+    /// is gone.
     function runAll(calls, done, failText) {
         let pending = calls.length
         let ok = 0
@@ -551,12 +584,13 @@ Kirigami.ScrollablePage {
         const life = page._life
         for (const c of calls) {
             Api.request(c.method, c.args, (success, res) => {
-                if (!life.alive) {
-                    return
-                }
                 if (success) {
                     ok++
                     results.push(res)
+                    if (res && Array.isArray(res.errors) && res.errors.length > 0) {
+                        errors.push(...res.errors)
+                        failed += res.errors.length
+                    }
                 } else {
                     const lines = String(res).split("\n").filter(l => l.length > 0)
                     errors.push(...lines)
@@ -566,12 +600,13 @@ Kirigami.ScrollablePage {
                 if (pending > 0) {
                     return
                 }
-                if (done) {
+                if (life.alive && done) {
                     done(ok, results)
                 }
                 if (errors.length > 0) {
                     const first = errors.length > 1 ? qsTr("%1 (and %n more)", "", errors.length - 1).arg(errors[0]) : errors[0]
-                    applicationWindow().showPassiveNotification(failText(failed, total, first), "long")
+                    // Main shows it as plain text, once
+                    Api.failed(failText(failed, total, first))
                 }
             }, true)
         }
@@ -583,8 +618,10 @@ Kirigami.ScrollablePage {
         return p !== undefined ? p : enabled
     }
 
+    /// `text` may hold daemon data (node and rule names): shown as plain text.
     function notify(text) {
-        applicationWindow().showPassiveNotification(text)
+        const w = applicationWindow()
+        w.showPassiveNotification(w.plainText(text))
     }
 
     function setEnabled(rows, enabled) {
@@ -978,7 +1015,8 @@ Kirigami.ScrollablePage {
                     QQC2.Label {
                         Layout.fillWidth: true
                         text: d.conditions
-                        color: Kirigami.Theme.disabledTextColor
+                        color: Kirigami.Theme.textColor
+                        opacity: d.selected ? 0.9 : 0.7
                         elide: Text.ElideRight
                         font: Kirigami.Theme.smallFont
                     }
@@ -986,7 +1024,8 @@ Kirigami.ScrollablePage {
                         visible: d.hitText.length > 0
                         Layout.fillWidth: true
                         text: d.hitText
-                        color: Kirigami.Theme.disabledTextColor
+                        color: Kirigami.Theme.textColor
+                        opacity: d.selected ? 0.9 : 0.7
                         elide: Text.ElideRight
                         font: Kirigami.Theme.smallFont
                     }
