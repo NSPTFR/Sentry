@@ -231,19 +231,6 @@ pub fn services() -> &'static [Value] {
     })
 }
 
-/// Whether the daemon of node `addr` runs on this host: a unix socket, or
-/// an address of this host (it can be bound to).
-pub fn is_local_node(addr: &str) -> bool {
-    if addr.starts_with("unix") {
-        return true;
-    }
-    addr.strip_prefix("ipv4:")
-        .or_else(|| addr.strip_prefix("ipv6:"))
-        .map(|ip| ip.trim_start_matches('[').trim_end_matches(']'))
-        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-        .is_some_and(|ip| std::net::UdpSocket::bind((ip, 0)).is_ok())
-}
-
 /// The network interfaces of this host, sorted.
 pub fn interfaces() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
@@ -388,15 +375,5 @@ mod tests {
             json!({"name": "ssh", "port": 22, "proto": "tcp", "text": "ssh/22 (tcp)"})
         );
         assert_eq!(parse_services("").len(), 1);
-    }
-
-    #[test]
-    fn local_nodes() {
-        assert!(is_local_node("unix:/local"));
-        assert!(is_local_node("unix:@opensnitch"));
-        assert!(is_local_node("ipv4:127.0.0.1"));
-        assert!(!is_local_node("ipv4:192.0.2.1"));
-        assert!(!is_local_node("ipv4:nonsense"));
-        assert!(!is_local_node(""));
     }
 }

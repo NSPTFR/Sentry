@@ -617,6 +617,7 @@ mod tests {
     fn local_nodes() {
         assert!(is_local(LOCAL_ADDR));
         assert!(is_local("unix-abstract:x"));
+        assert!(is_local("unix:@opensnitch"));
         assert!(is_local("ipv4:127.0.0.1"));
         assert!(is_local("ipv6:[::1]"));
         // TEST-NET-1 and TEST-NET-3 (RFC 5737): never a local address
@@ -624,6 +625,8 @@ mod tests {
         assert!(!is_local("ipv4:203.0.113.9"));
         assert!(!is_local("ipv4:"));
         assert!(!is_local("tcp:1.2.3.4"));
+        assert!(!is_local("ipv4:nonsense"));
+        assert!(!is_local(""));
         // an address of one of this host's interfaces
         if let Some(ip) = interface_addresses().into_iter().find(|ip| !ip.is_loopback()) {
             let key = match ip {

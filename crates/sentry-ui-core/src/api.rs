@@ -1047,7 +1047,7 @@ impl Core {
             "firewall.services" => Ok(json!(firewall::services())),
             "firewall.interfaces" => {
                 let node = arg_str(&args, "node")?;
-                Ok(json!(if firewall::is_local_node(node) {
+                Ok(json!(if crate::nodes::is_local(node) {
                     firewall::interfaces()
                 } else {
                     Vec::new()
