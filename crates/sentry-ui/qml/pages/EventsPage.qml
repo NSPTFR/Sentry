@@ -85,7 +85,8 @@ Kirigami.ScrollablePage {
             page.refreshIfLive()
         }
     }
-    readonly property bool filtered: searchText.length > 0 || actionFilter.length > 0
+    // a blank search matches everything (the core ignores it)
+    readonly property bool filtered: searchText.trim().length > 0 || actionFilter.length > 0
         || nodeFilter.length > 0 || filterColumn.length > 0
 
     title: qsTr("Events")
@@ -226,7 +227,7 @@ Kirigami.ScrollablePage {
         if (page.nodeFilter) {
             parts.push(qsTr("Node: %1").arg(page.nodeLabel(page.nodeFilter)))
         }
-        if (page.searchText) {
+        if (page.searchText.trim()) {
             parts.push(qsTr("Search: %1").arg(page.searchText))
         }
         return parts.join(", ")
@@ -418,9 +419,12 @@ Kirigami.ScrollablePage {
     }
 
     function exportTo(path) {
+        // the page may be gone when the export ends: its confirmation is
+        // still wanted
+        const win = applicationWindow()
         Api.request("events.export", Object.assign(page.queryParams(), { path: path }), (ok, result) => {
             if (ok) {
-                applicationWindow().showPassiveNotification(qsTr("%n event(s) exported to %1", "", result.rows).arg(result.path))
+                win.showPassiveNotification(qsTr("%n event(s) exported to %1", "", result.rows).arg(result.path))
             }
         })
     }
@@ -610,7 +614,7 @@ Kirigami.ScrollablePage {
                         page.searchField = null
                     }
                 }
-                onAccepted: page.searchText = text
+                onAccepted: page.searchText = text.trim()
             }
         },
         Kirigami.Action {
@@ -1526,10 +1530,7 @@ Kirigami.ScrollablePage {
     Timer {
         id: selftestTimer
         interval: 100
-        running: {
-            const w = applicationWindow()
-            return page.selftest || (w !== null && w.selftest === true)
-        }
+        running: page.testing()
         onTriggered: {
             const row = eventsModel.count > 0 ? eventsModel.get(0) : page.sampleEvent()
             page.showDetails(row)
@@ -1571,9 +1572,15 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// --selftest: the user's remembered state is neither used nor changed.
+    function testing() {
+        const w = applicationWindow()
+        return page.selftest || (w !== null && w.selftest === true)
+    }
+
     Component.onCompleted: {
         readNodes()
-        if (page.filterColumn === "") {
+        if (page.filterColumn === "" && !page.testing()) {
             // opened for a node (e.g. from its card): that node is shown
             const node = page.nodeFilter
             page.restoreState()

@@ -973,8 +973,12 @@ Kirigami.ScrollablePage {
     }
 
     Component.onCompleted: {
-        page.restoreState()
-        page.remember = true
+        // --selftest: the user's remembered state is neither used nor changed
+        const w = applicationWindow()
+        if (!(w !== null && w.selftest === true)) {
+            page.restoreState()
+            page.remember = true
+        }
         page.readNode()
         syncTimer.restart()
     }

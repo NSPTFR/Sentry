@@ -42,18 +42,19 @@ Kirigami.ScrollablePage {
     property int rows: 0
 
     /// One tab per aggregate source; `column` is the events column it
-    /// groups (used to drill down).
+    /// groups (used to drill down). Constant: a change would rebuild the
+    /// tab bar, which then selects another tab.
     readonly property var tabs: [
         { source: "hosts", column: "dst_host", title: qsTr("Hosts"), search: qsTr("Search hosts…") },
         { source: "apps", column: "process", title: qsTr("Applications"), search: qsTr("Search applications…") },
         { source: "addresses", column: "dst_ip", title: qsTr("Addresses"), search: qsTr("Search addresses…") },
         { source: "ports", column: "dst_port", title: qsTr("Ports"), search: qsTr("Search ports…") },
-        { source: "users", column: "uid", title: qsTr("Users"), search: localUsers ? qsTr("Search users…") : qsTr("Search user IDs…") },
+        { source: "users", column: "uid", title: qsTr("Users"), search: qsTr("Search user IDs…") },
         { source: "protocols", column: "protocol", title: qsTr("Protocols"), search: qsTr("Search protocols…") },
         { source: "rules-hits", column: "rule", title: qsTr("Rules"), search: qsTr("Search rules…") }
     ]
     readonly property var tab: tabs[currentTab]
-    readonly property bool filtered: searchText.length > 0 || (actionFilter.length > 0 && !counters) || nodeFilter.length > 0
+    readonly property bool filtered: searchText.trim().length > 0 || (actionFilter.length > 0 && !counters) || nodeFilter.length > 0
 
     /// Keeps the scroll position across live refreshes (but not when the
     /// tab or the filters change).
@@ -124,9 +125,12 @@ Kirigami.ScrollablePage {
 
     function exportTo(path) {
         const args = Object.assign(page.queryParams(), { path: path, source: page.tab.source })
+        // the page may be gone when the export ends: its confirmation is
+        // still wanted
+        const win = applicationWindow()
         Api.request("events.export", args, (ok, result) => {
             if (ok) {
-                applicationWindow().showPassiveNotification(qsTr("%n entry(ies) exported to %1", "", result.rows).arg(result.path))
+                win.showPassiveNotification(qsTr("%n entry(ies) exported to %1", "", result.rows).arg(result.path))
             }
         })
     }
@@ -289,7 +293,8 @@ Kirigami.ScrollablePage {
             filterValue: String(row.what === undefined || row.what === null ? "" : row.what),
             filterLabel: text,
             nodeFilter: page.nodeFilter,
-            actionFilter: page.actionFilter,
+            // the daemon counters count every outcome
+            actionFilter: page.counters ? "" : page.actionFilter,
             title: text
         })
     }
@@ -346,7 +351,7 @@ Kirigami.ScrollablePage {
             displayHint: Kirigami.DisplayHint.KeepVisible
             displayComponent: Kirigami.SearchField {
                 implicitWidth: Kirigami.Units.gridUnit * 13
-                placeholderText: page.tab.search
+                placeholderText: page.tab.source === "users" && page.localUsers ? qsTr("Search users…") : page.tab.search
                 focusSequences: page.isCurrentPage ? [StandardKey.Find, "/"] : []
                 Component.onCompleted: {
                     text = page.searchText
@@ -361,7 +366,7 @@ Kirigami.ScrollablePage {
                 }
                 onAccepted: {
                     page.keepPosition = false
-                    page.searchText = text
+                    page.searchText = text.trim()
                     page.keepPosition = true
                 }
             }
@@ -532,7 +537,12 @@ Kirigami.ScrollablePage {
             id: tabBar
             Layout.fillWidth: true
             currentIndex: page.currentTab
-            onCurrentIndexChanged: page.selectTab(currentIndex)
+            // not while the buttons are rebuilt
+            onCurrentIndexChanged: {
+                if (count === page.tabs.length) {
+                    page.selectTab(currentIndex)
+                }
+            }
 
             Repeater {
                 model: page.tabs
@@ -580,14 +590,20 @@ Kirigami.ScrollablePage {
             if (currentIndex >= 0) page.drillDown(statsModel.get(currentIndex))
         }
         Keys.onPressed: event => {
-            if (event.modifiers & Qt.ControlModifier) {
-                if (event.key === Qt.Key_PageDown || event.key === Qt.Key_Tab) {
-                    page.selectTab((page.currentTab + 1) % page.tabs.length)
-                    event.accepted = true
-                } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_Backtab) {
-                    page.selectTab((page.currentTab + page.tabs.length - 1) % page.tabs.length)
-                    event.accepted = true
-                }
+            if (!(event.modifiers & Qt.ControlModifier)) {
+                return
+            }
+            const step = event.key === Qt.Key_PageDown || event.key === Qt.Key_Tab ? 1
+                : event.key === Qt.Key_PageUp || event.key === Qt.Key_Backtab ? -1 : 0
+            if (step !== 0) {
+                // skip the Rules tab, disabled with the daemon counters
+                const n = page.tabs.length
+                let i = page.currentTab
+                do {
+                    i = (i + step + n) % n
+                } while (page.counters && page.tabs[i].source === "rules-hits")
+                page.selectTab(i)
+                event.accepted = true
             }
         }
 
@@ -872,10 +888,7 @@ Kirigami.ScrollablePage {
         interval: 30
         repeat: true
         property int step: 0
-        running: {
-            const w = applicationWindow()
-            return page.selftest || (w !== null && w.selftest === true)
-        }
+        running: page.testing()
         onTriggered: {
             step++
             if (step <= page.tabs.length) {
@@ -889,9 +902,17 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// --selftest: the user's remembered state is neither used nor changed.
+    function testing() {
+        const w = applicationWindow()
+        return page.selftest || (w !== null && w.selftest === true)
+    }
+
     Component.onCompleted: {
         readNodes()
-        page.restoreState()
-        page.remember = true
+        if (!page.testing()) {
+            page.restoreState()
+            page.remember = true
+        }
     }
 }
