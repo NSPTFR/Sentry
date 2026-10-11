@@ -1,0 +1,941 @@
+//! Rules <-> JSON for the UI, validation, and the rules produced by
+//! answering a prompt.
+
+use crate::settings::PromptSettings;
+use sentry_proto::protocol as pb;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const ACTIONS: &[&str] = &["allow", "deny", "reject"];
+pub const DURATIONS: &[&str] = &[
+    "once",
+    "30s",
+    "5m",
+    "15m",
+    "30m",
+    "1h",
+    "12h",
+    "until restart",
+    "always",
+];
+
+// ---- JSON conversions --------------------------------------------------------
+
+fn op_to_json(o: &pb::Operator) -> Value {
+    json!({
+        "type": o.r#type,
+        "operand": o.operand,
+        "data": o.data,
+        "sensitive": o.sensitive,
+        "list": o.list.iter().map(op_to_json).collect::<Vec<_>>(),
+    })
+}
+
+fn op_from_json(v: &Value) -> pb::Operator {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    pb::Operator {
+        r#type: s("type"),
+        operand: s("operand"),
+        data: s("data"),
+        sensitive: v.get("sensitive").and_then(Value::as_bool).unwrap_or(false),
+        list: v
+            .get("list")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(op_from_json)
+            .collect(),
+    }
+}
+
+pub fn rule_to_json(r: &pb::Rule) -> Value {
+    json!({
+        "created": r.created,
+        "name": r.name,
+        "description": r.description,
+        "enabled": r.enabled,
+        "precedence": r.precedence,
+        "nolog": r.nolog,
+        "action": r.action,
+        "duration": r.duration,
+        "operator": r.operator.as_ref().map(op_to_json).unwrap_or(Value::Null),
+    })
+}
+
+pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
+    let v = if let Some(s) = v.as_str() {
+        serde_json::from_str(s).map_err(|e| e.to_string())?
+    } else {
+        v.clone()
+    };
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Ok(pb::Rule {
+        created: v
+            .get("created")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        name: s("name"),
+        description: s("description"),
+        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        precedence: b("precedence"),
+        nolog: b("nolog"),
+        action: s("action"),
+        duration: s("duration"),
+        operator: v.get("operator").filter(|o| o.is_object()).map(op_from_json),
+    })
+}
+
+pub fn connection_to_json(c: &pb::Connection) -> Value {
+    json!({
+        "protocol": c.protocol,
+        "srcIp": c.src_ip,
+        "srcPort": c.src_port,
+        "dstIp": c.dst_ip,
+        "dstHost": c.dst_host,
+        "dstPort": c.dst_port,
+        "userId": c.user_id,
+        "processId": c.process_id,
+        "processPath": c.process_path,
+        "processCwd": c.process_cwd,
+        "processArgs": c.process_args,
+        "processEnv": c.process_env,
+        "processChecksums": c.process_checksums,
+        "processTree": c.process_tree.iter().map(|t| json!({"path": t.key, "pid": t.value})).collect::<Vec<_>>(),
+    })
+}
+
+// ---- validation and description ----------------------------------------------
+
+const OPERATOR_TYPES: &[&str] = &["simple", "regexp", "network", "list", "lists", "range"];
+
+fn validate_op(o: &pb::Operator, depth: usize) -> Result<(), String> {
+    if !OPERATOR_TYPES.contains(&o.r#type.as_str()) {
+        return Err(format!("unknown operator type \"{}\"", o.r#type));
+    }
+    match o.r#type.as_str() {
+        "list" => {
+            if depth > 0 {
+                return Err("nested lists are not supported".into());
+            }
+            if o.list.is_empty() {
+                return Err("a list operator needs at least one condition".into());
+            }
+            for c in &o.list {
+                validate_op(c, depth + 1)?;
+            }
+        }
+        "regexp" => {
+            regex::Regex::new(&o.data).map_err(|e| format!("invalid regular expression for {}: {e}", o.operand))?;
+        }
+        "network" => {
+            let ok = o.data.parse::<std::net::IpAddr>().is_ok()
+                || o.data
+                    .split_once('/')
+                    .is_some_and(|(ip, bits)| ip.parse::<std::net::IpAddr>().is_ok() && bits.parse::<u8>().is_ok())
+                || o.data.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+            if !ok {
+                return Err(format!("invalid network \"{}\"", o.data));
+            }
+        }
+        "range" => {
+            let compact = o.data.replace(' ', "");
+            let ok = compact
+                .split_once('-')
+                .is_some_and(|(a, b)| matches!((a.parse::<u64>(), b.parse::<u64>()), (Ok(x), Ok(y)) if x <= y));
+            if !ok {
+                return Err(format!("invalid range \"{}\" (expected min-max)", o.data));
+            }
+        }
+        _ => {}
+    }
+    if o.operand.is_empty() {
+        return Err("missing operand".into());
+    }
+    if o.data.is_empty() && o.operand != "true" && o.r#type != "list" {
+        return Err(format!("{} cannot be empty", o.operand));
+    }
+    Ok(())
+}
+
+pub fn validate(r: &pb::Rule) -> Result<(), String> {
+    if r.name.trim().is_empty() {
+        return Err("the rule needs a name".into());
+    }
+    if r.name.contains('/') {
+        return Err("rule names cannot contain '/'".into());
+    }
+    if !ACTIONS.contains(&r.action.as_str()) {
+        return Err(format!("invalid action \"{}\"", r.action));
+    }
+    let temp = r
+        .duration
+        .strip_suffix('s')
+        .or(r.duration.strip_suffix('m'))
+        .or(r.duration.strip_suffix('h'));
+    if !DURATIONS.contains(&r.duration.as_str()) && !temp.is_some_and(|n| n.parse::<u32>().is_ok()) {
+        return Err(format!("invalid duration \"{}\"", r.duration));
+    }
+    validate_op(r.operator.as_ref().ok_or("the rule has no condition")?, 0)
+}
+
+fn describe_op(o: &pb::Operator) -> String {
+    match o.r#type.as_str() {
+        "list" => o.list.iter().map(describe_op).collect::<Vec<_>>().join(" AND "),
+        _ if o.operand == "true" => "always".into(),
+        "regexp" => format!("{} matches {}", o.operand, o.data),
+        "network" => format!("{} in {}", o.operand, o.data),
+        "lists" => format!("{} in lists {}", o.operand, o.data),
+        "range" => format!("{} in range {}", o.operand, o.data),
+        _ => format!("{} is {}", o.operand, o.data),
+    }
+}
+
+/// e.g. "allow always: process.path is /usr/bin/curl AND dest.port is 443".
+pub fn describe(r: &pb::Rule) -> String {
+    let cond = r.operator.as_ref().map(describe_op).unwrap_or_default();
+    format!("{} {}: {}", r.action, r.duration, cond)
+}
+
+// ---- prompt answers -------------------------------------------------------------
+//
+// Mirrors the OpenSnitch prompt: a main "target" (what the rule matches),
+// optional extra conditions from the advanced section, and the same rule
+// names, so rules created from either GUI look alike.
+
+/// What the user picked in a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Answer {
+    pub action: String,
+    pub duration: String,
+    /// Key of the main target (see [`targets`]).
+    pub target: String,
+    /// Add the "destination IP" condition, using `dst_ip_target`.
+    pub check_dst_ip: bool,
+    /// Key from [`ip_targets`].
+    pub dst_ip_target: String,
+    pub check_dst_port: bool,
+    pub check_uid: bool,
+    pub check_sum: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub op_type: String,
+    pub operand: String,
+    pub data: String,
+}
+
+pub const APPIMAGE_PREFIX: &str = "/tmp/.mount_";
+pub const SNAP_PREFIX: &str = "/snap";
+
+/// The fixed targets selectable as default in the settings, in upstream
+/// order (`global/default_target` indexes).
+pub const DEFAULT_TARGETS: &[&str] = &[
+    "process_path",
+    "process_args",
+    "dst_port",
+    "dst_ip",
+    "user_id",
+    "process_id",
+];
+
+fn target(key: &str, label: String, ty: &str, operand: &str, data: String) -> Target {
+    Target {
+        key: key.into(),
+        label,
+        op_type: ty.into(),
+        operand: operand.into(),
+        data,
+    }
+}
+
+fn basename(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn dirname(p: &str) -> &str {
+    match p.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &p[..i],
+        None => "",
+    }
+}
+
+fn escape_dots(s: &str) -> String {
+    s.replace('.', "\\.")
+}
+
+/// `*.example.com` suffixes offered for a host (never the bare TLD, none
+/// for two-label hosts): nas.lan.example.co.uk -> lan.example.co.uk,
+/// example.co.uk, co.uk.
+pub fn domain_suffixes(host: &str) -> Vec<String> {
+    let parts: Vec<&str> = host.split('.').skip(1).collect();
+    (0..parts.len().saturating_sub(1))
+        .map(|i| parts[i..].join("."))
+        .collect()
+}
+
+/// `1.*`, `1.2.*`, `1.2.3.*` prefixes of an IPv4 address.
+pub fn ip_prefixes(ip: &str) -> Vec<String> {
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    (1..parts.len()).map(|i| parts[..i].join(".")).collect()
+}
+
+/// Networks containing the destination: its alias (LAN, MULTICAST...),
+/// then /24 /16 /8 (IPv4) or /64 /128 (IPv6).
+pub fn networks(ip: &str) -> Vec<String> {
+    let Ok(addr) = ip.parse::<std::net::IpAddr>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(alias) = network_alias(&addr) {
+        out.push(alias.to_string());
+    }
+    let prefixes: &[u8] = if addr.is_ipv4() { &[24, 16, 8] } else { &[64, 128] };
+    for p in prefixes {
+        if let Ok(net) = ipnet::IpNet::new(addr, *p) {
+            out.push(net.trunc().to_string());
+        }
+    }
+    out
+}
+
+const ALIASES: &[(&str, &[&str])] = &[
+    (
+        "LAN",
+        &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "127.0.0.0/8",
+            "::1/128",
+            "fc00::/7",
+        ],
+    ),
+    ("MULTICAST", &["224.0.0.0/4", "ff00::/8"]),
+];
+
+pub fn network_alias(ip: &std::net::IpAddr) -> Option<&'static str> {
+    ALIASES.iter().find_map(|(name, nets)| {
+        nets.iter()
+            .filter_map(|n| n.parse::<ipnet::IpNet>().ok())
+            .any(|n| n.contains(ip))
+            .then_some(*name)
+    })
+}
+
+fn host_known(c: &pb::Connection) -> bool {
+    !c.dst_host.is_empty() && c.dst_host != c.dst_ip
+}
+
+fn host_targets(c: &pb::Connection) -> Vec<Target> {
+    let mut v = Vec::new();
+    if host_known(c) {
+        v.push(target(
+            "simple_host",
+            c.dst_host.clone(),
+            "simple",
+            "dest.host",
+            c.dst_host.clone(),
+        ));
+        for d in domain_suffixes(&c.dst_host) {
+            v.push(target(
+                &format!("regex_host:{d}"),
+                format!("to *.{d}"),
+                "regexp",
+                "dest.host",
+                format!("^(|.*\\.){}$", escape_dots(&d)),
+            ));
+        }
+    }
+    v
+}
+
+fn ip_prefix_targets(c: &pb::Connection) -> Vec<Target> {
+    ip_prefixes(&c.dst_ip)
+        .into_iter()
+        .map(|p| {
+            target(
+                &format!("regex_ip:{p}"),
+                format!("to {p}.*"),
+                "regexp",
+                "dest.ip",
+                format!("^{}\\..*", escape_dots(&p)),
+            )
+        })
+        .collect()
+}
+
+fn network_targets(c: &pb::Connection) -> Vec<Target> {
+    networks(&c.dst_ip)
+        .into_iter()
+        .map(|n| {
+            target(
+                &format!("dst_network:{n}"),
+                format!("to {n}"),
+                "network",
+                "dest.network",
+                n,
+            )
+        })
+        .collect()
+}
+
+fn user_label(c: &pb::Connection) -> String {
+    let name = crate::users::name(c.user_id);
+    if name == c.user_id.to_string() {
+        format!("from user {}", c.user_id)
+    } else {
+        format!("from user {} ({name})", c.user_id)
+    }
+}
+
+/// The main targets offered for this connection, in upstream order.
+pub fn targets(c: &pb::Connection) -> Vec<Target> {
+    let path = c.process_path.clone();
+    let mut v = vec![
+        target(
+            "process_path",
+            "from this executable".into(),
+            "simple",
+            "process.path",
+            path.clone(),
+        ),
+        target(
+            "process_args",
+            "from this command line".into(),
+            "simple",
+            "process.command",
+            c.process_args.join(" "),
+        ),
+        target(
+            "dst_port",
+            format!("to port {}", c.dst_port),
+            "simple",
+            "dest.port",
+            c.dst_port.to_string(),
+        ),
+        target(
+            "dst_ip",
+            format!("to {}", c.dst_ip),
+            "simple",
+            "dest.ip",
+            c.dst_ip.clone(),
+        ),
+        target("user_id", user_label(c), "simple", "user.id", c.user_id.to_string()),
+        target(
+            "process_id",
+            "from this PID".into(),
+            "simple",
+            "process.id",
+            c.process_id.to_string(),
+        ),
+    ];
+    if path.starts_with(APPIMAGE_PREFIX) {
+        let dir = dirname(&path);
+        let shown: String = dir.chars().take(18).collect();
+        let esc: String = escape_dots(dir).chars().take(19).collect();
+        v.push(target(
+            "appimage_path",
+            format!("from {shown}*/{}", basename(&path)),
+            "regexp",
+            "process.path",
+            format!("^{esc}[0-9A-Za-z]+\\/.*{}$", regex::escape(basename(&path))),
+        ));
+    } else if path.starts_with(SNAP_PREFIX) {
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() > 4 {
+            v.push(target(
+                "snap_path",
+                format!("from /snap/{}/*/{}", parts[2], parts[4..].join("/")),
+                "regexp",
+                "process.path",
+                format!(
+                    "^\\/{}\\/{}\\/[0-9]+\\/{}$",
+                    parts[1],
+                    regex::escape(parts[2]),
+                    parts[4..]
+                        .iter()
+                        .map(|p| regex::escape(p))
+                        .collect::<Vec<_>>()
+                        .join("\\/")
+                ),
+            ));
+        }
+    }
+    v.extend(network_targets(c));
+    v.extend(host_targets(c));
+    v.extend(ip_prefix_targets(c));
+    v
+}
+
+/// Choices for the advanced "destination IP" condition: host items, the
+/// IP, IP prefixes, then networks. The first one is the default.
+pub fn ip_targets(c: &pb::Connection) -> Vec<Target> {
+    let mut v = host_targets(c);
+    v.push(target(
+        "dst_ip",
+        format!("to {}", c.dst_ip),
+        "simple",
+        "dest.ip",
+        c.dst_ip.clone(),
+    ));
+    v.extend(ip_prefix_targets(c));
+    v.extend(network_targets(c));
+    v
+}
+
+/// Upstream's default target selection (AppImage/Snap first, then the
+/// configured default when it applies).
+pub fn default_target(saved: &str, c: &pb::Connection) -> String {
+    let path = &c.process_path;
+    if path.starts_with(APPIMAGE_PREFIX) {
+        return "appimage_path".into();
+    }
+    if path.starts_with(SNAP_PREFIX) && path.split('/').count() > 4 {
+        return "snap_path".into();
+    }
+    let args = c.process_args.join(" ");
+    match saved {
+        "process_id" if c.process_id > 0 => "process_id".into(),
+        "user_id" | "dst_ip" | "dst_port" => saved.into(),
+        "process_path" | "process_args" | "process_id" if c.process_id > 0 && !args.is_empty() => saved.into(),
+        _ if c.process_id > 0 && args.is_empty() => "process_path".into(),
+        _ if !path.is_empty() => "process_path".into(),
+        _ => "dst_port".into(),
+    }
+}
+
+pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
+    Answer {
+        action: p.default_action.clone(),
+        duration: p.default_duration.clone(),
+        target: default_target(&p.default_target, c),
+        check_dst_ip: p.advanced_dst_ip,
+        dst_ip_target: ip_targets(c).first().map(|t| t.key.clone()).unwrap_or_default(),
+        check_dst_port: p.advanced_dst_port,
+        check_uid: p.advanced_uid,
+        check_sum: p.advanced_checksum,
+    }
+}
+
+/// python-slugify with default arguments (ASCII transliteration,
+/// lowercase, non alphanumerics collapsed into single dashes).
+pub fn slugify(s: &str) -> String {
+    let ascii = deunicode::deunicode(&s.replace('\'', ""));
+    let mut out = String::new();
+    let mut dash = false;
+    let bytes: Vec<char> = ascii.chars().collect();
+    for (i, ch) in bytes.iter().enumerate() {
+        // commas between digits are dropped: "1,000" -> "1000"
+        if *ch == ',' && i > 0 && i + 1 < bytes.len() && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn op(t: &str, operand: &str, data: &str) -> pb::Operator {
+    pb::Operator {
+        r#type: t.into(),
+        operand: operand.into(),
+        data: data.into(),
+        sensitive: false,
+        list: Vec::new(),
+    }
+}
+
+/// Operator for a target key; `process_args` falls back to the path when
+/// the command line is unknown.
+fn target_operator(key: &str, c: &pb::Connection) -> Option<pb::Operator> {
+    if key == "process_args" && c.process_args.first().is_none_or(|a| a.is_empty()) {
+        return Some(op("simple", "process.path", &c.process_path));
+    }
+    targets(c)
+        .into_iter()
+        .chain(ip_targets(c))
+        .find(|t| t.key == key)
+        .map(|t| op(&t.op_type, &t.operand, &t.data))
+}
+
+/// JSON of a list operator's children, as upstream stores it in `data`.
+fn list_data(ops: &[pb::Operator]) -> String {
+    let items: Vec<String> = ops
+        .iter()
+        .map(|o| {
+            format!(
+                "{{\"type\": {}, \"operand\": {}, \"data\": {}}}",
+                json!(o.r#type),
+                json!(o.operand),
+                json!(o.data)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Builds the rule answering a prompt. `existing` are the node's rules,
+/// used to keep names unique.
+pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeMap<String, pb::Rule>) -> pb::Rule {
+    let action = if ACTIONS.contains(&a.action.as_str()) {
+        a.action.clone()
+    } else {
+        "deny".to_string()
+    };
+    let duration = if DURATIONS.contains(&a.duration.as_str()) {
+        a.duration.clone()
+    } else {
+        "once".to_string()
+    };
+    let main_key = if target_operator(&a.target, c).is_some() {
+        a.target.clone()
+    } else {
+        "process_path".to_string()
+    };
+    let main = target_operator(&main_key, c).expect("process_path always resolves");
+
+    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum;
+    let base = slugify(&format!(
+        "{} {} {}",
+        slugify(&format!("{action} {duration}")),
+        if checked { "list" } else { "simple" },
+        main.data
+    ))
+    .chars()
+    .take(128)
+    .collect::<String>();
+    let mut name = base.clone();
+    let mut list = Vec::new();
+    let mut alias_selected = false;
+
+    let ip: Option<std::net::IpAddr> = c.dst_ip.parse().ok();
+    if main_key.starts_with("dst_network:") && ip.as_ref().and_then(network_alias).is_some() {
+        list.push(op("simple", "process.path", &c.process_path));
+        name = slugify(&format!("{name} {}", basename(&c.process_path)));
+        alias_selected = true;
+    }
+    if a.check_dst_ip && main_key != "dst_ip" {
+        if let Some(o) = target_operator(&a.dst_ip_target, c).or_else(|| target_operator("dst_ip", c)) {
+            name = slugify(&format!("{name} {}", o.data));
+            list.push(o);
+        }
+    }
+    if a.check_dst_port && main_key != "dst_port" {
+        list.push(op("simple", "dest.port", &c.dst_port.to_string()));
+        name = slugify(&format!("{name} {}", c.dst_port));
+    }
+    if a.check_uid && main_key != "user_id" {
+        list.push(op("simple", "user.id", &c.user_id.to_string()));
+        name = slugify(&format!("{name} {}", c.user_id));
+    }
+    if a.check_sum {
+        if let Some(sum) = c.process_checksums.get("process.hash.md5").filter(|s| !s.is_empty()) {
+            list.push(op("simple", "process.hash.md5", sum));
+            name = slugify(&format!("{name} process.hash.md5"));
+        }
+    }
+    let mut is_list = checked;
+    if main.operand == "process.command" {
+        let argv0 = c.process_args.join(" ");
+        let argv0 = argv0.split(' ').next().unwrap_or("");
+        if !argv0.starts_with('/') || argv0.starts_with("/proc") {
+            is_list = true;
+            list.push(op("simple", "process.path", &c.process_path));
+        }
+    }
+    let operator = if is_list || alias_selected {
+        list.push(main.clone());
+        pb::Operator {
+            r#type: "list".into(),
+            operand: "list".into(),
+            data: list_data(&list),
+            sensitive: false,
+            list,
+        }
+    } else {
+        main.clone()
+    };
+
+    let mut rule = pb::Rule {
+        created: chrono::Utc::now().timestamp(),
+        name: base.clone(),
+        description: String::new(),
+        enabled: true,
+        precedence: false,
+        nolog: false,
+        action,
+        duration,
+        operator: Some(operator),
+    };
+    // Same rule already known under the base name: keep it (replaces it).
+    let same = existing.get(&base).is_some_and(|r| {
+        r.action == rule.action
+            && r.duration == rule.duration
+            && r.operator.as_ref().map(|o| {
+                (
+                    &o.r#type,
+                    &o.operand,
+                    if o.r#type == "list" { o.list.clone() } else { Vec::new() },
+                    if o.r#type == "list" { "" } else { o.data.as_str() },
+                )
+            }) == rule.operator.as_ref().map(|o| {
+                (
+                    &o.r#type,
+                    &o.operand,
+                    if o.r#type == "list" { o.list.clone() } else { Vec::new() },
+                    if o.r#type == "list" { "" } else { o.data.as_str() },
+                )
+            })
+    });
+    if !same {
+        rule.name = unique_name(&name, existing);
+    }
+    rule
+}
+
+/// `name`, or `name-0` .. `name-99` if taken.
+pub fn unique_name(name: &str, existing: &std::collections::BTreeMap<String, pb::Rule>) -> String {
+    if !existing.contains_key(name) {
+        return name.to_string();
+    }
+    (0..100)
+        .map(|i| format!("{name}-{i}"))
+        .find(|n| !existing.contains_key(n))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Seconds a temporary rule lasts, None for once/until restart/always.
+pub fn duration_secs(d: &str) -> Option<u64> {
+    let (n, unit) = d.split_at(d.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    Some(
+        n * match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86400,
+            _ => return None,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn conn() -> pb::Connection {
+        pb::Connection {
+            protocol: "tcp".into(),
+            dst_ip: "142.250.184.4".into(),
+            dst_host: "www.google.com".into(),
+            dst_port: 443,
+            user_id: 1000,
+            process_id: 42,
+            process_path: "/usr/bin/curl".into(),
+            process_args: vec!["curl".into(), "https://www.google.com".into()],
+            ..Default::default()
+        }
+    }
+
+    fn ans(action: &str, duration: &str, target: &str) -> Answer {
+        Answer {
+            action: action.into(),
+            duration: duration.into(),
+            target: target.into(),
+            ..Default::default()
+        }
+    }
+
+    fn data(r: &pb::Rule) -> (String, String, String) {
+        let o = r.operator.as_ref().unwrap();
+        (o.r#type.clone(), o.operand.clone(), o.data.clone())
+    }
+
+    #[test]
+    fn upstream_names_and_operators() {
+        let none = BTreeMap::new();
+        let r = build(&conn(), &ans("allow", "12h", "process_path"), &none);
+        assert_eq!(r.name, "allow-12h-simple-usr-bin-curl");
+        assert_eq!(
+            data(&r),
+            ("simple".into(), "process.path".into(), "/usr/bin/curl".into())
+        );
+
+        let r = build(&conn(), &ans("allow", "12h", "regex_host:google.com"), &none);
+        assert_eq!(r.name, "allow-12h-simple-google-com");
+        assert_eq!(
+            data(&r),
+            ("regexp".into(), "dest.host".into(), "^(|.*\\.)google\\.com$".into())
+        );
+
+        // relative argv0: the path is added and the rule becomes a list
+        let r = build(&conn(), &ans("deny", "until restart", "process_args"), &none);
+        assert_eq!(r.name, "deny-until-restart-simple-curl-https-www-google-com");
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.r#type, "list");
+        assert_eq!(o.list[0].operand, "process.path");
+        assert_eq!(o.list[1].operand, "process.command");
+        assert_eq!(
+            o.data,
+            r#"[{"type": "simple", "operand": "process.path", "data": "/usr/bin/curl"}, {"type": "simple", "operand": "process.command", "data": "curl https://www.google.com"}]"#
+        );
+
+        let mut a = ans("allow", "12h", "process_path");
+        a.check_dst_ip = true;
+        a.dst_ip_target = "simple_host".into();
+        let r = build(&conn(), &a, &none);
+        assert_eq!(r.name, "allow-12h-list-usr-bin-curl-www-google-com");
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(
+            (o.list[0].operand.as_str(), o.list[1].operand.as_str()),
+            ("dest.host", "process.path")
+        );
+
+        let mut c = conn();
+        c.process_checksums.insert("process.hash.md5".into(), "abc".into());
+        let a = Answer {
+            action: "allow".into(),
+            duration: "always".into(),
+            target: "process_path".into(),
+            check_dst_ip: true,
+            dst_ip_target: "regex_host:google.com".into(),
+            check_dst_port: true,
+            check_uid: true,
+            check_sum: true,
+        };
+        let r = build(&c, &a, &none);
+        assert_eq!(
+            r.name,
+            "allow-always-list-usr-bin-curl-google-com-443-1000-process-hash-md5"
+        );
+        let ops: Vec<&str> = r
+            .operator
+            .as_ref()
+            .unwrap()
+            .list
+            .iter()
+            .map(|o| o.operand.as_str())
+            .collect();
+        assert_eq!(
+            ops,
+            vec!["dest.host", "dest.port", "user.id", "process.hash.md5", "process.path"]
+        );
+    }
+
+    #[test]
+    fn networks_and_aliases() {
+        let mut c = conn();
+        c.dst_ip = "192.168.1.20".into();
+        let keys: Vec<String> = targets(&c).into_iter().map(|t| t.key).collect();
+        assert!(keys.contains(&"dst_network:LAN".to_string()));
+        assert!(keys.contains(&"dst_network:192.168.1.0/24".to_string()));
+        assert!(keys.contains(&"regex_ip:192.168".to_string()));
+        let r = build(&c, &ans("allow", "always", "dst_network:LAN"), &BTreeMap::new());
+        assert_eq!(r.name, "allow-always-simple-lan-curl");
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.list[0].data, "/usr/bin/curl");
+        assert_eq!((o.list[1].r#type.as_str(), o.list[1].data.as_str()), ("network", "LAN"));
+        let r = build(
+            &c,
+            &ans("allow", "always", "dst_network:192.168.1.0/24"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(r.name, "allow-always-simple-192-168-1-0-24-curl");
+        let r = build(&c, &ans("deny", "once", "regex_ip:192.168"), &BTreeMap::new());
+        let re = regex::Regex::new(&data(&r).2).unwrap();
+        assert!(re.is_match("192.168.7.1") && !re.is_match("10.192.168.1"));
+        assert_eq!(
+            networks("2a00:1450:4007:80c::200e"),
+            vec!["2a00:1450:4007:80c::/64", "2a00:1450:4007:80c::200e/128"]
+        );
+    }
+
+    #[test]
+    fn appimage_and_snap() {
+        let mut c = conn();
+        c.process_path = "/tmp/.mount_FirefoXy12/usr/lib/firefox".into();
+        assert_eq!(default_target("process_path", &c), "appimage_path");
+        let t = targets(&c).into_iter().find(|t| t.key == "appimage_path").unwrap();
+        assert_eq!(t.label, "from /tmp/.mount_Firefo*/firefox");
+        let re = regex::Regex::new(&t.data).unwrap();
+        assert!(re.is_match("/tmp/.mount_FirefoAb34/usr/lib/firefox"));
+        c.process_path = "/snap/firefox/4567/usr/lib/firefox/firefox".into();
+        let t = targets(&c).into_iter().find(|t| t.key == "snap_path").unwrap();
+        assert_eq!(t.label, "from /snap/firefox/*/usr/lib/firefox/firefox");
+        assert!(regex::Regex::new(&t.data)
+            .unwrap()
+            .is_match("/snap/firefox/9999/usr/lib/firefox/firefox"));
+    }
+
+    #[test]
+    fn suffixes_prefixes_and_defaults() {
+        assert_eq!(
+            domain_suffixes("nas.lan.example.co.uk"),
+            vec!["lan.example.co.uk", "example.co.uk", "co.uk"]
+        );
+        assert!(domain_suffixes("example.com").is_empty());
+        assert_eq!(ip_prefixes("1.2.3.4"), vec!["1", "1.2", "1.2.3"]);
+        assert!(ip_prefixes("::1").is_empty());
+        let mut c = conn();
+        assert_eq!(default_target("process_args", &c), "process_args");
+        assert_eq!(default_target("user_id", &c), "user_id");
+        c.process_args.clear();
+        assert_eq!(default_target("process_args", &c), "process_path");
+        assert_eq!(ip_targets(&conn())[0].key, "simple_host");
+        assert_eq!(slugify("Allow 12h"), "allow-12h");
+        assert_eq!(slugify("déjà vu, 1,000 /usr/bin/x"), "deja-vu-1000-usr-bin-x");
+    }
+
+    #[test]
+    fn uniqueness() {
+        let none = BTreeMap::new();
+        let r = build(&conn(), &ans("allow", "always", "process_path"), &none);
+        let mut existing = BTreeMap::new();
+        existing.insert(r.name.clone(), r.clone());
+        // the same rule again keeps its name
+        assert_eq!(
+            build(&conn(), &ans("allow", "always", "process_path"), &existing).name,
+            r.name
+        );
+        // a different rule with the same name gets a suffix
+        let mut other = r.clone();
+        other.operator.as_mut().unwrap().data = "/usr/bin/other".into();
+        existing.insert(r.name.clone(), other);
+        assert_eq!(
+            build(&conn(), &ans("allow", "always", "process_path"), &existing).name,
+            format!("{}-0", r.name)
+        );
+    }
+
+    #[test]
+    fn json_roundtrip_and_validation() {
+        let r = build(&conn(), &ans("allow", "always", "process_path"), &BTreeMap::new());
+        assert_eq!(rule_from_json(&rule_to_json(&r)).unwrap(), r);
+        assert!(validate(&r).is_ok());
+        let mut bad = r.clone();
+        bad.operator = Some(op("regexp", "dest.host", "("));
+        assert!(validate(&bad).is_err());
+        bad.operator = Some(op("range", "dest.port", "9-1"));
+        assert!(validate(&bad).is_err());
+        assert_eq!(duration_secs("15m"), Some(900));
+        assert_eq!(duration_secs("always"), None);
+    }
+}

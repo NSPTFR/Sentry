@@ -1,0 +1,245 @@
+import QtQuick
+import QtQuick.Controls as QQC2
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import org.sentry.ui
+
+Kirigami.ApplicationWindow {
+    id: root
+
+    title: qsTr("Sentry")
+    minimumWidth: Kirigami.Units.gridUnit * 30
+    minimumHeight: Kirigami.Units.gridUnit * 20
+    width: Kirigami.Units.gridUnit * 64
+    height: Kirigami.Units.gridUnit * 40
+
+    readonly property var appInfo: Api.call("app.info") || ({})
+    readonly property bool selftest: appInfo.args ? appInfo.args.selftest === true : false
+    property var settings: Api.call("settings.get") || ({})
+    property string currentPage: "EventsPage"
+
+    /// Pages shown in the drawer: file, title, icon.
+    readonly property var pages: [
+        { file: "EventsPage", title: qsTr("Events"), icon: "view-list-details" },
+        { file: "NodesPage", title: qsTr("Nodes"), icon: "network-server" },
+        { file: "RulesPage", title: qsTr("Rules"), icon: "view-filter" },
+        { file: "StatsPage", title: qsTr("Statistics"), icon: "office-chart-bar" },
+        { file: "AlertsPage", title: qsTr("Alerts"), icon: "data-warning" },
+        { file: "FirewallPage", title: qsTr("Firewall"), icon: "security-high" },
+        { file: "SettingsPage", title: qsTr("Settings"), icon: "configure" }
+    ]
+
+    function pageUrl(file) {
+        return Qt.resolvedUrl("pages/" + file + ".qml")
+    }
+
+    property var _components: ({})
+
+    /// Creates a page parented to the page stack (unparented creation makes
+    /// Qt warn), with `props` set on it.
+    function createPage(file, props) {
+        let c = root._components[file]
+        if (!c) {
+            c = Qt.createComponent(pageUrl(file))
+            root._components[file] = c
+        }
+        if (c.status === Component.Error) {
+            console.warn(c.errorString())
+            return null
+        }
+        return c.createObject(root.pageStack, props || {})
+    }
+
+    /// Replaces the whole stack by page `file`.
+    function showPage(file, props) {
+        const page = createPage(file, props)
+        if (!page) {
+            return
+        }
+        currentPage = file
+        // Pop from the top first: clearing a multi-page stack at once trips
+        // Kirigami's navigation buttons on the vanished previous page.
+        while (pageStack.depth > 1) {
+            const top = pageStack.pop()
+            if (top) {
+                top.destroy()
+            }
+        }
+        const old = pageStack.items.slice()
+        pageStack.clear()
+        for (const p of old) {
+            if (p) {
+                p.destroy()
+            }
+        }
+        pageStack.push(page)
+    }
+
+    /// Pushes a sub page (e.g. process details) on top of the current one.
+    function pushPage(file, props) {
+        const page = createPage(file, props)
+        if (page) {
+            pageStack.push(page)
+        }
+    }
+
+    function raise() {
+        root.show()
+        root.raise()
+        root.requestActivate()
+    }
+
+    function checkPrompt() {
+        if (promptWindow.visible || root.selftest) {
+            return
+        }
+        const p = Api.call("prompt.current")
+        if (p) {
+            promptWindow.showPrompt(p)
+        }
+    }
+
+    globalDrawer: Kirigami.GlobalDrawer {
+        id: drawer
+        title: qsTr("Sentry")
+        titleIcon: "security-high"
+        isMenu: false
+        modal: !root.wideScreen
+        collapsible: true
+        collapsed: !root.wideScreen
+        showHeaderWhenCollapsed: true
+        actions: root.pages.map(p => pageAction.createObject(drawer, { page: p }))
+
+        Component {
+            id: pageAction
+            Kirigami.Action {
+                property var page
+                text: page.title
+                icon.name: page.icon
+                checkable: true
+                checked: root.currentPage === page.file
+                onTriggered: root.showPage(page.file)
+            }
+        }
+    }
+
+    footer: QQC2.ToolBar {
+        RowLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.largeSpacing
+
+            Kirigami.Icon {
+                source: Api.listening ? (Api.onlineNodes > 0 ? "network-connect" : "network-disconnect") : "dialog-error"
+                implicitWidth: Kirigami.Units.iconSizes.small
+                implicitHeight: implicitWidth
+            }
+            QQC2.Label {
+                text: Api.listening
+                    ? qsTr("%1 · %n node(s) connected", "", Api.onlineNodes).arg(Api.status.address || "")
+                    : (Api.status.error || qsTr("Not listening"))
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+            QQC2.Label {
+                text: qsTr("Connections: %1 · Dropped: %2 · Rules: %3")
+                    .arg(Api.status.connections || 0).arg(Api.status.dropped || 0).arg(Api.status.rules || 0)
+                color: Kirigami.Theme.disabledTextColor
+            }
+            QQC2.Label {
+                visible: (Api.status.pendingPrompts || 0) > 0
+                text: qsTr("%n pending question(s)", "", Api.status.pendingPrompts || 0)
+                color: Kirigami.Theme.neutralTextColor
+            }
+        }
+    }
+
+    pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.ToolBar
+
+    PromptWindow {
+        id: promptWindow
+        onAnswered: Qt.callLater(root.checkPrompt)
+    }
+
+    Connections {
+        target: Api
+        function onEvent(topic, payload) {
+            switch (topic) {
+            case "prompt":
+                root.checkPrompt()
+                break
+            case "prompt-timeout":
+                root.showPassiveNotification(payload.title + ": " + payload.body.split("\n")[0])
+                break
+            case "warning":
+                root.showPassiveNotification(payload.body, "long")
+                break
+            case "settings":
+                root.settings = Api.call("settings.get") || root.settings
+                break
+            case "ui":
+                if (payload.action === "show") {
+                    root.raise()
+                } else if (payload.action === "toggle") {
+                    if (root.visible && root.active) root.hide(); else root.raise()
+                } else if (payload.action === "quit") {
+                    Qt.quit()
+                } else if (payload.action === "page") {
+                    root.raise()
+                    root.showPage(payload.page)
+                }
+                break
+            }
+        }
+        function onFailed(message) {
+            root.showPassiveNotification(message, "long")
+        }
+    }
+
+    onClosing: close => {
+        if (root.settings.ui && root.settings.ui.closeToTray && !root.selftest) {
+            close.accepted = false
+            root.hide()
+        } else {
+            Qt.quit()
+        }
+    }
+
+    // --selftest: visit every page and dialog, then exit (warnings make the
+    // process fail, see cpp/app.cpp).
+    property int _selftestStep: 0
+    Timer {
+        id: selftestTimer
+        interval: 150
+        repeat: true
+        running: root.selftest
+        onTriggered: {
+            const steps = root.pages.map(p => () => root.showPage(p.file)).concat([
+                () => root.pushPage("ProcessDetailsPage", { node: "unix:/local", pid: Qt.application.pid || 1 }),
+                () => root.pushPage("NetstatPage", { node: "unix:/local" }),
+                () => promptWindow.showPrompt(promptWindow.samplePrompt()),
+                () => promptWindow.close(),
+                () => root.showPage("RulesPage", { selftest: true }),
+                () => root.showPage("NodesPage", { selftest: true }),
+                () => root.showPage("FirewallPage", { selftest: true })
+            ])
+            if (root._selftestStep < steps.length) {
+                steps[root._selftestStep]()
+                root._selftestStep++
+            } else {
+                selftestTimer.stop()
+                console.info("SELFTEST_OK")
+                Qt.exit(0)
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        showPage("EventsPage")
+        const bg = appInfo.args ? appInfo.args.background === true : false
+        const hidden = bg || (settings.ui && settings.ui.startHidden)
+        if (!hidden || root.selftest) {
+            root.show()
+        }
+        Qt.callLater(root.checkPrompt)
+    }
+}

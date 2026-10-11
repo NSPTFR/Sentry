@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/sentry-proto", "crates/sentryd"]
+members = ["crates/sentry-proto", "crates/sentryd", "crates/sentry-ui-core", "crates/sentry-ui"]
+# sentry-ui needs Qt 6 + Kirigami (see scripts/setup-qt6-env.sh); everything
+# else builds with a plain Rust toolchain.
+default-members = ["crates/sentry-proto", "crates/sentryd", "crates/sentry-ui-core"]
 
 [workspace.package]
 version = "1.9.0"

@@ -1,0 +1,400 @@
+//! A fake daemon talks to the GUI core over a unix socket, like sentryd or
+//! opensnitchd would.
+
+use hyper_util::rt::TokioIo;
+use sentry_proto::protocol as pb;
+use sentry_proto::protocol::ui_client::UiClient;
+use sentry_ui_core::{Core, Settings};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
+use tonic::transport::{Channel, Endpoint, Uri};
+
+async fn connect(path: std::path::PathBuf) -> UiClient<Channel> {
+    for _ in 0..50 {
+        let p = path.clone();
+        let ch = Endpoint::from_static("http://[::]:50051")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let p = p.clone();
+                async move { Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(p).await?)) }
+            }))
+            .await;
+        if let Ok(ch) = ch {
+            return UiClient::new(ch);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("server not listening");
+}
+
+async fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..100 {
+        if let Some(v) = f() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Waits for the result of a job started by `Core::call`.
+async fn job_result(rx: &mut tokio::sync::broadcast::Receiver<sentry_ui_core::UiEvent>, token: u64) -> Value {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("job result")
+            .unwrap();
+        if ev.topic == "result" && ev.payload["token"] == token {
+            return ev.payload;
+        }
+    }
+}
+
+fn event(host: &str, action: &str) -> pb::Event {
+    pb::Event {
+        time: "2026-10-11 10:00:00".into(),
+        unixnano: chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+        connection: Some(pb::Connection {
+            protocol: "tcp".into(),
+            dst_ip: "1.1.1.1".into(),
+            dst_host: host.into(),
+            dst_port: 443,
+            process_path: "/usr/bin/curl".into(),
+            ..Default::default()
+        }),
+        rule: Some(pb::Rule {
+            name: "r".into(),
+            action: action.into(),
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_daemon_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.prompt.timeout_secs = 0;
+    let core = Core::new(
+        settings,
+        dir.path().join("settings.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let mut bus = core.bus.subscribe();
+    core.start();
+    let mut client = connect(sock.clone()).await;
+
+    // Subscribe: the GUI learns the node and answers with its DefaultAction.
+    let reply = client
+        .subscribe(pb::ClientConfig {
+            name: "testhost".into(),
+            version: "6.1.0".into(),
+            config: r#"{"DefaultAction":"allow","LogLevel":2}"#.into(),
+            rules: vec![pb::Rule {
+                name: "000-allow-localhost".into(),
+                action: "allow".into(),
+                duration: "always".into(),
+                enabled: true,
+                operator: Some(pb::Operator {
+                    r#type: "simple".into(),
+                    operand: "dest.ip".into(),
+                    data: "127.0.0.1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let cfg: Value = serde_json::from_str(&reply.config).unwrap();
+    assert_eq!(cfg["DefaultAction"], "deny");
+    assert_eq!(cfg["LogLevel"], 2);
+    let nodes = core.query("nodes", &json!({})).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["name"], "testhost");
+    let node = nodes[0]["addr"].as_str().unwrap().to_string();
+    assert_eq!(node, "unix:/local");
+    assert_eq!(
+        core.query("rules", &json!({"node": node})).unwrap()[0]["name"],
+        "000-allow-localhost"
+    );
+
+    // Ping with events: stored and aggregated.
+    let pong = client
+        .ping(pb::PingRequest {
+            id: 77,
+            stats: Some(pb::Statistics {
+                daemon_version: "1.9.0".into(),
+                connections: 3,
+                events: vec![event("a.com", "allow"), event("b.com", "deny"), event("a.com", "allow")],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pong.into_inner().id, 77);
+    let events = core.query("events", &json!({})).unwrap();
+    assert_eq!(events.len(), 3);
+    let hosts = core.query("hosts", &json!({})).unwrap();
+    assert_eq!(hosts[0]["what"], "a.com");
+    let status = core.call("status", json!({})).unwrap();
+    assert_eq!(status["connections"], 3);
+    assert_eq!(status["listening"], true);
+
+    // AskRule: blocks until the user answers through the API.
+    let mut c2 = client.clone();
+    let ask = tokio::spawn(async move {
+        c2.ask_rule(pb::Connection {
+            protocol: "tcp".into(),
+            dst_ip: "93.184.216.34".into(),
+            dst_host: "example.org".into(),
+            dst_port: 443,
+            process_path: "/usr/bin/wget".into(),
+            process_args: vec!["wget".into(), "example.org".into()],
+            user_id: 0,
+            ..Default::default()
+        })
+        .await
+    });
+    let prompt = wait_for("prompt", || {
+        Some(core.call("prompt.current", json!({})).unwrap()).filter(|p| !p.is_null())
+    })
+    .await;
+    assert_eq!(prompt["connection"]["dstHost"], "example.org");
+    assert_eq!(prompt["user"], "root");
+    let id = prompt["id"].as_u64().unwrap();
+    let preview = core
+        .call(
+            "prompt.preview",
+            json!({"id": id, "action": "allow", "duration": "always", "target": "simple_host"}),
+        )
+        .unwrap();
+    assert_eq!(preview["rule"]["operator"]["operand"], "dest.host");
+    assert_eq!(prompt["ipTargets"][0]["key"], "simple_host");
+    core.call("prompt.pause", json!({"id": id})).unwrap();
+    assert_eq!(core.call("prompt.current", json!({})).unwrap()["paused"], true);
+    core.call(
+        "prompt.answer",
+        json!({"id": id, "action": "allow", "duration": "always", "target": "process_path", "checkDstPort": true}),
+    )
+    .unwrap();
+    let rule = ask.await.unwrap().unwrap().into_inner();
+    assert_eq!(rule.action, "allow");
+    assert_eq!(rule.operator.as_ref().unwrap().r#type, "list");
+    assert_eq!(rule.name, "allow-always-list-usr-bin-wget-443");
+    assert!(core.call("prompt.current", json!({})).unwrap().is_null());
+    // the answered rule is now listed for the node
+    assert!(core
+        .query("rules", &json!({"node": node}))
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "allow-always-list-usr-bin-wget-443"));
+
+    // Notifications: the daemon opens the stream and answers notifications.
+    let (reply_tx, reply_rx) = mpsc::channel::<pb::NotificationReply>(16);
+    reply_tx
+        .send(pb::NotificationReply {
+            id: 0,
+            code: 0,
+            data: String::new(),
+        })
+        .await
+        .unwrap();
+    let mut stream = client
+        .notifications(ReceiverStream::new(reply_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    wait_for("notifier", || core.nodes.is_connected(&node).then_some(())).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        while let Some(Ok(n)) = stream.next().await {
+            let action = pb::Action::try_from(n.r#type).unwrap();
+            seen2.lock().unwrap().push(action);
+            match action {
+                pb::Action::TaskStart => {
+                    for i in 0..2 {
+                        reply_tx
+                            .send(pb::NotificationReply {
+                                id: n.id,
+                                code: 0,
+                                data: format!("{{\"tick\":{i}}}"),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+                pb::Action::DeleteRule if n.rules[0].name == "fail-me" => {
+                    reply_tx
+                        .send(pb::NotificationReply {
+                            id: n.id,
+                            code: 1,
+                            data: "no such rule".into(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                _ => reply_tx
+                    .send(pb::NotificationReply {
+                        id: n.id,
+                        code: 0,
+                        data: String::new(),
+                    })
+                    .await
+                    .unwrap(),
+            }
+        }
+    });
+
+    let new_rule = json!({"name": "allow-ssh", "action": "allow", "duration": "always", "enabled": true,
+        "operator": {"type": "simple", "operand": "dest.port", "data": "22", "sensitive": false, "list": []}});
+    let r = core
+        .call("rules.save", json!({"node": node, "rule": new_rule}))
+        .unwrap();
+    let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(core
+        .query("rules", &json!({"node": node}))
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "allow-ssh"));
+
+    // Renaming deletes the old rule first.
+    let mut renamed = new_rule.clone();
+    renamed["name"] = json!("allow-ssh-2");
+    let r = core
+        .call(
+            "rules.save",
+            json!({"node": node, "rule": renamed, "oldName": "allow-ssh"}),
+        )
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    let names: Vec<Value> = core
+        .query("rules", &json!({"node": node}))
+        .unwrap()
+        .into_iter()
+        .map(|r| r["name"].clone())
+        .collect();
+    assert!(names.contains(&json!("allow-ssh-2")) && !names.contains(&json!("allow-ssh")));
+
+    // Errors reported by the daemon reach the caller.
+    let r = core
+        .call("rules.delete", json!({"node": node, "name": "fail-me"}))
+        .unwrap();
+    let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["ok"], false);
+    assert!(res["error"].as_str().unwrap().contains("no such rule"));
+
+    // Invalid rules are refused before reaching the daemon.
+    assert!(core.call("rules.save", json!({"node": node, "rule": {"name": "x", "action": "allow", "duration": "once", "operator": {"type": "regexp", "operand": "dest.host", "data": "("}}})).is_err());
+
+    // Config changes.
+    let r = core
+        .call(
+            "node.setConfig",
+            json!({"node": node, "config": {"DefaultAction": "deny"}}),
+        )
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    assert_eq!(
+        core.call("node.get", json!({"node": node})).unwrap()["config"]["DefaultAction"],
+        "deny"
+    );
+
+    // Tasks stream their results.
+    let t = core
+        .call(
+            "task.start",
+            json!({"node": node, "name": "pid-monitor", "data": {"pid": "1", "interval": "1s"}}),
+        )
+        .unwrap();
+    let task = t["task"].as_str().unwrap().to_string();
+    let mut ticks = 0;
+    while ticks < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.topic == "task" && ev.payload["task"] == task.as_str() {
+            ticks += 1;
+        }
+    }
+    let r = core
+        .call(
+            "task.stop",
+            json!({"node": node, "task": task, "name": "pid-monitor", "data": {"pid": "1"}}),
+        )
+        .unwrap();
+    let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
+    assert_eq!(res["ok"], true, "{res}");
+
+    let actions = seen.lock().unwrap().clone();
+    assert_eq!(
+        actions,
+        vec![
+            pb::Action::ChangeRule,
+            pb::Action::DeleteRule,
+            pb::Action::ChangeRule,
+            pb::Action::DeleteRule,
+            pb::Action::ChangeConfig,
+            pb::Action::TaskStart,
+            pb::Action::TaskStop
+        ]
+    );
+
+    // Alerts are stored.
+    client
+        .post_alert(pb::Alert {
+            id: 5,
+            r#type: 0,
+            what: 0,
+            action: pb::alert::Action::ShowAlert as i32,
+            data: Some(pb::alert::Data::Text("eBPF error".into())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(core.query("alerts", &json!({})).unwrap()[0]["body"], "eBPF error");
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_times_out_with_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.prompt.timeout_secs = 1;
+    settings.prompt.default_action = "reject".into();
+    settings.prompt.default_duration = "until restart".into();
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut client = connect(sock).await;
+    let start = std::time::Instant::now();
+    let rule = client
+        .ask_rule(pb::Connection {
+            process_path: "/bin/nc".into(),
+            dst_ip: "10.0.0.1".into(),
+            dst_port: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    assert_eq!(
+        (rule.action.as_str(), rule.duration.as_str()),
+        ("reject", "until restart")
+    );
+    assert_eq!(rule.operator.unwrap().data, "/bin/nc");
+    core.stop();
+}
