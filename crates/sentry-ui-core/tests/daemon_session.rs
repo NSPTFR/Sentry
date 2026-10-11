@@ -337,17 +337,80 @@ async fn full_daemon_session() {
     let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
     assert_eq!(res["ok"], true, "{res}");
 
+    // Export / import in the upstream format.
+    let export_dir = dir.path().join("export");
+    let r = core
+        .call(
+            "rules.export",
+            json!({"node": node, "dir": export_dir.to_str().unwrap()}),
+        )
+        .unwrap();
+    assert!(r["exported"].as_u64().unwrap() >= 2);
+    let node_dir = export_dir.join("unix-local");
+    let exported = std::fs::read_to_string(node_dir.join("allow-ssh-2.json")).unwrap();
+    assert!(exported.contains("\"operand\": \"dest.port\""));
+    let text = core
+        .call("rules.exportText", json!({"node": node, "names": ["allow-ssh-2"]}))
+        .unwrap();
+    assert!(text.as_str().unwrap().starts_with("\n{"));
+    let r = core
+        .call("rules.import", json!({"node": node, "dir": node_dir.to_str().unwrap()}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    let r = core
+        .call("rules.duplicate", json!({"node": node, "name": "allow-ssh-2"}))
+        .unwrap();
+    assert_eq!(
+        job_result(&mut bus, r["pending"].as_u64().unwrap()).await["result"]["name"],
+        "allow-ssh-2-duplicated-0"
+    );
+
+    // Interception toggle.
+    let r = core
+        .call("node.interception", json!({"node": node, "enable": false}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    assert_eq!(
+        core.call("node.get", json!({"node": node})).unwrap()["interception"],
+        false
+    );
+
+    // Disabling a firewall with a drop policy first restores accept.
+    let mut fw: Value = serde_json::from_str(include_str!("../../../data/system-fw.json")).unwrap();
+    for g in fw["SystemRules"].as_array_mut().unwrap() {
+        for c in g["Chains"].as_array_mut().into_iter().flatten() {
+            if c["Name"] == "filter_input" {
+                c["Policy"] = json!("drop");
+            }
+        }
+    }
+    core.nodes.update(&node, |n| {
+        n.firewall = Some(sentry_ui_core::firewall::from_json(&fw).unwrap())
+    });
+    let r = core
+        .call("firewall.setEnabled", json!({"node": node, "enable": false}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    let fw_now = core.call("firewall.get", json!({"node": node})).unwrap();
+    assert_eq!(fw_now["Enabled"], false);
+    assert!(!fw_now.to_string().contains("\"drop\""));
+
     let actions = seen.lock().unwrap().clone();
     assert_eq!(
         actions,
         vec![
             pb::Action::ChangeRule,
-            pb::Action::DeleteRule,
             pb::Action::ChangeRule,
+            pb::Action::DeleteRule,
             pb::Action::DeleteRule,
             pb::Action::ChangeConfig,
             pb::Action::TaskStart,
-            pb::Action::TaskStop
+            pb::Action::TaskStop,
+            pb::Action::ChangeRule,
+            pb::Action::ChangeRule,
+            pb::Action::DisableInterception,
+            pb::Action::ReloadFwRules,
+            pb::Action::ReloadFwRules,
         ]
     );
 

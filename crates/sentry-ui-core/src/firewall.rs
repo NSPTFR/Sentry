@@ -131,6 +131,30 @@ pub fn from_json(v: &Value) -> Result<pb::SysFirewall, String> {
     })
 }
 
+fn is_policy_chain(c: &pb::FwChain) -> bool {
+    c.family == "inet" && ((c.hook == "input" && c.r#type == "filter") || (c.hook == "output" && c.r#type == "mangle"))
+}
+
+/// Whether the inbound (filter input) or outbound (mangle output) policy
+/// of the opensnitch tables is drop.
+pub fn has_drop_policy(fw: &pb::SysFirewall) -> bool {
+    fw.system_rules
+        .iter()
+        .flat_map(|g| &g.chains)
+        .any(|c| is_policy_chain(c) && c.policy.eq_ignore_ascii_case("drop"))
+}
+
+/// The same configuration with the input/output policies set to accept.
+pub fn with_accept_policies(fw: &pb::SysFirewall) -> pb::SysFirewall {
+    let mut fw = fw.clone();
+    for c in fw.system_rules.iter_mut().flat_map(|g| g.chains.iter_mut()) {
+        if is_policy_chain(c) {
+            c.policy = "accept".into();
+        }
+    }
+    fw
+}
+
 /// Human readable form of a rule's expressions, e.g. `tcp dport 22`.
 pub fn describe_expressions(r: &pb::FwRule) -> String {
     r.expressions

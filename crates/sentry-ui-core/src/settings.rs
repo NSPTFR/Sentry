@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const DEFAULT_ADDRESS: &str = "unix:///tmp/osui.sock";
+pub const DEFAULT_MISSED_PROMPT_TEMPLATE: &str =
+    "%rule.action% action applied %node.addr%\nCommand line: %conn.process_args%";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -98,8 +100,23 @@ impl Default for DbSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiSettings {
+    /// Desktop notifications at all.
+    pub notifications: bool,
     /// Desktop notifications for alerts sent by daemons.
     pub notify_alerts: bool,
+    /// Notify when a prompt was answered automatically (timeout).
+    pub notify_missed_prompts: bool,
+    /// Text of that notification; placeholders: %rule.action%,
+    /// %node.addr%, %node.hostname%, %conn.process_args%, %conn.process_cwd%,
+    /// %conn.dsthost%, %conn.dstip%, %conn.dstport%, %conn.srcip%,
+    /// %conn.srcport%, %conn.proto%, %conn.process%.
+    pub missed_prompt_template: String,
+    /// Remember whether interception was paused, and re-apply it when a
+    /// daemon connects.
+    pub persist_interception: bool,
+    pub interception_enabled: bool,
+    /// Seconds between refreshes of the live views (0 = immediate).
+    pub refresh_secs: u32,
     /// Desktop notification when a node connects / disconnects.
     pub notify_nodes: bool,
     /// Closing the main window keeps the app in the system tray.
@@ -110,7 +127,13 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
+            notifications: true,
             notify_alerts: true,
+            notify_missed_prompts: true,
+            missed_prompt_template: DEFAULT_MISSED_PROMPT_TEMPLATE.into(),
+            persist_interception: false,
+            interception_enabled: true,
+            refresh_secs: 0,
             notify_nodes: false,
             close_to_tray: true,
             start_hidden: false,

@@ -205,32 +205,61 @@ Kirigami.ApplicationWindow {
     }
 
     // --selftest: visit every page and dialog, then exit (warnings make the
-    // process fail, see cpp/app.cpp).
+    // process fail, see cpp/app.cpp). --screenshots DIR saves each step.
+    readonly property string screenshotDir: appInfo.args && appInfo.args.screenshots ? appInfo.args.screenshots : ""
     property int _selftestStep: 0
+    property var _selftestSteps: [
+        ...root.pages.map(p => ({ name: p.file, run: () => root.showPage(p.file) })),
+        { name: "ProcessDetailsPage", run: () => root.pushPage("ProcessDetailsPage", { node: "unix:/local", pid: 1 }) },
+        { name: "NetstatPage", run: () => root.pushPage("NetstatPage", { node: "unix:/local" }) },
+        { name: "PromptWindow", window: () => promptWindow, run: () => promptWindow.showPrompt(promptWindow.samplePrompt()) },
+        { name: "PromptClosed", run: () => promptWindow.close() },
+        { name: "RulesPage-dialogs", run: () => root.showPage("RulesPage", { selftest: true }) },
+        { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
+        { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) }
+    ]
+
+    function _grab(step, done) {
+        const win = step.window ? step.window() : root
+        const file = root.screenshotDir + "/" + String(root._selftestStep).padStart(2, "0") + "-" + step.name + ".png"
+        if (win.visible) {
+            screenshot.grab(win, file)
+        }
+        done()
+    }
+
     Timer {
         id: selftestTimer
-        interval: 150
-        repeat: true
+        interval: root.screenshotDir ? 1200 : 150
         running: root.selftest
         onTriggered: {
-            const steps = root.pages.map(p => () => root.showPage(p.file)).concat([
-                () => root.pushPage("ProcessDetailsPage", { node: "unix:/local", pid: Qt.application.pid || 1 }),
-                () => root.pushPage("NetstatPage", { node: "unix:/local" }),
-                () => promptWindow.showPrompt(promptWindow.samplePrompt()),
-                () => promptWindow.close(),
-                () => root.showPage("RulesPage", { selftest: true }),
-                () => root.showPage("NodesPage", { selftest: true }),
-                () => root.showPage("FirewallPage", { selftest: true })
-            ])
-            if (root._selftestStep < steps.length) {
-                steps[root._selftestStep]()
-                root._selftestStep++
-            } else {
-                selftestTimer.stop()
+            if (root._selftestStep >= root._selftestSteps.length) {
                 console.info("SELFTEST_OK")
                 Qt.exit(0)
+                return
+            }
+            const step = root._selftestSteps[root._selftestStep]
+            step.run()
+            const next = () => {
+                root._selftestStep++
+                selftestTimer.restart()
+            }
+            if (root.screenshotDir) {
+                // let the page load and lay out before grabbing it
+                Qt.callLater(() => grabDelay.start())
+                grabDelay.step = step
+                grabDelay.next = next
+            } else {
+                next()
             }
         }
+    }
+    Timer {
+        id: grabDelay
+        property var step
+        property var next
+        interval: 900
+        onTriggered: root._grab(step, next)
     }
 
     Component.onCompleted: {

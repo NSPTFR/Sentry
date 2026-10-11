@@ -24,6 +24,9 @@ pub struct Args {
     /// Load every page and dialog, then exit (0 on success). For CI.
     #[arg(long, hide = true)]
     pub selftest: bool,
+    /// With --selftest: save a PNG of every step into this directory.
+    #[arg(long, hide = true)]
+    pub screenshots: Option<String>,
 }
 
 pub static ARGS: OnceLock<Args> = OnceLock::new();

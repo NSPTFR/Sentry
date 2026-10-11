@@ -211,17 +211,19 @@ impl Prompts {
             } else {
                 conn.process_path.clone()
             };
-            let where_ = if node.starts_with("unix") {
-                String::new()
-            } else {
-                format!(" on node {node}")
+            let (template, hostname) = {
+                let s = self.settings.read();
+                (
+                    s.ui.missed_prompt_template.clone(),
+                    self.nodes.get(node).map(|n| n.name).unwrap_or_default(),
+                )
             };
             self.bus.publish(
                 "prompt-timeout",
                 json!({
                     "node": node,
                     "title": title,
-                    "body": format!("{} action applied{where_}\nCommand line: {}", rule.action, conn.process_args.join(" ")),
+                    "body": missed_prompt_text(&template, node, &hostname, conn, rule),
                     "rule": rulebuilder::rule_to_json(rule),
                 }),
             );
@@ -271,5 +273,68 @@ impl Prompts {
         }
         self.on_decided(&req.node, &req.conn, &rule, false);
         Ok(rule)
+    }
+}
+
+/// Fills the missed-prompt notification template.
+pub fn missed_prompt_text(template: &str, node: &str, hostname: &str, c: &pb::Connection, rule: &pb::Rule) -> String {
+    let node_text = if node.starts_with("unix") {
+        String::new()
+    } else {
+        format!("on node {node}")
+    };
+    if template.is_empty() {
+        return format!(
+            "{} action applied {node_text}\nProcess: {}",
+            rule.action,
+            c.process_args.join(" ")
+        );
+    }
+    let vars = [
+        ("%conn.srcport%", c.src_port.to_string()),
+        ("%conn.srcip%", c.src_ip.clone()),
+        ("%conn.dsthost%", c.dst_host.clone()),
+        ("%conn.dstip%", c.dst_ip.clone()),
+        ("%conn.dstport%", c.dst_port.to_string()),
+        ("%conn.proto%", c.protocol.clone()),
+        ("%conn.process_cwd%", c.process_cwd.clone()),
+        ("%conn.process_args%", c.process_args.join(" ")),
+        ("%conn.process%", c.process_path.clone()),
+        ("%rule.action%", rule.action.clone()),
+        ("%conn.action%", rule.action.clone()),
+        ("%node.addr%", node_text),
+        ("%node.hostname%", hostname.to_string()),
+    ];
+    vars.iter().fold(template.to_string(), |acc, (k, v)| acc.replace(k, v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template() {
+        let c = pb::Connection {
+            process_args: vec!["curl".into(), "x".into()],
+            dst_port: 443,
+            ..Default::default()
+        };
+        let r = pb::Rule {
+            action: "deny".into(),
+            ..Default::default()
+        };
+        let t = crate::settings::DEFAULT_MISSED_PROMPT_TEMPLATE;
+        assert_eq!(
+            missed_prompt_text(t, "unix:/local", "h", &c, &r),
+            "deny action applied \nCommand line: curl x"
+        );
+        assert_eq!(
+            missed_prompt_text(t, "ipv4:10.0.0.2", "h", &c, &r),
+            "deny action applied on node ipv4:10.0.0.2\nCommand line: curl x"
+        );
+        assert_eq!(
+            missed_prompt_text("%conn.dstport% %node.hostname%", "n", "h", &c, &r),
+            "443 h"
+        );
     }
 }

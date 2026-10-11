@@ -71,10 +71,7 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     Ok(pb::Rule {
-        created: v
-            .get("created")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        created: parse_created(v.get("created")),
         name: s("name"),
         description: s("description"),
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -84,6 +81,85 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
         duration: s("duration"),
         operator: v.get("operator").filter(|o| o.is_object()).map(op_from_json),
     })
+}
+
+/// `created` as unix seconds: a number, a numeric string, RFC3339, or the
+/// upstream export format (local time with a literal Z).
+fn parse_created(v: Option<&Value>) -> i64 {
+    let now = || chrono::Utc::now().timestamp();
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or_else(now),
+        Some(Value::String(s)) => {
+            if let Ok(n) = s.parse::<i64>() {
+                return n;
+            }
+            if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
+                return d.timestamp();
+            }
+            chrono::NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()
+                .and_then(|n| n.and_local_timezone(chrono::Local).single())
+                .map(|d| d.timestamp())
+                .unwrap_or_else(now)
+        }
+        _ => now(),
+    }
+}
+
+/// A rule as OpenSnitch exports it: protobuf JSON without default values,
+/// `created` as local ISO time with a literal Z, indented with 4 spaces.
+pub fn rule_to_export_json(r: &pb::Rule) -> String {
+    fn op(o: &pb::Operator) -> Value {
+        let mut m = serde_json::Map::new();
+        for (k, v) in [("type", &o.r#type), ("operand", &o.operand), ("data", &o.data)] {
+            if !v.is_empty() {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        if o.sensitive {
+            m.insert("sensitive".into(), json!(true));
+        }
+        if !o.list.is_empty() {
+            m.insert("list".into(), Value::Array(o.list.iter().map(op).collect()));
+        }
+        Value::Object(m)
+    }
+    let mut m = serde_json::Map::new();
+    let created = chrono::DateTime::from_timestamp(r.created, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string()
+        })
+        .unwrap_or_default();
+    m.insert("created".into(), json!(created));
+    for (k, v) in [("name", &r.name), ("description", &r.description)] {
+        if !v.is_empty() {
+            m.insert(k.into(), json!(v));
+        }
+    }
+    for (k, v) in [("enabled", r.enabled), ("precedence", r.precedence), ("nolog", r.nolog)] {
+        if v {
+            m.insert(k.into(), json!(true));
+        }
+    }
+    for (k, v) in [("action", &r.action), ("duration", &r.duration)] {
+        if !v.is_empty() {
+            m.insert(k.into(), json!(v));
+        }
+    }
+    if let Some(o) = &r.operator {
+        let mut o = o.clone();
+        if o.r#type == "list" {
+            o.data.clear();
+        }
+        m.insert("operator".into(), op(&o));
+    }
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    serde::Serialize::serialize(&Value::Object(m), &mut ser).expect("serializable");
+    String::from_utf8(buf).expect("utf8")
 }
 
 pub fn connection_to_json(c: &pb::Connection) -> Value {
@@ -936,6 +1012,14 @@ mod tests {
         bad.operator = Some(op("range", "dest.port", "9-1"));
         assert!(validate(&bad).is_err());
         assert_eq!(duration_secs("15m"), Some(900));
+        let exported = rule_to_export_json(&r);
+        assert!(exported.contains("\n    \"name\": "));
+        assert!(!exported.contains("\"precedence\""));
+        let back = rule_from_json(&serde_json::from_str::<Value>(&exported).unwrap()).unwrap();
+        assert_eq!((back.created, back.name.as_str()), (r.created, r.name.as_str()));
+        let daemon_style = json!({"created": "2026-01-02T03:04:05+01:00", "name": "x", "action": "allow",
+            "duration": "always", "enabled": true, "operator": {"type": "simple", "operand": "dest.port", "data": "22"}});
+        assert_eq!(rule_from_json(&daemon_style).unwrap().created, 1767319445);
         assert_eq!(duration_secs("always"), None);
     }
 }

@@ -280,6 +280,14 @@ impl Db {
         self.select(&sql, &args)
     }
 
+    pub fn delete_alerts(&self, ids: &[i64]) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        for id in ids {
+            conn.execute("DELETE FROM alerts WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     pub fn count(&self, table: &str) -> i64 {
         if table != "connections" && table != "alerts" {
             return 0;

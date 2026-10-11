@@ -225,6 +225,31 @@ impl Core {
             self.bus
                 .publish("node-connected", json!({"node": addr, "name": cfg.name}));
         }
+        // Re-apply a persisted "paused" state to a single daemon.
+        let (persist, enabled) = {
+            let s = self.settings.read();
+            (s.ui.persist_interception, s.ui.interception_enabled)
+        };
+        if persist && !enabled && cfg.is_firewall_running && self.nodes.online_count() <= 1 {
+            let n = self.nodes.clone();
+            let addr = addr.to_string();
+            self.rt.spawn(async move {
+                // The notifications stream opens right after Subscribe.
+                for _ in 0..50 {
+                    if n.is_connected(&addr) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let ntf = pb::Notification {
+                    r#type: pb::Action::DisableInterception as i32,
+                    ..Default::default()
+                };
+                if n.request(&addr, ntf, REPLY_TIMEOUT).await.is_ok() {
+                    n.update(&addr, |node| node.firewall_running = false);
+                }
+            });
+        }
         // The daemon applies our DefaultAction while we're connected but
         // can't answer (e.g. another prompt is pending). Only allow/deny.
         let mut reply = cfg.clone();
@@ -466,6 +491,25 @@ impl Core {
                 Ok(self.spawn_job(async move {
                     let mut errors = Vec::new();
                     for addr in &nodes {
+                        let ntf = pb::Notification {
+                            r#type: pb::Action::ChangeRule as i32,
+                            rules: vec![rule.clone()],
+                            ..Default::default()
+                        };
+                        match n.request(addr, ntf, REPLY_TIMEOUT).await {
+                            Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
+                                errors.push(format!("{addr}: {}", r.data));
+                                continue;
+                            }
+                            Ok(_) => n.update(addr, |node| {
+                                node.rules.insert(rule.name.clone(), rule.clone());
+                            }),
+                            Err(e) => {
+                                errors.push(format!("{addr}: {e}"));
+                                continue;
+                            }
+                        }
+                        // Renamed: remove the old rule once the new one exists.
                         if !old_name.is_empty() && old_name != rule.name {
                             let del = pb::Notification {
                                 r#type: pb::Action::DeleteRule as i32,
@@ -476,27 +520,15 @@ impl Core {
                                 }],
                                 ..Default::default()
                             };
-                            if let Err(e) = n.request(addr, del, REPLY_TIMEOUT).await {
-                                errors.push(format!("{addr}: {e}"));
-                                continue;
+                            match n.request(addr, del, REPLY_TIMEOUT).await {
+                                Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
+                                    errors.push(format!("{addr}: {}", r.data))
+                                }
+                                Ok(_) => n.update(addr, |node| {
+                                    node.rules.remove(&old_name);
+                                }),
+                                Err(e) => errors.push(format!("{addr}: {e}")),
                             }
-                            n.update(addr, |node| {
-                                node.rules.remove(&old_name);
-                            });
-                        }
-                        let ntf = pb::Notification {
-                            r#type: pb::Action::ChangeRule as i32,
-                            rules: vec![rule.clone()],
-                            ..Default::default()
-                        };
-                        match n.request(addr, ntf, REPLY_TIMEOUT).await {
-                            Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
-                                errors.push(format!("{addr}: {}", r.data))
-                            }
-                            Ok(_) => n.update(addr, |node| {
-                                node.rules.insert(rule.name.clone(), rule.clone());
-                            }),
-                            Err(e) => errors.push(format!("{addr}: {e}")),
                         }
                         bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
                     }
@@ -577,23 +609,28 @@ impl Core {
                     },
                 ))
             }
-            "node.interception" | "node.firewall" => {
+            "node.interception" => {
                 let nodes = self.target_nodes(&args)?;
                 let enable = args
                     .get("enable")
                     .and_then(Value::as_bool)
                     .ok_or("missing argument \"enable\"")?;
-                let action = match (method, enable) {
-                    ("node.interception", true) => pb::Action::EnableInterception,
-                    ("node.interception", false) => pb::Action::DisableInterception,
-                    (_, true) => pb::Action::EnableFirewall,
-                    (_, false) => pb::Action::DisableFirewall,
+                let action = if enable {
+                    pb::Action::EnableInterception
+                } else {
+                    pb::Action::DisableInterception
                 };
-                if method == "node.firewall" {
-                    for a in &nodes {
-                        self.nodes.update(a, |n| n.firewall_running = enable);
+                for a in &nodes {
+                    self.nodes.update(a, |n| n.firewall_running = enable);
+                }
+                {
+                    let mut s = self.settings.write();
+                    if s.ui.persist_interception {
+                        s.ui.interception_enabled = enable;
+                        let _ = s.save(&self.settings_path);
                     }
                 }
+                self.bus.publish(bus::TOPIC_NODES, Value::Null);
                 Ok(self.notify_nodes(
                     nodes,
                     pb::Notification {
@@ -601,6 +638,53 @@ impl Core {
                         ..Default::default()
                     },
                 ))
+            }
+            "firewall.setEnabled" => {
+                // Daemons don't handle ENABLE/DISABLE_FIREWALL: like upstream,
+                // send the whole configuration with Enabled changed. When
+                // disabling with a drop policy, first restore accept so the
+                // host isn't left blocked.
+                let addr = arg_str(&args, "node")?.to_string();
+                let enable = args
+                    .get("enable")
+                    .and_then(Value::as_bool)
+                    .ok_or("missing argument \"enable\"")?;
+                let fw = self
+                    .nodes
+                    .get(&addr)
+                    .and_then(|n| n.firewall)
+                    .ok_or("this node has no firewall configuration")?;
+                let mut steps = Vec::new();
+                if enable {
+                    steps.push(fw.clone());
+                } else if firewall::has_drop_policy(&fw) {
+                    steps.push(firewall::with_accept_policies(&fw));
+                }
+                let mut last = if enable {
+                    fw.clone()
+                } else {
+                    steps.last().cloned().unwrap_or_else(|| fw.clone())
+                };
+                last.enabled = enable;
+                steps.push(last.clone());
+                self.nodes.update(&addr, |n| n.firewall = Some(last));
+                self.bus.publish(bus::TOPIC_FIREWALL, json!({"node": addr}));
+                self.bus.publish(bus::TOPIC_NODES, Value::Null);
+                let n = self.nodes.clone();
+                Ok(self.spawn_job(async move {
+                    for fw in steps {
+                        let ntf = pb::Notification {
+                            r#type: pb::Action::ReloadFwRules as i32,
+                            sys_firewall: Some(fw),
+                            ..Default::default()
+                        };
+                        let r = n.request(&addr, ntf, REPLY_TIMEOUT).await.map_err(err)?;
+                        if r.code == pb::NotificationReplyCode::Error as i32 {
+                            return Err(r.data);
+                        }
+                    }
+                    Ok(Value::Null)
+                }))
             }
             "firewall.save" => {
                 let nodes = self.target_nodes(&args)?;
@@ -648,6 +732,118 @@ impl Core {
                     ..Default::default()
                 };
                 Ok(self.notify_nodes(vec![addr], ntf))
+            }
+            "rules.get" => {
+                let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
+                let r = n.rules.get(arg_str(&args, "name")?).ok_or("unknown rule")?;
+                Ok(rulebuilder::rule_to_json(r))
+            }
+            "rules.duplicate" => {
+                let addr = arg_str(&args, "node")?.to_string();
+                let n = self.nodes.get(&addr).ok_or("unknown node")?;
+                let name = arg_str(&args, "name")?;
+                let mut r = n.rules.get(name).cloned().ok_or("unknown rule")?;
+                let base = name.split("-duplicated-").next().unwrap_or(name);
+                r.name = (0..100)
+                    .map(|i| format!("{base}-duplicated-{i}"))
+                    .find(|c| !n.rules.contains_key(c))
+                    .ok_or("too many duplicates")?;
+                self.call(
+                    "rules.save",
+                    json!({"node": addr, "rule": rulebuilder::rule_to_json(&r)}),
+                )
+            }
+            "rules.exportText" => {
+                let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
+                let names: Vec<String> =
+                    serde_json::from_value(args.get("names").cloned().unwrap_or(json!([]))).map_err(err)?;
+                Ok(json!(names
+                    .iter()
+                    .filter_map(|name| n.rules.get(name))
+                    .map(|r| format!("\n{}", rulebuilder::rule_to_export_json(r)))
+                    .collect::<String>()))
+            }
+            "rules.export" => {
+                // {dir, node?, names?}: one subdirectory per node, like upstream.
+                let dir = std::path::PathBuf::from(arg_str(&args, "dir")?);
+                let names: Option<Vec<String>> = args.get("names").and_then(|v| serde_json::from_value(v.clone()).ok());
+                let nodes = match args.get("node").and_then(Value::as_str) {
+                    Some(n) => vec![n.to_string()],
+                    None => self
+                        .nodes
+                        .list()
+                        .into_iter()
+                        .filter(|n| n.online)
+                        .map(|n| n.addr)
+                        .collect(),
+                };
+                let mut count = 0;
+                for addr in nodes {
+                    let Some(node) = self.nodes.get(&addr) else { continue };
+                    let sub = dir.join(rulebuilder::slugify(&addr));
+                    std::fs::create_dir_all(&sub).map_err(err)?;
+                    for r in node.rules.values() {
+                        if names.as_ref().is_some_and(|ns| !ns.contains(&r.name)) {
+                            continue;
+                        }
+                        let file = if r.name.contains(".json") {
+                            r.name.clone()
+                        } else {
+                            format!("{}.json", r.name)
+                        };
+                        std::fs::write(sub.join(file), rulebuilder::rule_to_export_json(r)).map_err(err)?;
+                        count += 1;
+                    }
+                }
+                Ok(json!({"exported": count, "dir": dir}))
+            }
+            "rules.import" => {
+                // {dir, node? | all}: every JSON file of `dir`, in one CHANGE_RULE.
+                let dir = arg_str(&args, "dir")?;
+                let mut rules = Vec::new();
+                for e in std::fs::read_dir(dir).map_err(err)?.flatten() {
+                    let p = e.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let raw = std::fs::read_to_string(&p).map_err(err)?;
+                    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let r = rulebuilder::rule_from_json(&v)?;
+                    rulebuilder::validate(&r).map_err(|e| format!("{}: {e}", p.display()))?;
+                    rules.push(r);
+                }
+                if rules.is_empty() {
+                    return Err(format!("no rules found in {dir}"));
+                }
+                let nodes = if args.get("node").is_some() {
+                    self.target_nodes(&args)?
+                } else {
+                    self.target_nodes(&json!({"all": true}))?
+                };
+                for a in &nodes {
+                    let rs = rules.clone();
+                    self.nodes.update(a, |n| {
+                        for r in rs {
+                            n.rules.insert(r.name.clone(), r);
+                        }
+                    });
+                    self.bus.publish(bus::TOPIC_RULES, json!({"node": a}));
+                }
+                Ok(self.notify_nodes(
+                    nodes,
+                    pb::Notification {
+                        r#type: pb::Action::ChangeRule as i32,
+                        rules,
+                        ..Default::default()
+                    },
+                ))
+            }
+            "alerts.delete" => {
+                let ids: Vec<i64> =
+                    serde_json::from_value(args.get("ids").cloned().unwrap_or(json!([]))).map_err(err)?;
+                self.db().delete_alerts(&ids).map_err(err)?;
+                self.bus.publish(bus::TOPIC_ALERTS, Value::Null);
+                Ok(Value::Null)
             }
             "events.clear" => self
                 .db()

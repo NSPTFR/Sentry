@@ -31,6 +31,7 @@ fn main() {
         .qt_module("Quick")
         .qt_module("QuickControls2")
         .files(["src/bridge/backend.rs", "src/bridge/listmodel.rs"])
+        .cpp_file("cpp/screenshot.h")
         .cpp_file("cpp/app.cpp")
         .build();
 }

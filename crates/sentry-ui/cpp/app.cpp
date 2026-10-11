@@ -7,6 +7,8 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QUrl>
+#include <QQmlContext>
+#include "screenshot.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +55,8 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     QApplication::setQuitOnLastWindowClosed(false);
 
     QQmlApplicationEngine engine;
+    Screenshot screenshot;
+    engine.rootContext()->setContextProperty(QStringLiteral("screenshot"), &screenshot);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      []() { QCoreApplication::exit(2); }, Qt::QueuedConnection);
     QObject::connect(&engine, &QQmlApplicationEngine::quit, &app, &QCoreApplication::quit);
