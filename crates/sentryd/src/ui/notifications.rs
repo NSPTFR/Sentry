@@ -53,7 +53,7 @@ impl Client {
     async fn send_client_config(
         self: Arc<Self>,
         mut client: pb::ui_client::UiClient<tonic::transport::Channel>,
-    ) -> Result<(), tonic::Status> {
+    ) -> Result<(), Box<tonic::Status>> {
         let cfg = {
             let me = self.clone();
             tokio::task::spawn_blocking(move || me.client_config())
@@ -62,7 +62,7 @@ impl Client {
         };
         let mut req = tonic::Request::new(cfg);
         req.set_timeout(Duration::from_secs(10));
-        let r = client.subscribe(req).await?;
+        let r = client.subscribe(req).await.map_err(Box::new)?;
         if let Ok(gui) = Config::parse(&r.get_ref().config) {
             if !gui.default_action.is_empty() {
                 self.defaults.write().connected_action = gui.default_action;
