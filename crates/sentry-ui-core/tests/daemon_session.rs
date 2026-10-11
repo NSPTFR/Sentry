@@ -461,3 +461,46 @@ async fn prompt_times_out_with_defaults() {
     assert_eq!(rule.operator.unwrap().data, "/bin/nc");
     core.stop();
 }
+
+/// The GUI calls the core from the Qt thread, outside the runtime: a
+/// temporary answer arms the rule's expiry timer from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_answered_from_the_gui_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.prompt.timeout_secs = 0;
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut client = connect(sock).await;
+    let ask = tokio::spawn(async move {
+        client
+            .ask_rule(pb::Connection {
+                protocol: "tcp".into(),
+                process_path: "/usr/bin/curl".into(),
+                dst_ip: "1.1.1.1".into(),
+                dst_port: 443,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    let id = wait_for("prompt", || {
+        core.call("prompt.current", json!({}))
+            .ok()
+            .and_then(|p| p["id"].as_u64())
+    })
+    .await;
+    let c = core.clone();
+    let answer = json!({"id": id, "action": "allow", "duration": "5m", "target": "process_path"});
+    let sent = std::thread::spawn(move || c.call("prompt.answer", answer))
+        .join()
+        .expect("answering outside the runtime must not panic")
+        .unwrap();
+    assert_eq!(sent["duration"], "5m");
+    let rule = ask.await.unwrap();
+    assert_eq!((rule.action.as_str(), rule.duration.as_str()), ("allow", "5m"));
+    core.stop();
+}

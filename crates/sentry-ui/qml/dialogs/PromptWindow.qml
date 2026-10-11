@@ -1,11 +1,845 @@
 import QtQuick
+import QtQuick.Controls as QQC2
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
-Kirigami.ApplicationWindow {
+// The connection prompt: a daemon asks whether a connection may go through.
+// The core queues the questions and shows them one at a time (Main.qml calls
+// showPrompt with prompt.current). When the countdown runs out the core
+// answers with the defaults by itself; any interaction pauses the countdown.
+QQC2.ApplicationWindow {
     id: win
+
+    /// The prompt was answered, or went away: Main shows the next one.
     signal answered()
+
+    /// The prompt shown, in `prompt.current` format; null when hidden.
+    property var prompt: null
+    /// `settings.prompt`, read again for every prompt.
+    property var promptSettings: ({})
+    /// Questions waiting behind this one.
+    property int queued: 0
+    /// Countdown: seconds left, and whether it is still running.
+    property int remaining: 0
+    property bool counting: false
+    /// The countdown bar animates only once the window shows the first value.
+    property bool _barAnimated: false
+    /// The conditions of the rule the current choices create, one per line.
+    property string previewText: ""
+    /// Host name of a remote node.
+    property string nodeName: ""
+    /// Where place() put the window, to follow size changes until the user
+    /// moves it.
+    property real _placedX: NaN
+    property real _placedY: NaN
+
+    /// `samplePrompt()` (--selftest): never sent to the core.
+    readonly property bool isSample: prompt !== null && prompt.id === 0
+    readonly property var conn: prompt && prompt.connection ? prompt.connection : ({})
+    readonly property var defaults: prompt && prompt.defaults ? prompt.defaults : ({})
+    readonly property bool local: prompt ? prompt.local === true : true
+    /// Applied on timeout and when the window is closed; its button shows
+    /// the countdown.
+    readonly property string defaultAction: defaults.action || "deny"
+
+    readonly property string appName: prompt && prompt.app && prompt.app.name ? prompt.app.name : ""
+    readonly property string appIcon: {
+        const icon = prompt && prompt.app && prompt.app.icon ? prompt.app.icon : ""
+        if (icon.startsWith("/")) {
+            return "file://" + icon
+        }
+        return icon || "application-x-executable"
+    }
+    readonly property string path: conn.processPath || ""
+    readonly property string args: (conn.processArgs || []).join(" ")
+    readonly property string host: conn.dstHost && conn.dstHost !== conn.dstIp ? conn.dstHost : ""
+    readonly property string ip: conn.dstIp || ""
+    readonly property int port: conn.dstPort || 0
+    readonly property string proto: (conn.protocol || "").toUpperCase()
+    readonly property string md5: conn.processChecksums ? (conn.processChecksums["process.hash.md5"] || "") : ""
+    readonly property string node: prompt ? prompt.node || "" : ""
+    readonly property string nodeText: nodeName ? fill(qsTr("%1 (%2)"), [nodeName, node]) : node
+    /// "1000 (alice)"; the name only for local nodes (it is the GUI host's).
+    readonly property string userText: {
+        const uid = conn.userId !== undefined ? String(conn.userId) : ""
+        const name = local && prompt ? prompt.user || "" : ""
+        return name && name !== uid ? qsTr("%1 (%2)").arg(uid).arg(name) : uid
+    }
+    readonly property string treeText: {
+        const tree = (conn.processTree || []).slice().reverse() // root first
+        if (tree.length === 0) {
+            return ""
+        }
+        const w = Math.max(...tree.map(e => String(e.pid).length))
+        return tree.map((e, i) => String(e.pid).padStart(w, " ") + "  "
+            + (i > 0 ? "   ".repeat(i - 1) + "└─ " : "") + e.path).join("\n")
+    }
+    readonly property string envText: {
+        const env = conn.processEnv || {}
+        return Object.keys(env).sort().map(k => k + "=" + env[k]).join("\n")
+    }
+
+    /// "Firefox wants to connect to kde.org on TCP port 443" (rich text,
+    /// values escaped).
+    readonly property string summary: {
+        if (!prompt) {
+            return ""
+        }
+        const who = "<b>" + esc(appName || qsTr("Unknown process")) + "</b>"
+        const subject = local ? who : fill(qsTr("%1 on node %2"), [who, "<b>" + esc(nodeText) + "</b>"])
+        const dest = "<b>" + esc(host || ip) + "</b>"
+        if (port === 53 && host) {
+            return fill(qsTr("%1 wants to resolve %2 via %3 (%4 port %5)"), [subject, dest, esc(ip), esc(proto), port])
+        }
+        if (port === 0) {
+            return fill(qsTr("%1 wants to connect to %2 (%3)"), [subject, dest, esc(proto)])
+        }
+        return fill(qsTr("%1 wants to connect to %2 on %3 port %4"), [subject, dest, esc(proto), port])
+    }
+
+    /// "What" choices: targets with something to match (an empty path
+    /// would match every path-less connection).
+    readonly property var whatModel: prompt
+        ? (prompt.targets || []).filter(t => t.data !== "" || t.key === defaults.target)
+            .map(t => ({ key: t.key, text: targetText(t) }))
+        : []
+    readonly property var ipModel: prompt
+        ? (prompt.ipTargets || []).map(t => ({ key: t.key, text: targetText(t) }))
+        : []
+
+    // Extra conditions that change the rule: a condition repeating the main
+    // target is left out (upstream adds it again, or makes a one-item list).
+    readonly property string _target: whatCombo.currentValue || ""
+    readonly property bool _withDstIp: dstIpCheck.checked && _target !== "dst_ip"
+        && (ipCombo.currentValue || "") !== _target
+    readonly property bool _withPort: portCheck.checked && port > 0 && _target !== "dst_port"
+    readonly property bool _withUid: uidCheck.checked && _target !== "user_id"
+    readonly property bool _withSum: sumCheck.checked && md5 !== ""
+    readonly property int extraConditions: (_withDstIp ? 1 : 0) + (_withPort ? 1 : 0) + (_withUid ? 1 : 0) + (_withSum ? 1 : 0)
+
+    readonly property real pad: Kirigami.Units.largeSpacing * 2
+    /// Width of the values in the forms (labels take the rest).
+    readonly property real fieldWidth: Math.max(Kirigami.Units.gridUnit * 12,
+        body.width - Kirigami.Units.gridUnit * 9 - Kirigami.Units.largeSpacing)
+    readonly property real neededHeight: body.implicitHeight + 2 * pad + footerBar.implicitHeight
+    readonly property real maxHeight: screen
+        ? Math.min(screen.height, screen.desktopAvailableHeight) * 0.85
+        : Kirigami.Units.gridUnit * 40
+
+    title: qsTr("Connection request")
+    flags: Qt.Dialog | Qt.WindowStaysOnTopHint
+    transientParent: null
     visible: false
-    function showPrompt(p) { win.show() }
-    function samplePrompt() { return ({}) }
+    color: Kirigami.Theme.backgroundColor
+    width: Kirigami.Units.gridUnit * 34
+    height: Math.min(neededHeight, maxHeight)
+    minimumWidth: Kirigami.Units.gridUnit * 24
+    minimumHeight: Math.min(neededHeight, Kirigami.Units.gridUnit * 14)
+
+    // ---- API used by Main.qml ----------------------------------------------
+
+    function showPrompt(p) {
+        if (!p) {
+            return
+        }
+        // Settings are read again for every prompt, so changes apply at once.
+        promptSettings = (Api.call("settings.get") || {}).prompt || {}
+        prompt = p
+        queued = p.queued || 0
+        const d = p.defaults || {}
+        detailsButton.checked = false
+        advancedButton.checked = promptSettings.showAdvanced === true
+        whatCombo.currentIndex = Math.max(0, indexOfKey(whatModel, d.target))
+        durationCombo.currentIndex = Format.indexOfValue(Format.durations, d.duration)
+        ipCombo.currentIndex = Math.max(0, indexOfKey(ipModel, d.dstIpTarget))
+        dstIpCheck.checked = d.checkDstIp === true
+        portCheck.checked = d.checkDstPort === true
+        uidCheck.checked = d.checkUid === true
+        sumCheck.checked = d.checkSum === true
+        remaining = p.timeout > 0 && !p.paused ? Math.max(0, p.remaining || 0) : 0
+        counting = remaining > 0
+        _barAnimated = false
+        nodeName = ""
+        if (!p.local && !isSample) {
+            const n = Api.call("node.get", { node: p.node })
+            nodeName = n && n.name ? n.name : ""
+        }
+        refreshPreview()
+        place()
+        show()
+        raise()
+        requestActivate()
+        // Nothing focused: a keystroke meant for another window must not
+        // change the rule or answer. Tab reaches the controls.
+        scroll.forceActiveFocus()
+        Qt.callLater(place)
+    }
+
+    /// A prompt in `prompt.current` format, for --selftest (id 0: answering
+    /// it does not call the core).
+    function samplePrompt() {
+        const s = (Api.call("settings.get") || {}).prompt || {}
+        const t = (key, label, type, operand, data) => ({ key: key, label: label, type: type, operand: operand, data: data })
+        const host = "www.kde.org", ip = "198.51.100.10", path = "/usr/lib/firefox/firefox"
+        const hostTargets = [
+            t("simple_host", host, "simple", "dest.host", host),
+            t("regex_host:kde.org", "to *.kde.org", "regexp", "dest.host", "^(|.*\\.)kde\\.org$")
+        ]
+        const prefixes = ["198", "198.51", "198.51.100"].map(p =>
+            t("regex_ip:" + p, "to " + p + ".*", "regexp", "dest.ip", "^" + p.replace(/\./g, "\\.") + "\\..*"))
+        const networks = ["198.51.100.0/24", "198.51.0.0/16", "198.0.0.0/8"].map(n =>
+            t("dst_network:" + n, "to " + n, "network", "dest.network", n))
+        const args = [path, "--new-window", "https://www.kde.org/announcements/"]
+        const timeout = s.timeoutSecs !== undefined ? s.timeoutSecs : 30
+        return {
+            id: 0,
+            node: "unix:/local",
+            local: true,
+            received: Qt.formatDateTime(new Date(), "yyyy-MM-dd hh:mm:ss"),
+            queued: 2,
+            timeout: timeout,
+            remaining: timeout,
+            paused: false,
+            user: "alice",
+            app: { name: "Firefox", icon: "firefox", desktop_file: "/usr/share/applications/firefox.desktop" },
+            connection: {
+                protocol: "tcp", srcIp: "192.168.1.23", srcPort: 51432,
+                dstIp: ip, dstHost: host, dstPort: 443,
+                userId: 1000, processId: 4242, processPath: path, processCwd: "/home/alice",
+                processArgs: args,
+                processEnv: { HOME: "/home/alice", LANG: "en_US.UTF-8", XDG_SESSION_TYPE: "wayland", MOZ_ENABLE_WAYLAND: "1" },
+                processChecksums: { "process.hash.md5": "5d41402abc4b2a76b9719d911017c592" },
+                processTree: [
+                    { path: path, pid: 4242 },
+                    { path: "/usr/bin/plasmashell", pid: 1534 },
+                    { path: "/usr/lib/systemd/systemd", pid: 1 }
+                ]
+            },
+            targets: [
+                t("process_path", "from this executable", "simple", "process.path", path),
+                t("process_args", "from this command line", "simple", "process.command", args.join(" ")),
+                t("dst_port", "to port 443", "simple", "dest.port", "443"),
+                t("dst_ip", "to " + ip, "simple", "dest.ip", ip),
+                t("user_id", "from user 1000 (alice)", "simple", "user.id", "1000"),
+                t("process_id", "from this PID", "simple", "process.id", "4242"),
+                ...networks, ...hostTargets, ...prefixes
+            ],
+            ipTargets: [...hostTargets, t("dst_ip", "to " + ip, "simple", "dest.ip", ip), ...prefixes, ...networks],
+            defaults: {
+                id: 0,
+                action: s.defaultAction || "deny",
+                duration: s.defaultDuration || "12h",
+                target: s.defaultTarget || "process_path",
+                checkDstIp: s.advancedDstIp === true,
+                dstIpTarget: "simple_host",
+                checkDstPort: s.advancedDstPort === true,
+                checkUid: s.advancedUid === true,
+                checkSum: s.advancedChecksum === true
+            }
+        }
+    }
+
+    // ---- behavior -------------------------------------------------------------
+
+    function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+    }
+
+    /// `fmt.arg(v1).arg(v2)...`, without a "%2" inside v1 being replaced
+    /// by v2.
+    function fill(fmt, values) {
+        let s = fmt
+        for (const v of values) {
+            s = s.arg(String(v).replace(/%/g, "\u0001"))
+        }
+        return s.replace(/\u0001/g, "%")
+    }
+
+    function indexOfKey(list, key) {
+        return list.findIndex(i => i.key === key)
+    }
+
+    function actionText(action) {
+        return Format.actions[Format.indexOfValue(Format.actions, action)].text
+    }
+
+    /// "Deny (12)" on the button of the default action while counting.
+    function buttonText(action) {
+        const text = actionText(action)
+        return counting && remaining > 0 && action === defaultAction ? qsTr("%1 (%2)").arg(text).arg(remaining) : text
+    }
+
+    /// Translatable labels for the core's targets.
+    function targetText(t) {
+        const after = (prefix) => t.label.startsWith(prefix) ? t.label.substring(prefix.length) : t.label
+        switch (t.key) {
+        case "process_path": return qsTr("from this executable")
+        case "process_args": return qsTr("from this command line")
+        case "process_id": return qsTr("from this PID")
+        case "user_id": return qsTr("from user %1").arg(userText)
+        case "dst_port": return qsTr("to port %1").arg(t.data)
+        case "simple_host": return t.label
+        case "appimage_path":
+        case "snap_path": return qsTr("from %1").arg(after("from "))
+        default: return t.label.startsWith("to ") ? qsTr("to %1").arg(after("to ")) : t.label
+        }
+    }
+
+    /// The answer for `action` with the current choices.
+    function currentAnswer(action) {
+        return {
+            id: prompt ? prompt.id : 0,
+            action: action,
+            duration: durationCombo.currentValue || "once",
+            target: _target,
+            checkDstIp: _withDstIp,
+            dstIpTarget: ipCombo.currentValue || "",
+            checkDstPort: _withPort,
+            checkUid: _withUid,
+            checkSum: _withSum
+        }
+    }
+
+    /// The user is looking at the prompt: stop the countdown.
+    function interact() {
+        if (!counting) {
+            return
+        }
+        counting = false
+        if (prompt && !isSample) {
+            Api.call("prompt.pause", { id: prompt.id })
+        }
+    }
+
+    function changed() {
+        interact()
+        Qt.callLater(refreshPreview)
+    }
+
+    function refreshPreview() {
+        if (!prompt) {
+            previewText = ""
+            return
+        }
+        const a = currentAnswer(defaultAction)
+        if (isSample) {
+            previewText = sampleConditions(a).join("\n")
+            return
+        }
+        const r = Api.call("prompt.preview", a)
+        if (!r) {
+            return
+        }
+        // "deny 12h: a AND b": the action is picked with the buttons.
+        const s = r.summary || ""
+        const i = s.indexOf(": ")
+        previewText = (i >= 0 ? s.substring(i + 2) : s).split(" AND ").join("\n")
+    }
+
+    /// The preview of the sample prompt, which the core does not know.
+    function sampleConditions(a) {
+        const describe = t => t.type === "regexp" ? t.operand + " matches " + t.data
+            : t.type === "network" ? t.operand + " in " + t.data
+            : t.operand + " is " + t.data
+        const out = []
+        const ipT = (prompt.ipTargets || []).find(t => t.key === a.dstIpTarget)
+        if (a.checkDstIp && ipT) out.push(describe(ipT))
+        if (a.checkDstPort) out.push("dest.port is " + port)
+        if (a.checkUid) out.push("user.id is " + conn.userId)
+        if (a.checkSum) out.push("process.hash.md5 is " + md5)
+        const main = (prompt.targets || []).find(t => t.key === a.target)
+        if (main) out.push(describe(main))
+        return out
+    }
+
+    function answerWith(action) {
+        if (!prompt) {
+            return
+        }
+        const p = prompt
+        const a = currentAnswer(action)
+        prompt = null
+        counting = false
+        hide()
+        // Answered elsewhere or expired meanwhile: just go away.
+        if (p.id !== 0) {
+            const cur = Api.call("prompt.current")
+            if (cur && cur.id === p.id) {
+                Api.call("prompt.answer", a)
+            }
+        }
+        answered()
+    }
+
+    /// The prompt is no longer pending (timeout, daemon gone): hide it.
+    function dismiss() {
+        prompt = null
+        counting = false
+        hide()
+        answered()
+    }
+
+    function syncWithCore() {
+        if (!prompt || isSample || !visible) {
+            return
+        }
+        const cur = Api.call("prompt.current")
+        if (!cur || cur.id !== prompt.id) {
+            dismiss()
+            return
+        }
+        queued = cur.queued || 0
+        if (cur.paused) {
+            counting = false
+        }
+    }
+
+    /// Moves the window to settings.prompt.position on its screen (window
+    /// managers may ignore this, e.g. on Wayland).
+    function place() {
+        const s = screen
+        if (!s) {
+            return
+        }
+        const pos = promptSettings.position || "center"
+        // Panels: only known for a single screen.
+        const single = Qt.application.screens.length <= 1
+        const reservedW = single ? Math.max(0, s.width - s.desktopAvailableWidth) : 0
+        const reservedH = single ? Math.max(0, s.height - s.desktopAvailableHeight) : 0
+        const m = Kirigami.Units.gridUnit
+        let nx = s.virtualX + (s.width - width) / 2
+        let ny = s.virtualY + (s.height - height) / 2
+        if (pos.indexOf("left") >= 0) {
+            nx = s.virtualX + m
+        } else if (pos.indexOf("right") >= 0) {
+            nx = s.virtualX + s.width - reservedW - m - width
+        }
+        if (pos.indexOf("top") >= 0) {
+            ny = s.virtualY + m
+        } else if (pos.indexOf("bottom") >= 0) {
+            ny = s.virtualY + s.height - reservedH - m - height
+        }
+        x = Math.round(Math.max(s.virtualX, nx))
+        y = Math.round(Math.max(s.virtualY, ny))
+        _placedX = x
+        _placedY = y
+    }
+
+    onHeightChanged: {
+        if (visible && x === _placedX && y === _placedY) {
+            place()
+        }
+    }
+
+    // Closing the window answers with the default action (upstream), also
+    // when the application quits.
+    onClosing: close => {
+        if (prompt) {
+            answerWith(defaultAction)
+        }
+    }
+
+    Connections {
+        target: Api
+        enabled: win.visible && win.prompt !== null && !win.isSample
+        function onEvent(topic, payload) {
+            if (topic === "prompt") {
+                Qt.callLater(win.syncWithCore)
+            }
+        }
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: win.visible && win.counting
+        onTriggered: {
+            win._barAnimated = true
+            win.remaining = Math.max(0, win.remaining - 1)
+            if (win.remaining === 0) {
+                // The core applies the defaults and removes the prompt.
+                win.counting = false
+            }
+        }
+    }
+
+    Shortcut {
+        sequence: "Alt+A"
+        enabled: win.prompt !== null
+        onActivated: win.answerWith("allow")
+    }
+    Shortcut {
+        sequence: "Alt+D"
+        enabled: win.prompt !== null
+        onActivated: win.answerWith("deny")
+    }
+    Shortcut {
+        sequence: "Alt+R"
+        enabled: win.prompt !== null
+        onActivated: win.answerWith("reject")
+    }
+
+    // ---- content -----------------------------------------------------------------
+
+    /// A value in the forms: plain text, wrapped, elided after a few lines
+    /// with the whole text as tooltip.
+    component InfoLabel: QQC2.Label {
+        id: infoLabel
+        textFormat: Text.PlainText
+        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        maximumLineCount: 3
+        elide: Text.ElideRight
+        Layout.fillWidth: true
+        Kirigami.FormData.labelAlignment: Qt.AlignTop
+        HoverHandler {
+            id: infoHover
+        }
+        QQC2.ToolTip.visible: infoHover.hovered && infoLabel.truncated
+        QQC2.ToolTip.text: infoLabel.text
+        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+    }
+
+    /// Copyable monospace text (checksum, process tree, environment).
+    component CodeText: Kirigami.SelectableLabel {
+        font: Kirigami.Theme.fixedWidthFont
+        wrapMode: Text.WrapAnywhere
+        textFormat: TextEdit.PlainText
+        Layout.fillWidth: true
+        Kirigami.FormData.labelAlignment: Qt.AlignTop
+    }
+
+    component Expander: QQC2.ToolButton {
+        checkable: true
+        icon.name: checked ? "arrow-down" : "arrow-right"
+    }
+
+    Item {
+        anchors.fill: parent
+
+        // A click anywhere stops the countdown (also over the controls:
+        // the handler only watches).
+        TapHandler {
+            gesturePolicy: TapHandler.DragThreshold
+            onPressedChanged: {
+                if (pressed) {
+                    win.interact()
+                }
+            }
+        }
+
+        QQC2.ScrollView {
+            id: scroll
+            anchors.fill: parent
+            contentWidth: availableWidth
+            activeFocusOnTab: false
+            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+
+            Item {
+                width: scroll.availableWidth
+                implicitHeight: body.implicitHeight + 2 * win.pad
+
+                ColumnLayout {
+                    id: body
+                    x: win.pad
+                    y: win.pad
+                    width: parent.width - 2 * win.pad
+                    spacing: Kirigami.Units.largeSpacing
+
+                    RowLayout {
+                        spacing: Kirigami.Units.largeSpacing
+                        Layout.fillWidth: true
+
+                        Kirigami.Icon {
+                            source: win.appIcon
+                            fallback: "application-x-executable"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.large
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+                            Layout.alignment: Qt.AlignTop
+                        }
+                        ColumnLayout {
+                            spacing: 0
+                            Layout.fillWidth: true
+
+                            Kirigami.Heading {
+                                level: 2
+                                text: win.appName || qsTr("Outgoing connection")
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            QQC2.Label {
+                                visible: text !== ""
+                                text: win.path
+                                textFormat: Text.PlainText
+                                opacity: 0.7
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+
+                    QQC2.Label {
+                        text: win.summary
+                        textFormat: Text.StyledText
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                        Layout.topMargin: Kirigami.Units.smallSpacing
+                    }
+
+                    Kirigami.FormLayout {
+                        id: infoForm
+                        Layout.fillWidth: true
+
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Command line:")
+                            visible: win.args !== "" && win.args !== win.path
+                            text: win.args
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Process:")
+                            text: qsTr("PID %1 · user %2").arg(win.conn.processId || 0).arg(win.userText)
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Destination:")
+                            text: {
+                                const where = win.host ? qsTr("%1 (%2)").arg(win.host).arg(win.ip) : win.ip
+                                return win.port > 0 ? qsTr("%1 · %2 port %3").arg(where).arg(win.proto).arg(win.port)
+                                                    : qsTr("%1 · %2").arg(where).arg(win.proto)
+                            }
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Node:")
+                            visible: !win.local
+                            text: win.nodeText
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        Expander {
+                            id: detailsButton
+                            text: qsTr("Details")
+                            onToggled: win.interact()
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Working directory:")
+                            visible: detailsButton.checked
+                            text: win.conn.processCwd || qsTr("Unknown")
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Source:")
+                            visible: detailsButton.checked
+                            text: qsTr("%1 port %2").arg(win.conn.srcIp || "").arg(win.conn.srcPort || 0)
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        CodeText {
+                            Kirigami.FormData.label: qsTr("Checksum (MD5):")
+                            visible: detailsButton.checked
+                            text: win.md5 || qsTr("Unknown")
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        CodeText {
+                            Kirigami.FormData.label: qsTr("Process tree:")
+                            visible: detailsButton.checked && text !== ""
+                            text: win.treeText
+                            wrapMode: Text.NoWrap
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        CodeText {
+                            Kirigami.FormData.label: qsTr("Environment:")
+                            visible: detailsButton.checked && text !== ""
+                            text: win.envText
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                        InfoLabel {
+                            Kirigami.FormData.label: qsTr("Asked at:")
+                            visible: detailsButton.checked
+                            text: win.prompt ? win.prompt.received || "" : ""
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                    }
+
+                    Kirigami.Separator {
+                        Layout.fillWidth: true
+                    }
+
+                    Kirigami.FormLayout {
+                        id: ruleForm
+                        twinFormLayouts: [infoForm]
+                        Layout.fillWidth: true
+
+                        QQC2.ComboBox {
+                            id: whatCombo
+                            // explicit mnemonics: Alt+A/D/R answer the prompt
+                            Kirigami.FormData.label: qsTr("Appl&y to:")
+                            model: win.whatModel
+                            textRole: "text"
+                            valueRole: "key"
+                            Layout.preferredWidth: win.fieldWidth
+                            onActivated: win.changed()
+                        }
+                        QQC2.ComboBox {
+                            id: durationCombo
+                            Kirigami.FormData.label: qsTr("D&uration:")
+                            model: Format.durations
+                            textRole: "text"
+                            valueRole: "value"
+                            onActivated: win.changed()
+                        }
+                        Expander {
+                            id: advancedButton
+                            onToggled: win.interact()
+                            text: !checked && win.extraConditions > 0
+                                ? qsTr("More conditions (%1 selected)").arg(win.extraConditions)
+                                : qsTr("More conditions")
+                        }
+                        ColumnLayout {
+                            // Conditions repeating the main target are hidden.
+                            Kirigami.FormData.label: qsTr("Also &match:")
+                            Kirigami.FormData.buddyFor: dstIpRow.visible ? dstIpRow
+                                : portCheck.visible ? portCheck : uidCheck.visible ? uidCheck : sumCheck
+                            visible: advancedButton.checked
+                            spacing: 0
+                            Layout.preferredWidth: win.fieldWidth
+
+                            RowLayout {
+                                id: dstIpRow
+                                visible: win._target !== "dst_ip"
+                                spacing: Kirigami.Units.smallSpacing
+                                Layout.fillWidth: true
+
+                                QQC2.CheckBox {
+                                    id: dstIpCheck
+                                    text: qsTr("Destination")
+                                    onToggled: win.changed()
+                                }
+                                QQC2.ComboBox {
+                                    id: ipCombo
+                                    model: win.ipModel
+                                    textRole: "text"
+                                    valueRole: "key"
+                                    Accessible.name: qsTr("Destination")
+                                    Layout.fillWidth: true
+                                    onActivated: {
+                                        dstIpCheck.checked = true
+                                        win.changed()
+                                    }
+                                }
+                            }
+                            QQC2.CheckBox {
+                                id: portCheck
+                                visible: win.port > 0 && win._target !== "dst_port"
+                                text: qsTr("Destination port %1").arg(win.port)
+                                onToggled: win.changed()
+                            }
+                            QQC2.CheckBox {
+                                id: uidCheck
+                                visible: win._target !== "user_id"
+                                text: qsTr("User %1").arg(win.userText)
+                                onToggled: win.changed()
+                            }
+                            QQC2.CheckBox {
+                                id: sumCheck
+                                text: qsTr("Executable checksum (MD5)")
+                                enabled: win.md5 !== ""
+                                onToggled: win.changed()
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.text: win.md5
+                                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                            }
+                        }
+                        InfoLabel {
+                            id: previewLabel
+                            Kirigami.FormData.label: qsTr("Rule matches:")
+                            text: win.previewText
+                            maximumLineCount: 8
+                            Layout.preferredWidth: win.fieldWidth
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    footer: QQC2.Control {
+        id: footerBar
+        leftPadding: win.pad
+        rightPadding: win.pad
+        topPadding: Kirigami.Units.largeSpacing
+        bottomPadding: Kirigami.Units.largeSpacing
+
+        background: Rectangle {
+            color: Kirigami.Theme.backgroundColor
+
+            Kirigami.Separator {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+            }
+            // The countdown, draining.
+            Rectangle {
+                anchors.left: parent.left
+                anchors.top: parent.top
+                visible: win.counting
+                height: Kirigami.Units.smallSpacing / 2
+                width: win.prompt && win.prompt.timeout > 0 ? parent.width * win.remaining / win.prompt.timeout : 0
+                color: Kirigami.Theme.highlightColor
+                Behavior on width {
+                    enabled: win._barAnimated
+                    NumberAnimation {
+                        duration: 1000
+                    }
+                }
+            }
+        }
+
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Icon {
+                visible: win.queued > 0
+                source: "dialog-information"
+                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+            }
+            QQC2.Label {
+                text: win.queued > 0 ? qsTr("%n more question(s) pending", "", win.queued) : ""
+                color: Kirigami.Theme.neutralTextColor
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+            QQC2.Button {
+                text: win.buttonText("reject")
+                icon.name: Format.actionIcon("reject")
+                onClicked: win.answerWith("reject")
+                Keys.onReturnPressed: clicked()
+                Keys.onEnterPressed: clicked()
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.text: qsTr("Refuse the connection: the application is told at once (Alt+R)")
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+            QQC2.Button {
+                text: win.buttonText("deny")
+                icon.name: Format.actionIcon("deny")
+                onClicked: win.answerWith("deny")
+                Keys.onReturnPressed: clicked()
+                Keys.onEnterPressed: clicked()
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.text: qsTr("Drop the connection silently (Alt+D)")
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+            QQC2.Button {
+                text: win.buttonText("allow")
+                icon.name: Format.actionIcon("allow")
+                onClicked: win.answerWith("allow")
+                Keys.onReturnPressed: clicked()
+                Keys.onEnterPressed: clicked()
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.text: qsTr("Allow the connection (Alt+A)")
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+        }
+    }
 }
