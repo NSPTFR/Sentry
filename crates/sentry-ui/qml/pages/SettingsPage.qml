@@ -136,11 +136,14 @@ Kirigami.Page {
     /// Largest message accepted from daemons (upstream offers 4 to 16 MiB).
     readonly property var messageSizes: [4, 8, 16, 32].map(n => ({ value: n, text: qsTr("%1 MiB").arg(n) }))
 
-    readonly property var addressPresets: [
-        { value: "unix:///tmp/osui.sock", text: qsTr("Local socket (default)") },
-        { value: "127.0.0.1:50051", text: qsTr("TCP, this computer only") },
-        { value: "[::]:50051", text: qsTr("TCP, every network interface") }
-    ]
+    /// The local sockets the core suggests (the default, and OpenSnitch's
+    /// per-user directory when it exists, as upstream), then TCP.
+    readonly property var addressPresets: (Api.call("settings.addressPresets") || ["unix:///tmp/osui.sock"])
+        .map((a, i) => ({ value: a, text: i === 0 ? qsTr("Local socket (default)") : qsTr("Local socket in OpenSnitch's directory") }))
+        .concat([
+            { value: "127.0.0.1:50051", text: qsTr("TCP, this computer only") },
+            { value: "[::]:50051", text: qsTr("TCP, every network interface") }
+        ])
 
     /// Placeholders of the missed-prompt notification (%conn.action% is an
     /// alias of %rule.action%).

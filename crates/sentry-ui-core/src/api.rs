@@ -609,6 +609,7 @@ impl Core {
                 let s: Settings = serde_json::from_value(args).map_err(err)?;
                 Ok(validate_settings(&s))
             }
+            "settings.addressPresets" => Ok(json!(crate::settings::socket_presets())),
             "prompt.current" => Ok(self.prompts.current().unwrap_or(Value::Null)),
             "prompt.pause" => {
                 self.prompts.pause(

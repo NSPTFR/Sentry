@@ -185,6 +185,32 @@ pub fn default_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Local socket addresses to suggest for `server.address`, as upstream:
+/// the default, then `osui.sock` in OpenSnitch's per-user directories
+/// (`/run/user/UID/opensnitch`, `/var/run/user/UID/opensnitch`) when they
+/// exist (once when both are the same directory).
+pub fn socket_presets() -> Vec<String> {
+    // SAFETY: getuid() cannot fail.
+    let uid = unsafe { libc::getuid() };
+    socket_presets_in(&[
+        PathBuf::from(format!("/run/user/{uid}/opensnitch")),
+        PathBuf::from(format!("/var/run/user/{uid}/opensnitch")),
+    ])
+}
+
+fn socket_presets_in(dirs: &[PathBuf]) -> Vec<String> {
+    let mut out = vec![DEFAULT_ADDRESS.to_string()];
+    let mut seen = Vec::new();
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !seen.contains(&real) {
+            out.push(format!("unix://{}", dir.join("osui.sock").display()));
+            seen.push(real);
+        }
+    }
+    out
+}
+
 impl Settings {
     /// Loads settings; a missing file yields the defaults, a malformed one
     /// an error (so it isn't silently overwritten).
@@ -243,5 +269,27 @@ mod tests {
         c.auth_type = "tls-simple".into();
         assert!(a.listener_changed(&c));
         assert_eq!(serde_json::to_value(&a).unwrap()["maxMessageMiB"], 16);
+    }
+
+    #[test]
+    fn socket_presets_of_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run/user/1000/opensnitch");
+        let var_run = dir.path().join("var/run");
+        let missing = dir.path().join("missing/opensnitch");
+        assert_eq!(socket_presets_in(std::slice::from_ref(&missing)), [DEFAULT_ADDRESS]);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(dir.path().join("var")).unwrap();
+        // /var/run is usually a link to /run: offered once.
+        std::os::unix::fs::symlink(dir.path().join("run"), &var_run).unwrap();
+        let presets = socket_presets_in(&[run.clone(), var_run.join("user/1000/opensnitch"), missing]);
+        assert_eq!(
+            presets,
+            [
+                DEFAULT_ADDRESS.to_string(),
+                format!("unix://{}/osui.sock", run.display())
+            ]
+        );
+        assert_eq!(socket_presets()[0], DEFAULT_ADDRESS);
     }
 }

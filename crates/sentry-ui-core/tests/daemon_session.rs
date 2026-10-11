@@ -1370,3 +1370,23 @@ async fn alerts_filter_and_export() {
     assert!(res["error"].as_str().unwrap().contains("unable to write"), "{res}");
     core.stop();
 }
+
+/// `settings.addressPresets`: the default socket first, then OpenSnitch's
+/// per-user socket directories that exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn address_presets() {
+    let dir = tempfile::tempdir().unwrap();
+    let core: Arc<Core> = Core::new(
+        Settings::default(),
+        dir.path().join("s.json"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let presets = core.call("settings.addressPresets", Value::Null).unwrap();
+    let presets = presets.as_array().unwrap();
+    assert_eq!(presets[0], "unix:///tmp/osui.sock");
+    for p in &presets[1..] {
+        let p = p.as_str().unwrap();
+        assert!(p.starts_with("unix:///") && p.ends_with("/opensnitch/osui.sock"), "{p}");
+    }
+}
