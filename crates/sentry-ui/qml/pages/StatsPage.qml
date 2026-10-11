@@ -55,6 +55,12 @@ Kirigami.ScrollablePage {
         return n && n.name ? n.name : addr
     }
 
+    /// Name and address: several nodes can share a host name.
+    function nodeLabel(addr) {
+        const name = page.nodeName(addr)
+        return name === addr ? addr : qsTr("%1 (%2)").arg(name).arg(addr)
+    }
+
     function actionText(action) {
         switch (action) {
         case "allow": return qsTr("Allowed")
@@ -188,7 +194,7 @@ Kirigami.ScrollablePage {
         const old = page.nodeActions
         page.nodeActions = page.nodeAddrs.map(addr => nodeActionComponent.createObject(page, {
             value: addr,
-            text: page.nodeName(addr)
+            text: page.nodeLabel(addr)
         }))
         for (const a of old) {
             a.destroy()
@@ -517,15 +523,33 @@ Kirigami.ScrollablePage {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.largeSpacing
-                        QQC2.Label {
+                        // applications: the full path (elided first), then
+                        // when it was last seen
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: page.tab.source === "apps" && String(delegate.row.what || "").length
-                                ? delegate.row.what + " · " + page.lastSeenText(delegate.row.last)
-                                : page.lastSeenText(delegate.row.last)
-                            elide: Text.ElideMiddle
-                            font: Kirigami.Theme.smallFont
-                            color: delegate.textColor
-                            opacity: 0.7
+                            spacing: Kirigami.Units.smallSpacing
+                            QQC2.Label {
+                                id: pathLabel
+                                Layout.fillWidth: true
+                                // whole pixels: a rounded-down width would elide it
+                                Layout.maximumWidth: Math.ceil(implicitWidth)
+                                visible: page.tab.source === "apps" && String(delegate.row.what || "").length > 0
+                                text: qsTr("%1 ·").arg(delegate.row.what || "")
+                                elide: Text.ElideMiddle
+                                font: Kirigami.Theme.smallFont
+                                color: delegate.textColor
+                                opacity: 0.7
+                            }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                // the path is elided first
+                                Layout.minimumWidth: pathLabel.visible ? Math.ceil(implicitWidth) : 0
+                                text: page.lastSeenText(delegate.row.last)
+                                elide: Text.ElideRight
+                                font: Kirigami.Theme.smallFont
+                                color: delegate.textColor
+                                opacity: 0.7
+                            }
                         }
                         QQC2.Label {
                             visible: delegate.allowed > 0

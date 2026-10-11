@@ -96,8 +96,11 @@ Kirigami.Dialog {
         })
     }
 
+    /// The uid, with the user name for local nodes: uids belong to the
+    /// daemon's host.
     function userText(uid) {
-        const name = Api.call("users.name", { uid: Number(uid) })
+        const local = String(dialog.event.node || "").startsWith("unix:")
+        const name = local ? Api.call("users.name", { uid: Number(uid) }) : null
         return name ? qsTr("%1 (%2)").arg(uid).arg(name) : String(uid)
     }
 
@@ -172,32 +175,40 @@ Kirigami.Dialog {
                     dialog.rebuild()
                 }
             }
-            QQC2.CheckBox {
+            // one of them is hidden when it is the main condition: grouped so
+            // the label stays
+            ColumnLayout {
                 Kirigami.FormData.label: qsTr("Also require:")
-                visible: dialog.target !== "dst_port"
-                text: qsTr("Destination port %1").arg(dialog.event.dst_port || 0)
-                checked: dialog.checkDstPort
-                onToggled: {
-                    dialog.checkDstPort = checked
-                    dialog.rebuild()
+                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : uidCheck
+                spacing: 0
+                QQC2.CheckBox {
+                    id: portCheck
+                    visible: dialog.target !== "dst_port"
+                    text: qsTr("Destination port %1").arg(dialog.event.dst_port || 0)
+                    checked: dialog.checkDstPort
+                    onToggled: {
+                        dialog.checkDstPort = checked
+                        dialog.rebuild()
+                    }
                 }
-            }
-            QQC2.CheckBox {
-                visible: dialog.target !== "user_id"
-                text: qsTr("User %1").arg(dialog.userText(dialog.event.uid || 0))
-                checked: dialog.checkUid
-                onToggled: {
-                    dialog.checkUid = checked
-                    dialog.rebuild()
+                QQC2.CheckBox {
+                    id: uidCheck
+                    visible: dialog.target !== "user_id"
+                    text: qsTr("User %1").arg(dialog.userText(dialog.event.uid || 0))
+                    checked: dialog.checkUid
+                    onToggled: {
+                        dialog.checkUid = checked
+                        dialog.rebuild()
+                    }
                 }
-            }
-            QQC2.CheckBox {
-                visible: !dialog.targetIsDestination
-                text: qsTr("Destination %1").arg(Format.destination(dialog.event.dst_host, dialog.event.dst_ip) || "")
-                checked: dialog.checkDstIp
-                onToggled: {
-                    dialog.checkDstIp = checked
-                    dialog.rebuild()
+                QQC2.CheckBox {
+                    visible: !dialog.targetIsDestination
+                    text: qsTr("Destination %1").arg(Format.destination(dialog.event.dst_host, dialog.event.dst_ip) || "")
+                    checked: dialog.checkDstIp
+                    onToggled: {
+                        dialog.checkDstIp = checked
+                        dialog.rebuild()
+                    }
                 }
             }
             QQC2.CheckBox {

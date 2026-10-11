@@ -44,9 +44,16 @@ Kirigami.ScrollablePage {
         const w = applicationWindow()
         return w && w.settings && w.settings.ui ? (w.settings.ui.refreshSecs || 0) : 0
     }
+    /// A refresh can still land while the list is frozen (one the model
+    /// scheduled just before): the first visible event is then put back in
+    /// place instead of the view jumping to the newest events.
+    property bool restoring: false
+    property var anchorEventId: null
+    property real anchorOffset: 0
+
     /// The list stops changing while the user reads it: paused, scrolled
     /// away from the newest events, or a menu or dialog is open.
-    readonly property bool browsing: !eventsView.atYBeginning || contextMenu.visible
+    readonly property bool browsing: restoring || !eventsView.atYBeginning || contextMenu.visible
         || detailsDialog.visible || ruleDialog.visible || clearDialog.visible
     readonly property bool frozen: paused || browsing
     readonly property bool filtered: searchText.length > 0 || actionFilter.length > 0
@@ -57,6 +64,12 @@ Kirigami.ScrollablePage {
     function nodeName(addr) {
         const n = page.nodes.find(x => x.addr === addr)
         return n && n.name ? n.name : addr
+    }
+
+    /// Name and address: several nodes can share a host name.
+    function nodeLabel(addr) {
+        const name = page.nodeName(addr)
+        return name === addr ? addr : qsTr("%1 (%2)").arg(name).arg(addr)
     }
 
     function actionText(action) {
@@ -145,6 +158,35 @@ Kirigami.ScrollablePage {
         eventsModel.refresh()
     }
 
+    function refreshIfLive() {
+        if (!page.frozen) {
+            eventsModel.refresh()
+        }
+    }
+
+    /// Scrolls back to the event that was at the top before a refresh.
+    function restoreAnchor(index) {
+        if (index >= 0) {
+            eventsView.positionViewAtIndex(index, ListView.Beginning)
+            const placed = eventsView.itemAtIndex(index)
+            if (placed) {
+                const maxY = eventsView.originY + eventsView.contentHeight - eventsView.height
+                eventsView.contentY = Math.max(eventsView.originY, Math.min(placed.y - page.anchorOffset, maxY))
+            }
+        }
+        page.restoring = false
+    }
+
+    /// Filters the events on one column; a drill-down page's title follows.
+    function showOnly(column, value, label) {
+        if (page.title !== qsTr("Events")) {
+            page.title = label || value
+        }
+        page.filterColumn = column
+        page.filterValue = value
+        page.filterLabel = label
+    }
+
     function readNodes() {
         // count is updated after the reset signal: read rows until the end
         const out = []
@@ -225,7 +267,8 @@ Kirigami.ScrollablePage {
     onFrozenChanged: {
         page.newEvents = 0
         if (!frozen) {
-            eventsModel.refresh()
+            // not from within a model reset (the view moving to the top)
+            Qt.callLater(page.refreshIfLive)
         }
     }
 
@@ -287,7 +330,7 @@ Kirigami.ScrollablePage {
         const old = page.nodeActions
         page.nodeActions = page.nodeAddrs.map(addr => nodeActionComponent.createObject(page, {
             value: addr,
-            text: page.nodeName(addr)
+            text: page.nodeLabel(addr)
         }))
         for (const a of old) {
             a.destroy()
@@ -439,18 +482,38 @@ Kirigami.ScrollablePage {
         function onModelAboutToBeReset() {
             const row = eventsView.currentIndex >= 0 ? eventsModel.get(eventsView.currentIndex) : null
             page.currentEventId = row ? row.id : null
+            page.anchorEventId = null
+            if (!eventsView.atYBeginning) {
+                // the first row below the column headings
+                const top = eventsView.contentY + (eventsView.headerItem ? eventsView.headerItem.height : 0)
+                const i = eventsView.indexAt(eventsView.width / 2, top + 1)
+                const item = i >= 0 ? eventsView.itemAtIndex(i) : null
+                const anchor = item ? eventsModel.get(i) : null
+                if (anchor) {
+                    page.anchorEventId = anchor.id
+                    page.anchorOffset = item.y - eventsView.contentY
+                    page.restoring = true
+                }
+            }
         }
         function onModelReset() {
             let index = -1
-            if (page.currentEventId !== null) {
+            let anchor = -1
+            if (page.currentEventId !== null || page.anchorEventId !== null) {
                 for (let i = 0, row = eventsModel.get(0); row; row = eventsModel.get(++i)) {
                     if (row.id === page.currentEventId) {
                         index = i
-                        break
+                    }
+                    if (row.id === page.anchorEventId) {
+                        anchor = i
                     }
                 }
             }
             eventsView.currentIndex = index
+            if (page.restoring) {
+                // once the view has laid out the new rows
+                Qt.callLater(() => page.restoreAnchor(anchor))
+            }
         }
     }
 
@@ -543,6 +606,7 @@ Kirigami.ScrollablePage {
                 }
                 Kirigami.Chip {
                     id: columnChip
+                    width: Math.min(implicitWidth, filterBar.availableWidth)
                     visible: page.filterColumn.length > 0
                     text: qsTr("%1: %2").arg(page.columnText(page.filterColumn))
                         .arg(page.filterLabel || page.filterValue || qsTr("(none)"))
@@ -566,8 +630,9 @@ Kirigami.ScrollablePage {
                     onClicked: removed()
                 }
                 Kirigami.Chip {
+                    width: Math.min(implicitWidth, filterBar.availableWidth)
                     visible: page.nodeFilter.length > 0
-                    text: qsTr("Node: %1").arg(page.nodeName(page.nodeFilter))
+                    text: qsTr("Node: %1").arg(page.nodeLabel(page.nodeFilter))
                     icon.name: "network-server"
                     checkable: false
                     onRemoved: page.nodeFilter = ""
@@ -797,7 +862,7 @@ Kirigami.ScrollablePage {
                     visible: page.showNode
                     selected: delegate.selected
                     title: page.nodeName(delegate.row.node)
-                    subtitle: delegate.row.node
+                    subtitle: title === delegate.row.node ? "" : delegate.row.node
                 }
             }
         }
@@ -911,20 +976,14 @@ Kirigami.ScrollablePage {
         QQC2.MenuItem {
             text: qsTr("Show Only %1").arg(contextMenu.app)
             icon.name: "view-filter"
-            onTriggered: {
-                page.filterColumn = "process"
-                page.filterValue = contextMenu.row.process || ""
-                page.filterLabel = Format.basename(contextMenu.row.process || "")
-            }
+            onTriggered: page.showOnly("process", contextMenu.row.process || "", Format.basename(contextMenu.row.process || ""))
         }
         QQC2.MenuItem {
             text: qsTr("Show Only %1").arg(contextMenu.dest)
             icon.name: "view-filter"
             onTriggered: {
                 const byHost = page.hostTarget(contextMenu.row) === "simple_host"
-                page.filterColumn = byHost ? "dst_host" : "dst_ip"
-                page.filterValue = byHost ? contextMenu.row.dst_host : contextMenu.row.dst_ip
-                page.filterLabel = ""
+                page.showOnly(byHost ? "dst_host" : "dst_ip", (byHost ? contextMenu.row.dst_host : contextMenu.row.dst_ip) || "", "")
             }
         }
         QQC2.MenuItem {
@@ -937,7 +996,7 @@ Kirigami.ScrollablePage {
     EventsDetailsDialog {
         id: detailsDialog
         nodeName: addr => page.nodeName(addr)
-        nodeOnline: page.onlineNodes.some(n => n.addr === event.node)
+        nodeOnline: page.onlineNodes.some(n => n.addr === detailsDialog.event.node)
         multipleNodes: page.multipleNodes
         onCreateRuleRequested: event => page.createRule(event, "", "")
         onCopyRequested: text => page.copyText(text)
