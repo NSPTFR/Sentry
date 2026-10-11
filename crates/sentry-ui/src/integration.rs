@@ -545,10 +545,36 @@ fn escape_markup(text: &str) -> String {
 fn show_notification(core: &Arc<Core>, note: Note) {
     let c = core.clone();
     core.runtime().spawn(async move {
-        if let Err(e) = notification(&c, note).await {
-            eprintln!("desktop notification failed: {e}");
+        match send_notification(&note).await {
+            Ok(shown) => shown.handle_actions(&c, note.open).await,
+            Err(e) => eprintln!("desktop notification failed: {e}"),
         }
     });
+}
+
+/// `app.testNotification`: shows a notification whatever the settings,
+/// as an async job that fails when no notification server shows it.
+pub fn test_notification(core: &Arc<Core>, summary: &str, body: &str) -> Value {
+    let note = Note {
+        summary: if summary.trim().is_empty() { "Sentry" } else { summary }.to_string(),
+        body: if body.trim().is_empty() {
+            "Desktop notifications work.".to_string()
+        } else {
+            body.to_string()
+        },
+        icon: "security-high",
+        urgency: 1,
+        open: Open::Window,
+    };
+    let c = core.clone();
+    core.spawn_job(async move {
+        let shown = send_notification(&note)
+            .await
+            .map_err(|e| format!("Desktop notifications are not available: {e}"))?;
+        let rt = c.runtime().clone();
+        rt.spawn(async move { shown.handle_actions(&c, note.open).await });
+        Ok(Value::Null)
+    })
 }
 
 /// Next item of a stream.
@@ -556,9 +582,14 @@ async fn next<S: zbus::export::futures_core::Stream + Unpin>(s: &mut S) -> Optio
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *s).poll_next(cx)).await
 }
 
-/// Shows `note` and handles its actions. The XDG activation token the
-/// server sends with an action lets the window come to the front.
-async fn notification(core: &Arc<Core>, note: Note) -> zbus::Result<()> {
+/// A notification on screen, and the signals telling what happens to it.
+struct Shown {
+    id: u32,
+    signals: zbus::MessageStream,
+}
+
+/// Shows `note`: done once the notification server has accepted it.
+async fn send_notification(note: &Note) -> zbus::Result<Shown> {
     let conn = SESSION_BUS.get_or_try_init(zbus::Connection::session).await?;
     let markup = *BODY_MARKUP
         .get_or_init(|| async {
@@ -581,14 +612,18 @@ async fn notification(core: &Arc<Core>, note: Note) -> zbus::Result<()> {
             }
         })
         .await;
-    let body = if markup { escape_markup(&note.body) } else { note.body };
+    let body = if markup {
+        escape_markup(&note.body)
+    } else {
+        note.body.clone()
+    };
     // Subscribed before showing it: an action can't be missed.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(NOTIFICATIONS)?
         .path(NOTIFICATIONS_PATH)?
         .build();
-    let mut signals = zbus::MessageStream::for_match_rule(rule, conn, Some(64)).await?;
+    let signals = zbus::MessageStream::for_match_rule(rule, conn, Some(64)).await?;
     let open_label = match note.open {
         Open::ServerSettings => "Server Settings",
         Open::Alerts => "Show Alerts",
@@ -620,40 +655,49 @@ async fn notification(core: &Arc<Core>, note: Note) -> zbus::Result<()> {
         .await?
         .body()
         .deserialize()?;
-    let wait = async {
-        let mut token = None;
-        while let Some(msg) = next(&mut signals).await {
-            let Ok(msg) = msg else { continue };
-            let header = msg.header();
-            match header.member().map(|m| m.as_str()) {
-                Some("ActivationToken") => {
-                    if let Ok((nid, t)) = msg.body().deserialize::<(u32, String)>() {
-                        if nid == id {
-                            token = Some(t);
-                        }
-                    }
-                }
-                Some("ActionInvoked") => {
-                    if let Ok((nid, action)) = msg.body().deserialize::<(u32, String)>() {
-                        if nid == id {
-                            if action == "default" || action == "open" {
-                                open(core, note.open, token.take());
+    Ok(Shown { id, signals })
+}
+
+impl Shown {
+    /// Handles the notification's actions until it is closed. The XDG
+    /// activation token the server sends with an action lets the window
+    /// come to the front.
+    async fn handle_actions(mut self, core: &Arc<Core>, what: Open) {
+        let id = self.id;
+        let wait = async {
+            let mut token = None;
+            while let Some(msg) = next(&mut self.signals).await {
+                let Ok(msg) = msg else { continue };
+                let header = msg.header();
+                match header.member().map(|m| m.as_str()) {
+                    Some("ActivationToken") => {
+                        if let Ok((nid, t)) = msg.body().deserialize::<(u32, String)>() {
+                            if nid == id {
+                                token = Some(t);
                             }
-                            return;
                         }
                     }
+                    Some("ActionInvoked") => {
+                        if let Ok((nid, action)) = msg.body().deserialize::<(u32, String)>() {
+                            if nid == id {
+                                if action == "default" || action == "open" {
+                                    open(core, what, token.take());
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Some("NotificationClosed")
+                        if msg.body().deserialize::<(u32, u32)>().is_ok_and(|(nid, _)| nid == id) =>
+                    {
+                        return
+                    }
+                    _ => {}
                 }
-                Some("NotificationClosed")
-                    if msg.body().deserialize::<(u32, u32)>().is_ok_and(|(nid, _)| nid == id) =>
-                {
-                    return
-                }
-                _ => {}
             }
-        }
-    };
-    let _ = tokio::time::timeout(NOTIFICATION_LIFETIME, wait).await;
-    Ok(())
+        };
+        let _ = tokio::time::timeout(NOTIFICATION_LIFETIME, wait).await;
+    }
 }
 
 // ---- autostart ----------------------------------------------------------

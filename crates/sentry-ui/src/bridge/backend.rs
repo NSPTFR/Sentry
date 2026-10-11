@@ -69,6 +69,14 @@ impl qobject::Backend {
                 super::core().bus.publish("ui", json!({"action": "seen"}));
                 Ok(Value::Null)
             }
+            "app.testNotification" => {
+                let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                Ok(crate::integration::test_notification(
+                    super::core(),
+                    &text("summary"),
+                    &text("body"),
+                ))
+            }
             "app.autostart" => match args.get("enable").and_then(Value::as_bool) {
                 Some(enable) => crate::integration::set_autostart(enable)
                     .map(|_| json!(enable))

@@ -38,6 +38,9 @@ Kirigami.Page {
     property string lastDbFile: ""
     /// The address the server restarts on after Apply ("" when settled).
     property string restartingOn: ""
+    /// A test notification is being sent; why the last one failed.
+    property bool testingNotification: false
+    property string notificationError: ""
 
     readonly property var appArgs: (Api.call("app.info") || {}).args || {}
     /// The address given with --socket: the server listens there for this
@@ -364,6 +367,18 @@ Kirigami.Page {
         fileDialog.open()
     }
 
+    /// Shows the automatic answer notification previewed below, whatever
+    /// the settings (upstream's Test button).
+    function testNotification() {
+        const sample = page.check.missedPrompt || {}
+        page.testingNotification = true
+        Api.request("app.testNotification", { summary: sample.title || "", body: sample.body || "" }, (ok, error) => {
+            page.testingNotification = false
+            page.notificationError = ok ? "" : String(error)
+            return !ok // shown here
+        }, page)
+    }
+
     function insertToken(token) {
         const pos = templateArea.cursorPosition
         templateArea.insert(pos, token)
@@ -655,6 +670,12 @@ Kirigami.Page {
 
             // ---- notifications ----
             Category {
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: page.notificationError.length > 0
+                    type: Kirigami.MessageType.Error
+                    text: page.notificationError
+                }
                 Kirigami.FormLayout {
                     Layout.fillWidth: true
 
@@ -680,6 +701,15 @@ Kirigami.Page {
                         text: qsTr("Remote nodes connecting and disconnecting")
                         field: "ui.notifyNodes"
                         enabled: notificationsCheck.checked
+                    }
+                    QQC2.Button {
+                        text: qsTr("Send Test Notification")
+                        icon.name: "preferences-desktop-notification-bell"
+                        enabled: !page.testingNotification
+                        onClicked: page.testNotification()
+                    }
+                    Hint {
+                        text: qsTr("Shows the automatic answer notification below, even while notifications are off.")
                     }
 
                     Kirigami.Separator {

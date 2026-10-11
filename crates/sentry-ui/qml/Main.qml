@@ -566,6 +566,7 @@ Kirigami.ApplicationWindow {
             const alerts = root.pageStack.items[0]
             alerts.exportRows([{ id: 1 }])
         } },
+        { name: "SettingsPage-notifications", run: () => root.showPage("SettingsPage", { initialCategory: "notifications" }) },
         { name: "SettingsPage-server", run: () => root.showServerSettings() },
         { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) },
         { name: "SettingsPage-behavior-notray", run: () => {

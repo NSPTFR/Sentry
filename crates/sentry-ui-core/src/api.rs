@@ -457,8 +457,10 @@ impl Core {
     // ---- commands ----------------------------------------------------------
 
     /// Runs `f` on the runtime; its result is published on the bus as
-    /// `{"token", "ok", "result"|"error"}` (topic "result").
-    fn spawn_job<F>(&self, f: F) -> Value
+    /// `{"token", "ok", "result"|"error"}` (topic "result"). Returns
+    /// `{"pending": token}`, which `Api.request` waits for (the GUI bridge
+    /// uses it for its own async commands).
+    pub fn spawn_job<F>(&self, f: F) -> Value
     where
         F: std::future::Future<Output = Result<Value, String>> + Send + 'static,
     {

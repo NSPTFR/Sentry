@@ -38,7 +38,9 @@ notification) unless the callback returns `true` because it shows the error
 itself. With `owner` (the page or dialog the callback works on) the
 callback is not called once the owner is destroyed (replies can take up to
 10 s); a callback that throws is logged and doesn't stop event delivery.
-`Api.query(source, params)` returns the rows of a memory source (`nodes`,
+`app.*` commands are the GUI bridge's (`src/bridge/backend.rs`), the others
+the core's; the bridge runs its async commands with `Core::spawn_job`, like
+the core. `Api.query(source, params)` returns the rows of a memory source (`nodes`,
 `rules`, `firewall`) at once; database sources are never read on the GUI
 thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 
@@ -47,6 +49,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}], trayAvailable}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`; `trayAvailable`: Sentry's icon is in a system tray, `null` while the tray starts, then followed by `ui {action: "tray"}` events; `stateUrl`: the `file://` URL of the window state file, `sentry-uistaterc` in `$XDG_STATE_HOME` or next to the `--settings` file) |
 | `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources run as an async job on a blocking thread |
 | `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
+| `app.testNotification` | `{summary?, body?}` | async; shows a desktop notification whatever the notification settings (Settings, Notifications, Send Test Notification), and fails with the reason when no notification server shows it |
 | `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
 | `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
@@ -213,7 +216,8 @@ a size limit: daemons can send many (kernel events, task errors).
   differs per reason (error, question waiting, automatic answer). A
   refused interception switch is reported by a desktop notification.
 - **Notifications** (org.freedesktop.Notifications over zbus): bodies are
-  escaped when the server renders markup. Their actions open the window,
+  escaped when the server renders markup. `app.testNotification` sends one
+  from the settings, reporting a missing notification server. Their actions open the window,
   the Alerts page (alerts) or the server settings, with the activation
   token the server sends, so the window can come to the front on Wayland.
   An automatic answer sets the tray's attention state even when
@@ -245,7 +249,7 @@ a size limit: daemons can send many (kernel events, task errors).
 - Pages that refresh live stop while not shown: check `page.visible`, the window's `visible` and that it is not minimized (e.g. `EventsPage.shown`).
 - The window's size, maximized state and drawer page are saved in the window state file (`app.info` `stateUrl`) and restored at start (not in `--selftest`).
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
-- **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
+- **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. `AlertsPage {selftest: true}` selects its first alerts (the demo daemon posts some) and opens their menu, then the export file dialog is opened. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Notifications, Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`), changes a setting and leaves the page (the Apply/Discard question, then Discard), drills down twice from Statistics with Back in between and checks that the replaced page was destroyed, shows the About page, and brings the minimized window to the front. Any QML warning fails the run.
 - Use `qsTr()` for every user-visible string. Counts go through `%n`: `qsTr("%n rule(s)", "", n)` reads "1 rule" / "2 rules" (cpp/app.cpp installs an English plural translator for `(s)`; a catalogue for the user's language would take precedence). Format other numbers with `Number(n).toLocaleString(Qt.locale(), "f", decimals)`.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors. Secondary text (hints, times, details) is `textColor` with `opacity: 0.7` (0.9 on selected rows), not `disabledTextColor`, which is for disabled controls and unreadable on a selection.
 - Lists that refresh live while the user works in them (e.g. AlertsPage) merge the new rows by key (insert, remove, update in place) instead of rewriting rows by index, and keep the current row and the Shift-selection anchor by key, so that new rows don't move the focus or the content under the reader.
