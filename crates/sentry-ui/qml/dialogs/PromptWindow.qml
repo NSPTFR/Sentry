@@ -23,6 +23,14 @@ QQC2.ApplicationWindow {
     /// Countdown: seconds left, and whether it is still running.
     property int remaining: 0
     property bool counting: false
+    /// Seconds before the daemon stops waiting (then the core answers with
+    /// the default action and the choices shown), also while paused; -1
+    /// when unknown.
+    property int deadline: -1
+    /// Updating the rules expecting another checksum: "", "updating",
+    /// "updated" or "error" (checksumError).
+    property string checksumState: ""
+    property string checksumError: ""
     /// The countdown bar animates only once the window shows the first value.
     property bool _barAnimated: false
     /// The conditions of the rule the current choices create, one per line.
@@ -36,7 +44,9 @@ QQC2.ApplicationWindow {
 
     /// `samplePrompt()` (--selftest): never sent to the core.
     readonly property bool isSample: prompt !== null && prompt.id === 0
-    readonly property var conn: prompt && prompt.connection ? prompt.connection : ({})
+    /// The connection for display: hidden characters (bidi overrides,
+    /// newlines...) are made visible by the core. The rule uses the raw one.
+    readonly property var conn: prompt ? prompt.display || prompt.connection || ({}) : ({})
     readonly property var defaults: prompt && prompt.defaults ? prompt.defaults : ({})
     readonly property bool local: prompt ? prompt.local === true : true
     /// Applied on timeout and when the window is closed; its button shows
@@ -59,6 +69,8 @@ QQC2.ApplicationWindow {
     readonly property string proto: (conn.protocol || "").toUpperCase()
     readonly property string md5: conn.processChecksums ? (conn.processChecksums["process.hash.md5"] || "") : ""
     readonly property string node: prompt ? prompt.node || "" : ""
+    /// Rules of the node expecting another checksum for this executable.
+    readonly property var mismatches: prompt && prompt.checksumMismatch ? prompt.checksumMismatch : []
     readonly property string nodeText: nodeName ? fill(qsTr("%1 (%2)"), [nodeName, node]) : node
     /// "1000 (alice)"; the name only for local nodes (it is the GUI host's).
     readonly property string userText: {
@@ -124,9 +136,12 @@ QQC2.ApplicationWindow {
     readonly property real fieldWidth: Math.max(Kirigami.Units.gridUnit * 12,
         body.width - Kirigami.Units.gridUnit * 9 - Kirigami.Units.largeSpacing)
     readonly property real neededHeight: body.implicitHeight + 2 * pad + footerBar.implicitHeight
-    readonly property real maxHeight: screen
-        ? Math.min(screen.height, screen.desktopAvailableHeight) * 0.85
-        : Kirigami.Units.gridUnit * 40
+    /// Available area (without panels) of the screen the prompt opens on,
+    /// in virtual desktop coordinates: {x, y, width, height}.
+    property var _area: null
+    readonly property real maxHeight: _area
+        ? _area.height * 0.85
+        : screen ? Math.min(screen.height, screen.desktopAvailableHeight) * 0.85 : Kirigami.Units.gridUnit * 40
 
     title: qsTr("Connection request")
     flags: Qt.Dialog | Qt.WindowStaysOnTopHint
@@ -164,6 +179,9 @@ QQC2.ApplicationWindow {
         sumCheck.checked = d.checkSum === true
         remaining = p.timeout > 0 && !p.paused ? Math.max(0, p.remaining || 0) : 0
         counting = remaining > 0
+        deadline = p.deadline !== undefined ? p.deadline : -1
+        checksumState = ""
+        checksumError = ""
         _barAnimated = false
         nodeName = ""
         if (!p.local && !isSample) {
@@ -171,13 +189,15 @@ QQC2.ApplicationWindow {
             nodeName = n && n.name ? n.name : ""
         }
         refreshPreview()
+        pickScreen()
         place()
         show()
         raise()
         requestActivate()
         // Nothing focused: a keystroke meant for another window must not
-        // change the rule or answer. Tab reaches the controls.
-        scroll.forceActiveFocus()
+        // change the rule or answer. Tab reaches the controls. (The scroll
+        // view would give the focus back to the control used last.)
+        focusSink.forceActiveFocus()
         Qt.callLater(place)
     }
 
@@ -197,6 +217,15 @@ QQC2.ApplicationWindow {
             t("dst_network:" + n, "to " + n, "network", "dest.network", n))
         const args = [path, "--new-window", "https://www.kde.org/announcements/"]
         const timeout = s.timeoutSecs !== undefined ? s.timeoutSecs : 30
+        const md5 = "5d41402abc4b2a76b9719d911017c592", oldMd5 = "7d793037a0760186574b0282f2f435e7"
+        const pinned = (sum) => ({
+            created: 0, name: "allow-always-list-usr-lib-firefox-firefox-process-hash-md5", description: "",
+            enabled: true, precedence: false, nolog: false, action: "allow", duration: "always",
+            operator: { type: "list", operand: "list", data: "", sensitive: false, list: [
+                { type: "simple", operand: "process.hash.md5", data: sum, sensitive: false, list: [] },
+                { type: "simple", operand: "process.path", data: path, sensitive: false, list: [] }
+            ] }
+        })
         return {
             id: 0,
             node: "unix:/local",
@@ -205,6 +234,7 @@ QQC2.ApplicationWindow {
             queued: 2,
             timeout: timeout,
             remaining: timeout,
+            deadline: 110,
             paused: false,
             user: "alice",
             app: { name: "Firefox", icon: "firefox", desktop_file: "/usr/share/applications/firefox.desktop" },
@@ -214,7 +244,7 @@ QQC2.ApplicationWindow {
                 userId: 1000, processId: 4242, processPath: path, processCwd: "/home/alice",
                 processArgs: args,
                 processEnv: { HOME: "/home/alice", LANG: "en_US.UTF-8", XDG_SESSION_TYPE: "wayland", MOZ_ENABLE_WAYLAND: "1" },
-                processChecksums: { "process.hash.md5": "5d41402abc4b2a76b9719d911017c592" },
+                processChecksums: { "process.hash.md5": md5 },
                 processTree: [
                     { path: path, pid: 4242 },
                     { path: "/usr/bin/plasmashell", pid: 1534 },
@@ -231,6 +261,7 @@ QQC2.ApplicationWindow {
                 ...networks, ...hostTargets, ...prefixes
             ],
             ipTargets: [...hostTargets, t("dst_ip", "to " + ip, "simple", "dest.ip", ip), ...prefixes, ...networks],
+            checksumMismatch: [{ name: pinned(md5).name, expected: oldMd5, rule: pinned(md5) }],
             defaults: {
                 id: 0,
                 action: s.defaultAction || "deny",
@@ -334,6 +365,71 @@ QQC2.ApplicationWindow {
         Qt.callLater(refreshPreview)
     }
 
+    /// A section was collapsed: a control hidden with it must not keep the
+    /// keyboard focus (keystrokes would change the rule unseen).
+    function keepFocusVisible(expander) {
+        Qt.callLater(() => {
+            const f = win.activeFocusItem
+            if (f && !f.visible) {
+                expander.forceActiveFocus()
+            }
+        })
+    }
+
+    /// Updates the rules expecting another checksum to the executable's
+    /// current one (CHANGE_RULE, like upstream's "Update rule"). The prompt
+    /// stays pending.
+    function updateChecksums() {
+        interact()
+        if (!prompt || mismatches.length === 0 || checksumState === "updating") {
+            return
+        }
+        if (isSample) {
+            checksumState = "updated"
+            return
+        }
+        checksumState = "updating"
+        const id = prompt.id, node = prompt.node
+        const todo = mismatches.slice()
+        const next = () => {
+            if (!prompt || prompt.id !== id) {
+                return
+            }
+            if (todo.length === 0) {
+                checksumState = "updated"
+                return
+            }
+            Api.request("rules.save", { node: node, rule: todo.shift().rule }, (ok, res) => {
+                if (!prompt || prompt.id !== id) {
+                    return
+                }
+                if (ok) {
+                    next()
+                } else {
+                    checksumError = String(res)
+                    checksumState = "error"
+                }
+            })
+        }
+        next()
+    }
+
+    function checksumText() {
+        const n = mismatches.length
+        switch (checksumState) {
+        case "updating": return qsTr("Updating the rule(s)…", "", n)
+        case "updated": return qsTr("%n rule(s) updated to the current checksum.", "", n)
+        case "error": return qsTr("Could not update the rule(s): %1", "", n).arg(esc(checksumError))
+        }
+        // The rule names come from the node: escaped (the text is rich).
+        if (n === 1) {
+            return fill(qsTr("<b>Checksum mismatch:</b> rule %1 expects another executable (MD5 %2, this one is %3). It may have been updated, or replaced."),
+                ["<b>" + esc(mismatches[0].name) + "</b>", esc(mismatches[0].expected), esc(md5)])
+        }
+        return fill(qsTr("<b>Checksum mismatch:</b> %n rules expect another executable (this one is %1): %2. It may have been updated, or replaced.", "", n),
+            [esc(md5), mismatches.map(m => "<b>" + esc(m.name) + "</b> (" + esc(m.expected) + ")").join(", ")])
+    }
+
     function refreshPreview() {
         if (!prompt) {
             previewText = ""
@@ -412,38 +508,60 @@ QQC2.ApplicationWindow {
             return
         }
         queued = cur.queued || 0
+        if (cur.deadline !== undefined) {
+            deadline = cur.deadline
+        }
         if (cur.paused) {
             counting = false
         }
     }
 
-    /// Moves the window to settings.prompt.position on its screen (window
-    /// managers may ignore this, e.g. on Wayland).
+    /// Opens the prompt on the screen under the mouse pointer, the one in
+    /// use (upstream), and records its available area (without panels).
+    function pickScreen() {
+        // desktopInfo: set up by cpp/app.cpp (cpp/desktopinfo.h)
+        const info = typeof desktopInfo !== "undefined" ? desktopInfo.cursorScreen() : null
+        const screens = Qt.application.screens
+        for (let i = 0; info && i < screens.length; i++) {
+            if (screens[i].name === info.name) {
+                screen = screens[i]
+                break
+            }
+        }
+        if (info && info.width > 0 && info.height > 0) {
+            _area = { x: info.x, y: info.y, width: info.width, height: info.height }
+        } else if (screen) {
+            _area = { x: screen.virtualX, y: screen.virtualY, width: screen.width, height: screen.height }
+        } else {
+            _area = null
+        }
+    }
+
+    /// Moves the window to settings.prompt.position inside the available
+    /// area of its screen (window managers may ignore this, e.g. on
+    /// Wayland).
     function place() {
-        const s = screen
-        if (!s) {
+        const a = _area
+        if (!a) {
             return
         }
         const pos = promptSettings.position || "center"
-        // Panels: only known for a single screen.
-        const single = Qt.application.screens.length <= 1
-        const reservedW = single ? Math.max(0, s.width - s.desktopAvailableWidth) : 0
-        const reservedH = single ? Math.max(0, s.height - s.desktopAvailableHeight) : 0
         const m = Kirigami.Units.gridUnit
-        let nx = s.virtualX + (s.width - width) / 2
-        let ny = s.virtualY + (s.height - height) / 2
+        let nx = a.x + (a.width - width) / 2
+        let ny = a.y + (a.height - height) / 2
         if (pos.indexOf("left") >= 0) {
-            nx = s.virtualX + m
+            nx = a.x + m
         } else if (pos.indexOf("right") >= 0) {
-            nx = s.virtualX + s.width - reservedW - m - width
+            nx = a.x + a.width - m - width
         }
         if (pos.indexOf("top") >= 0) {
-            ny = s.virtualY + m
+            ny = a.y + m
         } else if (pos.indexOf("bottom") >= 0) {
-            ny = s.virtualY + s.height - reservedH - m - height
+            ny = a.y + a.height - m - height
         }
-        x = Math.round(Math.max(s.virtualX, nx))
-        y = Math.round(Math.max(s.virtualY, ny))
+        // Inside the area on every side (its top left corner when larger).
+        x = Math.round(Math.max(a.x, Math.min(nx, a.x + a.width - width)))
+        y = Math.round(Math.max(a.y, Math.min(ny, a.y + a.height - height)))
         _placedX = x
         _placedY = y
     }
@@ -475,8 +593,14 @@ QQC2.ApplicationWindow {
     Timer {
         interval: 1000
         repeat: true
-        running: win.visible && win.counting
+        running: win.visible && (win.counting || win.deadline > 0)
         onTriggered: {
+            if (win.deadline > 0) {
+                win.deadline--
+            }
+            if (!win.counting) {
+                return
+            }
             win._barAnimated = true
             win.remaining = Math.max(0, win.remaining - 1)
             if (win.remaining === 0) {
@@ -523,15 +647,10 @@ QQC2.ApplicationWindow {
     Item {
         anchors.fill: parent
 
-        // A click anywhere stops the countdown (also over the controls:
-        // the handler only watches).
-        TapHandler {
-            gesturePolicy: TapHandler.DragThreshold
-            onPressedChanged: {
-                if (pressed) {
-                    win.interact()
-                }
-            }
+        // Holds the keyboard focus when a prompt opens: takes no keys.
+        Item {
+            id: focusSink
+            focus: true
         }
 
         QQC2.ScrollView {
@@ -593,11 +712,45 @@ QQC2.ApplicationWindow {
                         Layout.topMargin: Kirigami.Units.smallSpacing
                     }
 
+                    // The executable changed since a rule pinned its
+                    // checksum (upstream "WARNING, bad checksum").
+                    Kirigami.InlineMessage {
+                        Layout.fillWidth: true
+                        visible: win.mismatches.length > 0
+                        type: win.checksumState === "updated" ? Kirigami.MessageType.Positive
+                            : win.checksumState === "error" ? Kirigami.MessageType.Error
+                            : Kirigami.MessageType.Warning
+                        text: win.checksumText()
+                        actions: [
+                            Kirigami.Action {
+                                text: win.mismatches.length > 1
+                                    ? qsTr("Update %n rule(s)", "", win.mismatches.length)
+                                    : qsTr("Update rule")
+                                tooltip: qsTr("Make the rule(s) expect the current checksum. The connection is still to be answered.", "", win.mismatches.length)
+                                icon.name: "view-refresh"
+                                visible: win.checksumState !== "updated"
+                                enabled: win.checksumState !== "updating"
+                                onTriggered: win.updateChecksums()
+                            }
+                        ]
+                    }
+
+                    // The daemon gives up after a while, also on a paused
+                    // prompt.
+                    Kirigami.InlineMessage {
+                        Layout.fillWidth: true
+                        visible: win.prompt !== null && !win.counting && win.deadline >= 0 && win.deadline <= 20
+                        type: Kirigami.MessageType.Warning
+                        text: qsTr("The daemon stops waiting in %n second(s). Without an answer, “%1” is then applied with the choices shown.", "", win.deadline)
+                            .arg(win.withoutMnemonic(win.actionText(win.defaultAction)))
+                    }
+
                     Kirigami.FormLayout {
                         id: infoForm
                         Layout.fillWidth: true
 
                         InfoLabel {
+                            id: commandLabel
                             Kirigami.FormData.label: qsTr("Command line:")
                             visible: win.args !== "" && win.args !== win.path
                             text: win.args
@@ -605,7 +758,10 @@ QQC2.ApplicationWindow {
                         }
                         InfoLabel {
                             Kirigami.FormData.label: qsTr("Process:")
-                            text: qsTr("PID %1 · user %2").arg(win.conn.processId || 0).arg(win.userText)
+                            // pid 0: the daemon could not identify the process
+                            text: (win.conn.processId || 0) > 0
+                                ? qsTr("PID %1 · user %2").arg(win.conn.processId).arg(win.userText)
+                                : qsTr("Unknown process · user %1").arg(win.userText)
                             Layout.preferredWidth: win.fieldWidth
                         }
                         InfoLabel {
@@ -625,8 +781,18 @@ QQC2.ApplicationWindow {
                         }
                         Expander {
                             id: detailsButton
-                            text: qsTr("Details")
-                            onToggled: win.interact()
+                            text: commandLabel.visible && commandLabel.truncated && !checked
+                                ? qsTr("Details (full command line)") : qsTr("Details")
+                            onToggled: {
+                                win.interact()
+                                win.keepFocusVisible(detailsButton)
+                            }
+                        }
+                        CodeText {
+                            Kirigami.FormData.label: qsTr("Command line:")
+                            visible: detailsButton.checked && win.args !== ""
+                            text: win.args
+                            Layout.preferredWidth: win.fieldWidth
                         }
                         InfoLabel {
                             Kirigami.FormData.label: qsTr("Working directory:")
@@ -650,7 +816,6 @@ QQC2.ApplicationWindow {
                             Kirigami.FormData.label: qsTr("Process tree:")
                             visible: detailsButton.checked && text !== ""
                             text: win.treeText
-                            wrapMode: Text.NoWrap
                             Layout.preferredWidth: win.fieldWidth
                         }
                         CodeText {
@@ -685,6 +850,7 @@ QQC2.ApplicationWindow {
                             valueRole: "key"
                             Layout.preferredWidth: win.fieldWidth
                             onActivated: win.changed()
+                            popup.onAboutToShow: win.interact()
                         }
                         QQC2.ComboBox {
                             id: durationCombo
@@ -693,17 +859,23 @@ QQC2.ApplicationWindow {
                             textRole: "text"
                             valueRole: "value"
                             onActivated: win.changed()
+                            popup.onAboutToShow: win.interact()
                         }
                         Expander {
                             id: advancedButton
-                            onToggled: win.interact()
+                            onToggled: {
+                                win.interact()
+                                win.keepFocusVisible(advancedButton)
+                            }
                             text: !checked && win.extraConditions > 0
                                 ? qsTr("More conditions (%1 selected)").arg(win.extraConditions)
                                 : qsTr("More conditions")
                         }
                         ColumnLayout {
                             // Conditions repeating the main target are hidden.
-                            Kirigami.FormData.label: qsTr("Also &match:")
+                            // No mnemonic: the buddy is not focusable or has
+                            // its own (the check boxes).
+                            Kirigami.FormData.label: qsTr("Also match:")
                             Kirigami.FormData.buddyFor: dstIpRow.visible ? dstIpRow
                                 : portCheck.visible ? portCheck : uidCheck.visible ? uidCheck : sumCheck
                             visible: advancedButton.checked
@@ -732,6 +904,7 @@ QQC2.ApplicationWindow {
                                         dstIpCheck.checked = true
                                         win.changed()
                                     }
+                                    popup.onAboutToShow: win.interact()
                                 }
                             }
                             QQC2.CheckBox {
@@ -767,6 +940,22 @@ QQC2.ApplicationWindow {
                 }
             }
         }
+
+        // A click anywhere stops the countdown (upstream), and so does
+        // scrolling: watches presses and wheel events without taking them.
+        MouseArea {
+            anchors.fill: parent
+            z: 1
+            acceptedButtons: Qt.AllButtons
+            onPressed: mouse => {
+                win.interact()
+                mouse.accepted = false
+            }
+            onWheel: wheel => {
+                win.interact()
+                wheel.accepted = false
+            }
+        }
     }
 
     footer: QQC2.Control {
@@ -779,6 +968,15 @@ QQC2.ApplicationWindow {
         background: Rectangle {
             color: Kirigami.Theme.backgroundColor
 
+            // A click beside the buttons stops the countdown too.
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                onPressed: mouse => {
+                    win.interact()
+                    mouse.accepted = false
+                }
+            }
             Kirigami.Separator {
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -818,7 +1016,10 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("reject")
-                Accessible.name: win.withoutMnemonic(text)
+                // without the countdown, which changes every second
+                Accessible.name: win.withoutMnemonic(win.actionText("reject"))
+                Accessible.description: win.counting && win.defaultAction === "reject"
+                    ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("reject")
                 onClicked: win.answerWith("reject")
                 Keys.onReturnPressed: clicked()
@@ -829,7 +1030,9 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("deny")
-                Accessible.name: win.withoutMnemonic(text)
+                Accessible.name: win.withoutMnemonic(win.actionText("deny"))
+                Accessible.description: win.counting && win.defaultAction === "deny"
+                    ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("deny")
                 onClicked: win.answerWith("deny")
                 Keys.onReturnPressed: clicked()
@@ -840,7 +1043,9 @@ QQC2.ApplicationWindow {
             }
             QQC2.Button {
                 text: win.buttonText("allow")
-                Accessible.name: win.withoutMnemonic(text)
+                Accessible.name: win.withoutMnemonic(win.actionText("allow"))
+                Accessible.description: win.counting && win.defaultAction === "allow"
+                    ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("allow")
                 onClicked: win.answerWith("allow")
                 Keys.onReturnPressed: clicked()

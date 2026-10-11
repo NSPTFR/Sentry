@@ -197,6 +197,7 @@ core answers with the default action and the choices last sent to
 - Pages are `Kirigami.ScrollablePage`/`Kirigami.Page` files in `qml/pages`. `Main.qml` creates them with `root.showPage(file, props)` and `root.pushPage(file, props)`; call those through `applicationWindow()`.
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
 - **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Any QML warning fails the run.
+- `desktopInfo.cursorScreen()` (context property, `cpp/desktopinfo.h`) gives `{name, x, y, width, height}`: the screen under the mouse pointer and its available area (without panels), in virtual desktop coordinates. The prompt opens there.
 - Use `qsTr()` for every user-visible string.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors.
 - Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results.
