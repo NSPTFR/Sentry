@@ -414,6 +414,9 @@ impl Core {
     }
 
     pub fn call(&self, method: &str, args: Value) -> CallResult {
+        // The GUI calls from the Qt thread: commands may spawn tasks (e.g.
+        // the expiry timer of a temporary rule answering a prompt).
+        let _rt = self.rt.enter();
         match method {
             "status" => {
                 let s = self.server_state();
