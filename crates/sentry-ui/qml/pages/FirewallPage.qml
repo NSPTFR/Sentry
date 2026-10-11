@@ -13,6 +13,8 @@ Kirigami.ScrollablePage {
 
     /// --selftest: open the dialogs so that they get loaded.
     property bool selftest: false
+    /// --selftest: a case of selftestStep() to show once loaded.
+    property string selftestCase: ""
 
     /// Known nodes [{addr, name, online, firewallType, config}]. Only
     /// replaced when they change: the nodes model refreshes on every ping.
@@ -69,19 +71,19 @@ Kirigami.ScrollablePage {
             onTriggered: page.newRule("")
         },
         Kirigami.Action {
-            text: qsTr("Allow Service")
+            text: qsTr("Services")
             icon.name: "dialog-ok-apply"
             enabled: !page.readOnly
-            tooltip: qsTr("Accept the connections to a port")
+            tooltip: qsTr("Allow the connections to a port, or exclude them from the application rules")
             Kirigami.Action {
-                text: qsTr("Inbound…")
+                text: qsTr("Allow Inbound Service…")
                 tooltip: qsTr("Accept the connections other hosts make to a port of this one")
-                onTriggered: ruleDialog.openService(page.node, page.chains, true)
+                onTriggered: page.openService(true)
             }
             Kirigami.Action {
-                text: qsTr("Outbound…")
-                tooltip: qsTr("Accept the connections this host makes to a port")
-                onTriggered: ruleDialog.openService(page.node, page.chains, false)
+                text: qsTr("Exclude Outbound Service…")
+                tooltip: qsTr("Let this host connect to a port without application rules or prompts")
+                onTriggered: page.openService(false)
             }
         },
         Kirigami.Action {
@@ -702,8 +704,13 @@ Kirigami.ScrollablePage {
 
     function newRule(chainKey) {
         if (!ruleDialog.opened) {
-            ruleDialog.nodeLabel = page.nodeLabel(page.node)
             ruleDialog.openNew(page.node, page.chains, null, chainKey)
+        }
+    }
+
+    function openService(inbound) {
+        if (!ruleDialog.opened) {
+            ruleDialog.openService(page.node, page.chains, inbound)
         }
     }
 
@@ -714,7 +721,6 @@ Kirigami.ScrollablePage {
             page.stale()
             return
         }
-        ruleDialog.nodeLabel = page.nodeLabel(page.node)
         ruleDialog.openEdit(page.node, page.chains,
             { group: row.group, chainIndex: row.chainIndex, ruleIndex: row.ruleIndex }, at.chain.Rules[at.index])
     }
@@ -726,7 +732,6 @@ Kirigami.ScrollablePage {
             page.stale()
             return
         }
-        ruleDialog.nodeLabel = page.nodeLabel(page.node)
         ruleDialog.openNew(page.node, page.chains, at.chain.Rules[at.index], row.section)
     }
 
@@ -735,26 +740,29 @@ Kirigami.ScrollablePage {
     function saveRule(req) {
         const cfg = page.config(req.node)
         if (!cfg || req.node !== page.node) {
-            ruleDialog.finish(false, qsTr("The firewall configuration of this node is not available."), "local")
+            ruleDialog.finish(req.token, false, qsTr("The firewall configuration of this node is not available."), "local")
             return
         }
         const isNew = req.mode === "new"
         if (isNew) {
-            const c = page.allChains(cfg).find(x => x.group + ":" + x.chainIndex === req.chainKey)
-            if (!c) {
-                ruleDialog.finish(false, qsTr("The chain of the rule is not configured on this node."), "local")
+            // the chain with the same identity (not the same index: the
+            // node's chains may have changed meanwhile)
+            const chain = req.chain ? page.sameChain(cfg, req.chain) : null
+            if (!chain) {
+                ruleDialog.finish(req.token, false,
+                    qsTr("The chains of this node changed meanwhile: choose the chain again."), "local")
                 return
             }
-            if (page.isDuplicated(c.chain, req.rule)) {
-                ruleDialog.finish(false, qsTr("This rule already exists in the chain %1.").arg(c.chain.Name), "local")
+            if (page.isDuplicated(chain, req.rule)) {
+                ruleDialog.finish(req.token, false, qsTr("This rule already exists in the chain %1.").arg(chain.Name), "local")
                 return
             }
-            c.chain.Rules.splice(0, 0, req.rule)
+            chain.Rules.splice(0, 0, req.rule)
         } else {
             const ref = req.uuid ? { uuid: req.uuid } : req.location
             const at = ref ? page.ruleAt(cfg, ref) : null
             if (!at) {
-                ruleDialog.finish(false, qsTr("The rule was changed or deleted meanwhile."), "local")
+                ruleDialog.finish(req.token, false, qsTr("The rule was changed or deleted meanwhile."), "local")
                 return
             }
             at.chain.Rules[at.index] = req.rule
@@ -762,13 +770,13 @@ Kirigami.ScrollablePage {
         page._focusKey = req.rule.UUID
         page.commit(cfg, "", (ok, res) => {
             if (ok) {
-                ruleDialog.finish(true, "", "")
+                ruleDialog.finish(req.token, true, "", "")
                 return
             }
             const text = String(res)
             const kind = text.indexOf(req.rule.UUID) >= 0 ? "rule"
                 : Object.keys(page.errorUuids).length > 0 ? "others" : "general"
-            ruleDialog.finish(false, text, kind)
+            ruleDialog.finish(req.token, false, text, kind)
         })
     }
 
@@ -1581,6 +1589,10 @@ Kirigami.ScrollablePage {
                 onTriggered: {
                     page.deleteRule(deleteDialog.row)
                     deleteDialog.close()
+                    // asked from the editor (it stays open below until then)
+                    if (ruleDialog.opened) {
+                        ruleDialog.close()
+                    }
                 }
             }
         ]
@@ -1673,6 +1685,7 @@ Kirigami.ScrollablePage {
     FirewallRuleDialog {
         id: ruleDialog
         multiNode: page.multiNode
+        nodeLabel: page.nodeLabel(ruleDialog.node)
         onSubmitted: req => page.saveRule(req)
         onDeleteRequested: (location, uuid) => {
             page.confirmDelete({
@@ -1688,11 +1701,31 @@ Kirigami.ScrollablePage {
         visible: false
     }
 
+    /// --selftest: "discard" (the editor's question about unsaved
+    /// changes), "delete" (deleting from the editor asks above it).
+    function selftestStep(name) {
+        if (name === "discard") {
+            if (!ruleDialog.opened) {
+                page.newRule("")
+            }
+            ruleDialog.edited()
+            ruleDialog.cancel()
+        } else if (name === "delete" && view.count > 0) {
+            page.edit(page.rowAt(0))
+            if (ruleDialog.location !== null) {
+                ruleDialog.deleteRequested(ruleDialog.location, ruleDialog.uuid)
+            }
+        }
+    }
+
     Component.onCompleted: {
         page.syncNodes()
         page.reload()
         if (page.selftest) {
             Qt.callLater(() => page.newRule(""))
+        }
+        if (page.selftestCase.length > 0) {
+            Qt.callLater(() => page.selftestStep(page.selftestCase))
         }
     }
 }

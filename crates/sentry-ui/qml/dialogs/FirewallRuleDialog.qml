@@ -12,12 +12,15 @@ import org.sentry.ui
 //   openEdit(node, chains, location, rule)   the rule at `location`
 //                                      ({group, chainIndex, ruleIndex}), kept in
 //                                      its chain and position
-//   openService(node, chains, inbound) "allow a service": one destination port,
-//                                      accepted in the inbound or outbound chain
+//   openService(node, chains, inbound) a service: one destination port, accepted
+//                                      in the inbound chain, or excluded from
+//                                      the application rules (outbound)
 // `chains` are the node's chains: [{key, group, chainIndex, Name, Table,
-// Family, Type, Hook, Policy}]. Saving emits submitted({mode, node, chainKey,
-// location, uuid, rule}); the page changes the node's configuration and calls
-// finish() with the daemon's answer.
+// Family, Type, Hook, Policy}]. Saving emits submitted({token, mode, node,
+// chainKey, chain, location, uuid, rule}); the page changes the node's
+// configuration and calls finish(token, ...) with the daemon's answer.
+// Unsaved changes (`dirty`) are only discarded after asking; nothing closes
+// the editor while it saves (`busy`).
 Kirigami.Dialog {
     id: root
 
@@ -46,6 +49,8 @@ Kirigami.Dialog {
     property bool paramsTouched: false
     property bool showErrors: false
     property bool busy: false
+    /// Changed since it was opened (or last sent to the node).
+    property bool dirty: false
     property string message: ""
     property int messageType: Kirigami.MessageType.Error
 
@@ -125,7 +130,6 @@ Kirigami.Dialog {
         { value: "dnat", text: qsTr("Destination NAT") },
         { value: "redirect", text: qsTr("Redirect") },
         { value: "tproxy", text: qsTr("Transparent proxy") },
-        { value: "stop", text: qsTr("Stop") },
         { value: "", text: qsTr("None (continue)") }
     ]
     readonly property var targetChoices: root.extraTarget.length > 0
@@ -143,10 +147,11 @@ Kirigami.Dialog {
         case "queue":
             return { prefix: "num", required: true, label: qsTr("Queue number:"), placeholder: "0" }
         case "redirect":
+            return { prefix: "to", required: true, label: qsTr("To:"), placeholder: ":8080" }
         case "tproxy":
         case "snat":
         case "dnat":
-            return { prefix: "to", required: true, label: qsTr("To:"), placeholder: qsTr("192.168.1.254:8080 or :22") }
+            return { prefix: "to", required: true, label: qsTr("To:"), placeholder: qsTr("192.168.1.254, 192.168.1.254:8080 or :22") }
         case "masquerade":
             return { prefix: "to", required: false, label: qsTr("Ports:"), placeholder: qsTr(":1024-2048 (optional)") }
         case "jump":
@@ -193,8 +198,14 @@ Kirigami.Dialog {
         if (text.length === 0) {
             return ps.required ? { error: qsTr("Verdict (%1) parameters cannot be empty.").arg(name) } : { value: "" }
         }
-        if (["redirect", "tproxy", "snat", "dnat"].includes(root.target) && text.indexOf(":") < 0) {
-            return { error: qsTr("Verdict (%1) parameters format is: <IP>:port.").arg(name) }
+        if (["redirect", "tproxy", "snat", "dnat"].includes(root.target)) {
+            const to = root.natTarget(text)
+            if (root.target === "redirect" ? !to || !to.port || to.addr : !to) {
+                return {
+                    error: root.target === "redirect" ? qsTr("Verdict (%1) parameters format is: :port.").arg(name)
+                        : qsTr("Verdict (%1) parameters format is: <IP>, <IP>:port or :port.").arg(name)
+                }
+            }
         }
         if (root.target === "queue" && !/^[0-9]+$/.test(text)) {
             return { error: qsTr("Verdict (%1) parameters format must be a number.").arg(name) }
@@ -206,6 +217,46 @@ Kirigami.Dialog {
     }
     readonly property var paramsResult: root.targetParams()
 
+    /// "<IPv4>", "<IPv4>:port", ":port", "[<IPv6>]:port" or "<IPv6>" (ports
+    /// can be ranges) -> {addr, port}, or null.
+    function natTarget(text) {
+        let addr = text
+        let port = ""
+        const m = /^\[([^\]]*)\](?::(.*))?$/.exec(text)
+        if (m) {
+            addr = m[1]
+            port = m[2] !== undefined ? m[2] : ""
+            if (statementCatalogue.parseV6(addr) === null || (m[2] !== undefined && port.length === 0)) {
+                return null
+            }
+        } else if ((text.match(/:/g) || []).length > 1) {
+            if (statementCatalogue.parseV6(addr) === null) {
+                return null
+            }
+        } else if (text.indexOf(":") >= 0) {
+            addr = text.substring(0, text.indexOf(":"))
+            port = text.substring(text.indexOf(":") + 1)
+            if (port.length === 0) {
+                return null
+            }
+        }
+        if (!m && addr.indexOf(":") < 0 && addr.length > 0 && statementCatalogue.parseV4(addr) === null) {
+            return null
+        }
+        const ends = port.split("-")
+        if (port.length > 0 && (ends.length > 2 || !ends.every(p => /^[0-9]+$/.test(p) && Number(p) > 0 && Number(p) <= 65535)
+                || (ends.length === 2 && Number(ends[0]) > Number(ends[1])))) {
+            return null
+        }
+        return addr.length > 0 || port.length > 0 ? { addr: addr, port: port } : null
+    }
+
+    readonly property var natTargets: ["snat", "dnat", "masquerade", "redirect"]
+
+    function isNatChain(c) {
+        return c !== null && ["nat", "natdest", "natsource"].includes(String(c.Type).toLowerCase())
+    }
+
     /// OpenSnitch's advisory on the direction (non blocking).
     readonly property string advice: {
         const c = root.currentChain
@@ -213,14 +264,21 @@ Kirigami.Dialog {
             return ""
         }
         const h = String(c.Hook).toLowerCase()
+        // nftables applies NAT verdicts in NAT chains only
+        if (root.natTargets.includes(root.target) && !root.isNatChain(c)) {
+            return qsTr("%1 needs a NAT chain (nat_output, nat_prerouting or nat_postrouting).").arg(root.targetText(root.target))
+        }
         if (["redirect", "tproxy", "dnat"].includes(root.target) && (h === "input" || h === "postrouting")) {
             return qsTr("%1 cannot be used in inbound or postrouting chains.").arg(root.targetText(root.target))
         }
-        if (root.target === "snat" && h !== "postrouting") {
+        if ((root.target === "snat" || root.target === "masquerade") && h !== "postrouting") {
             return qsTr("%1 can only be used in postrouting chains.").arg(root.targetText(root.target))
         }
+        if (root.target === "goto") {
+            return qsTr("OpenSnitch daemons ignore “Go to chain”: the rule would just continue. Use “Jump to chain” for them.")
+        }
         if (root.target === "stop") {
-            return qsTr("Some daemons do not support the “stop” verdict.")
+            return qsTr("Daemons cannot apply the “stop” verdict: choose another one.")
         }
         return ""
     }
@@ -242,14 +300,15 @@ Kirigami.Dialog {
             return
         }
         // OpenSnitch's auto-direction: DNAT and redirections are outbound
-        // (or prerouting), SNAT is postrouting.
+        // (or prerouting), SNAT and masquerading postrouting; all of them
+        // in NAT chains.
         const c = root.currentChain
         let dir = c ? String(c.Hook).toLowerCase() : "input"
-        let forced = false
+        let forced = root.natTargets.includes(t) && !root.isNatChain(c)
         if ((t === "redirect" || t === "dnat") && dir !== "output" && dir !== "prerouting") {
             dir = "output"
             forced = true
-        } else if (t === "snat" && dir !== "postrouting") {
+        } else if ((t === "snat" || t === "masquerade") && dir !== "postrouting") {
             dir = "postrouting"
             forced = true
         }
@@ -294,8 +353,21 @@ Kirigami.Dialog {
     }
 
     function edited() {
+        root.dirty = true
         if (!root.busy) {
             root.message = ""
+        }
+    }
+
+    /// Cancel and Esc: asks before discarding changes.
+    function cancel() {
+        if (root.busy) {
+            return
+        }
+        if (root.dirty) {
+            discardDialog.open()
+        } else {
+            root.close()
         }
     }
 
@@ -337,6 +409,8 @@ Kirigami.Dialog {
         root.paramsTouched = false
         root.showErrors = false
         root.busy = false
+        root._submitted = null
+        root._token = -1
         root.message = ""
         statements.clear()
         descriptionField.text = ""
@@ -377,6 +451,7 @@ Kirigami.Dialog {
             root.chainKey = root.chainChoices[0].key
         }
         root.chainAuto = !chainKey
+        root.dirty = false
         root.open()
     }
 
@@ -388,16 +463,19 @@ Kirigami.Dialog {
         root.uuid = rule.UUID || ""
         root.chainKey = location.group + ":" + location.chainIndex
         root.fill(rule)
+        root.dirty = false
         root.open()
     }
 
-    /// "Allow a service": accept connections to a port (OpenSnitch's
-    /// "exclude service").
+    /// A service: accept the connections to a port of this host
+    /// (inbound), or let it connect to a port without application rules
+    /// (outbound, OpenSnitch's "exclude service").
     function openService(node, chains, inbound) {
         root.resetForm(node, chains)
         root.mode = inbound ? "service-in" : "service-out"
         root.chainKey = root.chainFor(inbound ? "input" : "output", "accept")
         root.addStatement("dport")
+        root.dirty = false
         root.open()
     }
 
@@ -469,6 +547,10 @@ Kirigami.Dialog {
     }
 
     property var _submitted: null
+    /// The answer finish() waits for (a late one, for a rule closed
+    /// meanwhile, is ignored).
+    property int _seq: 0
+    property int _token: -1
 
     function save() {
         if (root.busy) {
@@ -494,20 +576,28 @@ Kirigami.Dialog {
         }
         root.busy = true
         root._submitted = b.rule
+        root._token = ++root._seq
         root.submitted({
+            token: root._token,
             mode: root.editing ? "edit" : "new",
             node: root.node,
             chainKey: root.chainKey,
+            // the chain's identity: the node's chains may change meanwhile
+            chain: root.currentChain,
             location: root.location,
             uuid: root.uuid,
             rule: b.rule
         })
     }
 
-    /// The page's answer. `kind`: "local" (nothing changed), "rule" (the
-    /// daemon rejected this rule), "others" (it rejected other rules) or
-    /// "general".
-    function finish(ok, error, kind) {
+    /// The page's answer to submission `token`. `kind`: "local" (nothing
+    /// changed), "rule" (the daemon rejected this rule), "others" (it
+    /// rejected other rules) or "general".
+    function finish(token, ok, error, kind) {
+        if (token !== root._token || !root.opened) {
+            return
+        }
+        root._token = -1
         root.busy = false
         const rule = root._submitted
         if (ok || kind === "others") {
@@ -527,38 +617,56 @@ Kirigami.Dialog {
             root.uuid = rule.UUID
             root.location = null
         }
+        // the node has these changes now (with errors)
+        if (kind !== "local") {
+            root.dirty = false
+        }
         root.message = kind === "local" ? String(error) : qsTr("The daemon could not apply the rule: %1").arg(String(error))
         root.messageType = Kirigami.MessageType.Error
         root.ensureVisible(messageBox)
     }
 
     title: root.service
-        ? (root.mode === "service-in" ? qsTr("Allow Inbound Service") : qsTr("Allow Outbound Service"))
+        ? (root.mode === "service-in" ? qsTr("Allow Inbound Service") : qsTr("Exclude Outbound Service"))
         : root.editing ? qsTr("Edit Firewall Rule") : qsTr("New Firewall Rule")
     preferredWidth: Kirigami.Units.gridUnit * 42
     // Kirigami slides dialogs by 2 grid units while fading them: keep room
     // for that, a dialog pushed past the window edge gets resized in a loop
     maximumHeight: Math.max(Kirigami.Units.gridUnit * 12, absoluteMaximumHeight - Kirigami.Units.gridUnit * 4)
     padding: Kirigami.Units.largeSpacing
-    standardButtons: Kirigami.Dialog.Cancel
+    // a click outside never closes it; Cancel and Esc ask before
+    // discarding changes, and wait while it saves
+    closePolicy: root.busy || root.dirty ? QQC2.Popup.NoAutoClose : QQC2.Popup.CloseOnEscape
+    showCloseButton: false
+    standardButtons: Kirigami.Dialog.NoButton
     customFooterActions: [
         Kirigami.Action {
             text: qsTr("Delete…")
             icon.name: "edit-delete"
             visible: root.editing && root.location !== null
             enabled: !root.busy
-            onTriggered: {
-                root.close()
-                root.deleteRequested(root.location, root.uuid)
-            }
+            // the page asks, above the editor, and closes it once deleted
+            onTriggered: root.deleteRequested(root.location, root.uuid)
         },
         Kirigami.Action {
             text: root.editing ? qsTr("Save") : qsTr("Add")
             icon.name: root.editing ? "document-save" : "list-add"
             enabled: !root.busy && root.currentChain !== null
             onTriggered: root.save()
+        },
+        Kirigami.Action {
+            text: qsTr("Cancel")
+            icon.name: "dialog-cancel"
+            enabled: !root.busy
+            onTriggered: root.cancel()
         }
     ]
+
+    Shortcut {
+        sequences: [StandardKey.Cancel]
+        enabled: root.opened && root.dirty && !root.busy
+        onActivated: root.cancel()
+    }
     footerLeadingComponent: QQC2.BusyIndicator {
         running: root.busy
         opacity: root.busy ? 1 : 0
@@ -570,6 +678,7 @@ Kirigami.Dialog {
     onClosed: {
         addMenu.dismiss()
         paramsMenu.dismiss()
+        discardDialog.close()
     }
 
     ColumnLayout {
@@ -676,7 +785,7 @@ Kirigami.Dialog {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 20
             wrapMode: Text.Wrap
             text: root.mode === "service-in" ? qsTr("Allow inbound connections to the selected port.")
-                : root.mode === "service-out" ? qsTr("Allow outbound connections to the selected port.")
+                : root.mode === "service-out" ? qsTr("Allow outbound connections to the selected port. They are not checked by application rules and never prompted.")
                 : statements.count > 1 ? qsTr("Packets matching all of these %n statements", "", statements.count)
                 : statements.count === 1 ? qsTr("Packets matching this statement")
                 : qsTr("Nothing yet: add at least one statement.")
@@ -872,6 +981,31 @@ Kirigami.Dialog {
                 }
             }
         }
+    }
+
+    Kirigami.PromptDialog {
+        id: discardDialog
+        objectName: "discardDialog"
+        title: qsTr("Discard Changes?")
+        subtitle: root.editing ? qsTr("The changes to this rule are not saved.") : qsTr("This rule is not added yet.")
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        dialogType: Kirigami.PromptDialog.Warning
+        standardButtons: Kirigami.Dialog.NoButton
+        customFooterActions: [
+            Kirigami.Action {
+                text: qsTr("Discard")
+                icon.name: "edit-delete"
+                onTriggered: {
+                    discardDialog.close()
+                    root.close()
+                }
+            },
+            Kirigami.Action {
+                text: qsTr("Keep Editing")
+                icon.name: "document-edit"
+                onTriggered: discardDialog.close()
+            }
+        ]
     }
 
     component TypeMenu: QQC2.Menu {
