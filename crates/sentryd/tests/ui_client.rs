@@ -228,5 +228,30 @@ async fn client_talks_to_gui() {
     assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
     assert_eq!(client.default_duration(), "until restart");
 
+    // Tasks: node-monitor results stream back as replies to the TASK_START id.
+    let task = r#"{"name":"node-monitor","data":{"node":"unix:/local","interval":"1s"}}"#;
+    tx.send(Ok(pb::Notification {
+        id: 14,
+        r#type: pb::Action::TaskStart as i32,
+        data: task.into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for("node-monitor results", || {
+        ui.state.lock().unwrap().replies.iter().filter(|r| r.id == 14 && r.data.contains("Totalram")).count() >= 2
+    })
+    .await;
+    assert!(client.tasks.has_task("node-monitor-unix:/local"));
+    tx.send(Ok(pb::Notification {
+        id: 15,
+        r#type: pb::Action::TaskStop as i32,
+        data: task.into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    wait_for("task stopped", || !client.tasks.has_task("node-monitor-unix:/local")).await;
+
     client.close();
 }

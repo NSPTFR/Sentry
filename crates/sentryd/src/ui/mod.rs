@@ -12,7 +12,7 @@ use crate::conman::Connection;
 use crate::loggers::LoggerManager;
 use crate::rule::{Loader, Rule, ALLOW, DENY, ONCE};
 use crate::statistics::Statistics;
-use crate::tasks::TaskManager;
+use crate::tasks::{self, TaskManager};
 use crate::{firewall, netlink, procmon};
 use notify::Watcher;
 use parking_lot::{Mutex, RwLock};
@@ -112,7 +112,9 @@ impl Client {
         if !socket_path.is_empty() {
             *c.address.write() = socket_path.to_string();
         }
+        rt.spawn(forward_disk_tasks(c.clone()));
         let tasks_path = c.config.read().tasks.config_path.clone();
+        let _rt = rt.enter();
         if let Err(e) = c.tasks.load_task_file(&tasks_path) {
             crate::warning!("error loading tasks file {}: {}", tasks_path, e);
         }
@@ -375,6 +377,8 @@ impl Client {
 
     /// Applies a new configuration, reloading only what changed.
     pub fn apply_configuration(&self, reload: bool, mut new: Config) -> Result<(), String> {
+        // May run on watcher threads: tasks need the runtime in scope.
+        let _rt = self.rt.enter();
         let old = self.config.read().clone();
         let mut err = None;
 
@@ -470,5 +474,21 @@ impl Client {
 
         *self.config.write() = new;
         err.map_or(Ok(()), Err)
+    }
+}
+
+/// Results of the tasks loaded from the tasks file are shown as alerts.
+async fn forward_disk_tasks(c: Arc<Client>) {
+    let mut rx = c.tasks.subscribe_disk_tasks();
+    loop {
+        match rx.recv().await {
+            Ok((name, tasks::TaskOutput::Data(d))) => {
+                crate::debug!("[tasks] {}: {}", name, d);
+                c.send_info_alert(&d);
+            }
+            Ok((name, tasks::TaskOutput::Error(e))) => c.send_error_alert(&format!("{name}: {e}")),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
     }
 }
