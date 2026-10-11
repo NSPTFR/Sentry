@@ -273,10 +273,15 @@ core answers with the default action and the choices last sent to
 - Pages remember their filters with `state.get`/`state.set` (EventsPage
   under `events`: `limit, action, search, node, sort, desc, columns`;
   StatsPage under `stats`: `tab, limit, action, search, node`). Drill-down
-  pages (opened with a `filterColumn`) don't.
-- `ProcessDetailsPage {node, pid, expectedPath?}`: with `expectedPath` (the
+  pages (opened with a `filterColumn`) don't. An EventsPage opened with a
+  `nodeFilter` shows that node.
+- `ProcessDetailsPage {node, pid, expectedPath?, pids?}`: with `expectedPath` (the
   executable of an event), a warning says when the PID now belongs to
-  another program.
+  another program. `pids` (`[{node, pid}]`, e.g. the processes of an
+  application's events, from EventsPage's "Process Details" action) adds a
+  list to switch the process monitored. The open files and environment
+  lists are updated in place; the memory maps, stack and status texts are
+  only laid out while their tab is shown.
 - Use `qsTr()` for every user-visible string.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors.
 - Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results.

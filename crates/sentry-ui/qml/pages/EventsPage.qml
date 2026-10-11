@@ -335,6 +335,8 @@ Kirigami.ScrollablePage {
         const args = online.length > 1 ? { all: true, enable: enable } : { node: online[0].addr, enable: enable }
         page.interceptionRequest = enable
         Api.request("node.interception", args, (ok, result) => {
+            // the nodes changed once their daemon replied: show that state
+            nodesModel.refresh()
             page.interceptionRequest = null
             if (ok) {
                 applicationWindow().showPassiveNotification(enable
@@ -347,6 +349,31 @@ Kirigami.ScrollablePage {
     function showDetails(row) {
         detailsDialog.event = row
         detailsDialog.open()
+    }
+
+    /// The processes of the application shown (filtered on its path):
+    /// those of its listed events, on connected nodes, newest first.
+    function showProcesses() {
+        const online = {}
+        for (const n of page.onlineNodes) {
+            online[n.addr] = true
+        }
+        const pids = []
+        const seen = {}
+        for (let i = 0, row = eventsModel.get(0); row; row = eventsModel.get(++i)) {
+            const key = row.node + "/" + row.pid
+            if (row.pid > 0 && online[row.node] && !seen[key] && pids.length < 100) {
+                seen[key] = true
+                pids.push({ node: row.node, pid: row.pid })
+            }
+        }
+        if (pids.length === 0) {
+            applicationWindow().showPassiveNotification(qsTr("No process of this application is listed on a connected node"))
+            return
+        }
+        applicationWindow().pushPage("ProcessDetailsPage", {
+            node: pids[0].node, pid: pids[0].pid, expectedPath: page.filterValue, pids: pids
+        })
     }
 
     function createRule(row, action, target) {
@@ -649,6 +676,15 @@ Kirigami.ScrollablePage {
                     page.setInterception(!page.intercepting)
                 }
             }
+        },
+        Kirigami.Action {
+            text: qsTr("Process Details")
+            icon.name: "view-process-tree"
+            displayHint: Kirigami.DisplayHint.AlwaysHide
+            visible: page.filterColumn === "process"
+            enabled: eventsModel.count > 0 && page.onlineNodes.length > 0
+            tooltip: qsTr("Inspect the running processes of this application")
+            onTriggered: page.showProcesses()
         },
         Kirigami.Action {
             text: qsTr("Columns")
@@ -1525,7 +1561,12 @@ Kirigami.ScrollablePage {
     Component.onCompleted: {
         readNodes()
         if (page.filterColumn === "") {
+            // opened for a node (e.g. from its card): that node is shown
+            const node = page.nodeFilter
             page.restoreState()
+            if (node) {
+                page.nodeFilter = node
+            }
             page.remember = true
         }
     }
