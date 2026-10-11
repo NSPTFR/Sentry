@@ -96,13 +96,13 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
 | `events.clear` / `alerts.clear` | | |
 | `events.summary` | `events` query params | `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events); counts them, so it is for one-off actions |
-| `events.oldest` | `{node?}` | `unixnano` of the oldest stored event (of `node`), 0 without events: an index lookup, cheap enough for each refresh |
+| `events.oldest` | `{node?}` | async; `unixnano` of the oldest stored event (of `node`), 0 without events (read on a blocking thread: with a node it can scan the table) |
 | `events.delete` | `events` query params | `{deleted}`; deletes the matching events (all of them, not only a page) |
-| `events.export` | `{path, source?, ...query params}` | async; `{rows, path}`. Writes every matching row of `source` (`events`, the default, or an aggregate) as CSV, without `limit`: a header, then the rows (times are local, `YYYY-MM-DD HH:MM:SS`). `addresses` add a `network` column, `users` of local nodes a `user` column |
+| `events.export` | `{path, source?, ...query params}` | async; `{rows, path}`. Writes every matching row of `source` (`events`, the default, or an aggregate) as CSV, without `limit`: a header, then the rows (times are local, `YYYY-MM-DD HH:MM:SS`). `addresses` add a `network` column, `users` of local nodes a `user` column. A new file is created 0600. Text that a spreadsheet would run as a formula (starting with `=`, `+`, `@`, a tab or CR, or with a `-` that is not a number and is followed by a non-letter or used with `(` or `|`) is prefixed with `'`. |
 | `state.get` | | what the pages remember: an object, `{}` at first |
 | `state.set` | `{key, value}` | remembers `value` under `key` (`null` forgets it), in `<settings name>.state.json` beside the settings file |
 | `alerts.delete` | `{ids: []}` | |
-| `alerts.export` | `{path, ids?}` | async; `{exported, path}`. Writes the alerts with these ids (every stored one without `ids`), newest first, to `path` (absolute) as CSV: a `time,node,type,priority,source,text` header, upstream's names (`ERROR`, `HIGH`, `KERNEL EVENT`, ...) and the text without the `node:` header of remote nodes. A new file is created 0600 |
+| `alerts.export` | `{path, ids?}` | async; `{exported, path}`. Writes the alerts with these ids (every stored one without `ids`), newest first, to `path` (absolute) as CSV: a `time,node,type,priority,source,text` header, upstream's names (`ERROR`, `HIGH`, `KERNEL EVENT`, ...) and the text without the `node:` header of remote nodes. A new file is created 0600. Text that a spreadsheet would run as a formula (starting with `=`, `+`, `@`, a tab or CR, or with a `-` that is not a number and is followed by a non-letter or used with `(` or `|`) is prefixed with `'`. |
 
 ### Rules (JSON)
 

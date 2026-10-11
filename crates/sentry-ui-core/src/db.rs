@@ -576,7 +576,8 @@ impl Db {
     }
 
     /// `unixnano` of the oldest stored event (of `node`, unless empty), 0
-    /// without events: an index lookup, cheap at any database size.
+    /// without events. An index lookup for every node; with a node, SQLite
+    /// walks the time index until a row of that node (no index on node).
     pub fn oldest(&self, node: Option<&str>) -> anyhow::Result<i64> {
         let conn = self.conn.lock();
         let oldest: Option<i64> = match node.filter(|n| !n.is_empty()) {

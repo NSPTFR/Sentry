@@ -271,8 +271,10 @@ Kirigami.ScrollablePage {
     readonly property string queryKey: [searchText, actionFilter, nodeFilter, filterColumn, filterValue, limit,
         sortKey, sortDesc].join("\n")
     onQueryKeyChanged: page.extraRows = 0
+    // The search is the trimmed text: a field that only differs by spaces
+    // (being typed) is left alone.
     onSearchTextChanged: {
-        if (page.searchField && page.searchField.text !== page.searchText) {
+        if (page.searchField && page.searchField.text.trim() !== page.searchText) {
             page.searchField.text = page.searchText
         }
     }
@@ -442,6 +444,8 @@ Kirigami.ScrollablePage {
         const r = Api.call("events.delete", page.queryParams())
         if (r !== undefined) {
             page.newEvents = 0
+            // even while the list is frozen (paused, sorted, enlarged)
+            eventsModel.refresh()
             applicationWindow().showPassiveNotification(qsTr("%n event(s) deleted", "", r.deleted))
         }
     }
@@ -1520,6 +1524,7 @@ Kirigami.ScrollablePage {
                     clearDialog.close()
                     if (Api.call("events.clear") !== undefined) {
                         page.newEvents = 0
+                        eventsModel.refresh()
                         applicationWindow().showPassiveNotification(qsTr("Events cleared"))
                     }
                 }

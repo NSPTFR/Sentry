@@ -1323,10 +1323,16 @@ impl Core {
                 self.db().summary(&f).map_err(err)
             }
             "events.oldest" => {
-                // {node?}: unixnano of the oldest stored event (an index
-                // lookup, called from the GUI thread)
-                let node = args.get("node").and_then(Value::as_str);
-                self.db().oldest(node).map(|t| json!(t)).map_err(err)
+                // {node?}: async; unixnano of the oldest stored event. Read on
+                // a blocking thread: with a node (no index on it) SQLite may
+                // walk the whole table.
+                let node = args.get("node").and_then(Value::as_str).map(str::to_string);
+                let db = self.db();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || db.oldest(node.as_deref()).map(|t| json!(t)).map_err(err))
+                        .await
+                        .map_err(err)?
+                }))
             }
             "events.delete" => {
                 // {events query params}: deletes the matching events

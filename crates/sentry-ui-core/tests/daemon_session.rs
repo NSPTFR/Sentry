@@ -2023,10 +2023,18 @@ async fn events_export_delete_names_and_page_state() {
         1
     );
     assert!(core.call("events.summary", json!({"limit": "x"})).is_err());
-    // the oldest event alone (statistics header): no count
-    assert_eq!(core.call("events.oldest", json!({"node": node})).unwrap(), s["oldest"]);
-    assert_eq!(core.call("events.oldest", json!({})).unwrap(), s["oldest"]);
-    assert_eq!(core.call("events.oldest", json!({"node": "unix:/nope"})).unwrap(), 0);
+    // the oldest event alone (statistics header): no count, in a job
+    let mut jobs = core.bus.subscribe();
+    for (args, want) in [
+        (json!({"node": node}), s["oldest"].clone()),
+        (json!({}), s["oldest"].clone()),
+        (json!({"node": "unix:/nope"}), json!(0)),
+    ] {
+        let r = core.call("events.oldest", args).unwrap();
+        let res = job_result(&mut jobs, r["pending"].as_u64().expect("a job")).await;
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["result"], want);
+    }
     let csv = dir.path().join("events.csv");
     let r = core
         .call(

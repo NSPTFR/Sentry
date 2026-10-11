@@ -1010,13 +1010,20 @@ Kirigami.ScrollablePage {
                 continue
             }
             const copy = JSON.parse(JSON.stringify(req.rule))
-            const i = chain.Rules.findIndex(r => r.UUID === uuid)
+            // The rule may be on the node already (an earlier Add): in any
+            // chain, as the editor lets the chain change after a failure.
+            const at = page.ruleAt(cfg, { uuid: uuid })
+            const i = at && at.chain === chain ? at.index : -1
             if (i >= 0 && retry.indexOf(x.addr) < 0 && page.ruleContent(chain.Rules[i]) === page.ruleContent(req.rule)) {
                 skipped++
                 continue
             } else if (i >= 0) {
                 // a node that failed, or an earlier version of the rule
                 chain.Rules[i] = copy
+            } else if (at) {
+                // moved to another chain: one UUID, one place
+                at.chain.Rules.splice(at.index, 1)
+                chain.Rules.splice(0, 0, copy)
             } else if (page.isDuplicated(chain, req.rule)) {
                 skipped++
                 continue

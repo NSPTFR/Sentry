@@ -106,8 +106,10 @@ Kirigami.ScrollablePage {
         if (s.counters === true && page.tab.source !== "rules-hits") page.counters = true
     }
 
+    // The search is the trimmed text: a field that only differs by spaces
+    // (being typed) is left alone.
     onSearchTextChanged: {
-        if (page.searchField && page.searchField.text !== page.searchText) {
+        if (page.searchField && page.searchField.text.trim() !== page.searchText) {
             page.searchField.text = page.searchText
         }
     }
@@ -136,8 +138,22 @@ Kirigami.ScrollablePage {
     }
 
     /// An index lookup (no count of the events): cheap on the GUI thread.
+    /// A read of the oldest event is running (one at a time).
+    property bool readingOldest: false
+
     function readOldest() {
-        page.oldest = Number(Api.call("events.oldest", { node: page.nodeFilter })) || 0
+        if (page.readingOldest) {
+            return
+        }
+        const node = page.nodeFilter
+        page.readingOldest = true
+        Api.request("events.oldest", { node: node }, (ok, t) => {
+            page.readingOldest = false
+            if (ok && node === page.nodeFilter) {
+                page.oldest = Number(t) || 0
+            }
+            return true // the header keeps its last value
+        }, page)
     }
 
     /// "10:02" today, else the date.

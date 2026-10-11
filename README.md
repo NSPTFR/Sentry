@@ -125,10 +125,11 @@ crates/sentryd              the daemon (library + `sentryd` binary)
   src/statistics.rs, loggers.rs, config.rs, core.rs, log.rs
 crates/sentry-ui-core       GUI core without Qt: gRPC server for daemons, prompts, rules, storage
 crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
+  src/main.rs               entry point: arguments, settings, single instance, core start
   qml/                      pages, dialogs and components (Kirigami)
   src/bridge                QML <-> core bridge: Api backend, list models
   src/integration.rs        tray icon, desktop notifications, autostart, single instance, signals
-  cpp/app.cpp               entry point: QApplication, style, QML engine
+  cpp/app.cpp               the Qt application (called from main.rs): QApplication, style, QML engine
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
 scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
