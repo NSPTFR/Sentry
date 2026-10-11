@@ -1403,3 +1403,49 @@ async fn events_export_delete_names_and_page_state() {
         json!({"events": {"limit": 500}})
     );
 }
+
+/// The daemons' own counters (every connection, not only the stored
+/// events), summed over the nodes for a statistics view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_counters_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, node, _) = rules_daemon(dir.path(), vec![]).await;
+    let mut client = connect(dir.path().join("osui.sock")).await;
+    let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    client
+        .ping(pb::PingRequest {
+            id: 1,
+            stats: Some(pb::Statistics {
+                by_host: map(&[("b.org", 5), ("a.org", 5), ("c.org", 9)]),
+                by_uid: map(&[("0", 3), ("1000", 1)]),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let counters = |params: Value| core.query("counters", &params);
+    wait_for("statistics", || (counters(json!({})).unwrap().len() == 3).then_some(())).await;
+    assert_eq!(
+        counters(json!({"view": "hosts"})).unwrap(),
+        vec![
+            json!({"what": "c.org", "hits": 9}),
+            json!({"what": "a.org", "hits": 5}),
+            json!({"what": "b.org", "hits": 5})
+        ]
+    );
+    assert_eq!(
+        counters(json!({"view": "hosts", "text": "B.O", "node": node}))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(counters(json!({"view": "hosts", "limit": 1})).unwrap().len(), 1);
+    assert!(counters(json!({"view": "hosts", "node": "other"})).unwrap().is_empty());
+    // a local node's users are found by name
+    assert_eq!(
+        counters(json!({"view": "users", "text": "roo"})).unwrap(),
+        vec![json!({"what": "0", "hits": 3})]
+    );
+    assert!(counters(json!({"view": "rules-hits"})).is_err());
+    core.stop();
+}

@@ -350,6 +350,7 @@ impl Core {
             "alerts" => self.db().alerts(&filter).map_err(err),
             "nodes" => Ok(self.nodes.list().iter().map(|n| n.to_json()).collect()),
             "rules" => self.rules_rows(&filter, params),
+            "counters" => self.counter_rows(&mut filter, params),
             "firewall" => {
                 let addr = filter.node.ok_or("missing node")?;
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
@@ -371,6 +372,56 @@ impl Core {
             }
             other => Err(format!("unknown source {other}")),
         }
+    }
+
+    /// Rows of the "counters" source: the daemons' own counters of every
+    /// connection (`by_host`... of their statistics, summed over the nodes),
+    /// for the statistics view `view`: `[{what, hits}]`, most hit first.
+    fn counter_rows(&self, filter: &mut Filter, params: &Value) -> Result<Vec<Value>, String> {
+        type Counters = std::collections::HashMap<String, u64>;
+        let view = params.get("view").and_then(Value::as_str).unwrap_or("hosts");
+        let pick: fn(&pb::Statistics) -> &Counters = match view {
+            "hosts" => |s| &s.by_host,
+            "apps" => |s| &s.by_executable,
+            "addresses" => |s| &s.by_address,
+            "ports" => |s| &s.by_port,
+            "users" => |s| &s.by_uid,
+            "protocols" => |s| &s.by_proto,
+            other => return Err(format!("the daemons don't count {other}")),
+        };
+        self.match_user_names(view, filter);
+        let text = filter.text.as_deref().unwrap_or("").trim().to_lowercase();
+        let mut sums: std::collections::BTreeMap<String, u64> = Default::default();
+        for n in self.nodes.list() {
+            if filter.node.as_deref().is_some_and(|f| !f.is_empty() && f != n.addr) {
+                continue;
+            }
+            for (what, hits) in n.stats.as_ref().map(pick).into_iter().flatten() {
+                *sums.entry(what.clone()).or_default() += hits;
+            }
+        }
+        let mut rows: Vec<(String, u64)> = sums
+            .into_iter()
+            .filter(|(what, _)| {
+                text.is_empty()
+                    || what.to_lowercase().contains(&text)
+                    || what.parse().is_ok_and(|uid: u32| filter.uids.contains(&uid))
+            })
+            .collect();
+        // most hit first, then by name (the map's order)
+        rows.sort_by_key(|(_, hits)| std::cmp::Reverse(*hits));
+        rows.truncate(filter.limit.unwrap_or(500).clamp(1, 100_000) as usize);
+        let asn = if view == "addresses" { self.asn_db() } else { None };
+        Ok(rows
+            .into_iter()
+            .map(|(what, hits)| {
+                let mut r = json!({"what": what, "hits": hits});
+                if let Some(name) = asn.as_ref().and_then(|a| a.name(&what)) {
+                    r["asn"] = json!(name);
+                }
+                r
+            })
+            .collect())
     }
 
     /// Whether the uids of the events matching `f` are this host's: their

@@ -115,6 +115,7 @@ summary for many requests).
 | --- | --- | --- |
 | `events` | `node, action, text, column, value, limit, offset, sort, desc` | `id, time, unixnano, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd` (newest first by default) |
 | `hosts`, `apps`, `addresses`, `ports`, `users`, `protocols`, `rules-hits` | `node, action, text, limit` | `what, hits, last, allowed, denied, rejected`, and `asn` for `addresses` (most hit first, then by `what`) |
+| `counters` | `view, node, text, limit` | `what, hits`, and `asn` for `addresses`: the daemons' own counters of every connection since they started (`by_host`, `by_executable`, `by_address`, `by_port`, `by_uid`, `by_proto` of their statistics, summed over the nodes) for `view` `hosts`, `apps`, `addresses`, `ports`, `users` or `protocols` (most hit first). Refreshed by the stats of each ping, not by `events` alone |
 | `alerts` | `text, limit` | `id, time, node, type, action, priority, what, body` |
 | `nodes` | | `addr, local, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
 | `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (`unixnano` of the last stored event, 0 if none) |
