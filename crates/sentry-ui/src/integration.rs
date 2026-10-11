@@ -346,23 +346,6 @@ pub fn set_autostart(enable: bool) -> std::io::Result<()> {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn autostart_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("sentry-ui-autostart-{}", std::process::id()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        assert!(!autostart_enabled());
-        set_autostart(true).unwrap();
-        assert!(autostart_enabled());
-        set_autostart(false).unwrap();
-        assert!(!autostart_enabled());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 fn instance_socket() -> std::path::PathBuf {
     let dir = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -421,4 +404,21 @@ pub fn handle_signals(core: Arc<Core>) {
         }
         c.bus.publish("ui", json!({"action": "quit"}));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sentry-ui-autostart-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        assert!(!autostart_enabled());
+        set_autostart(true).unwrap();
+        assert!(autostart_enabled());
+        set_autostart(false).unwrap();
+        assert!(!autostart_enabled());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

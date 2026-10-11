@@ -55,7 +55,7 @@ jobs:
           source /opt/qt6/env.sh
           cargo build -p sentry-ui
           cargo build -p sentry-ui-core --example demo_daemon
-          cargo clippy -p sentry-ui -- -D warnings
+          cargo clippy -p sentry-ui --all-targets -- -D warnings
       - name: Self-test against the demo daemon
         run: |
           source /opt/qt6/env.sh
