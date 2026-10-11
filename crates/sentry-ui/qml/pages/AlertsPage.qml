@@ -1,12 +1,14 @@
+import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs as QtDialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
 // Alerts sent by daemons (errors, warnings, information): search, details,
 // multi-selection (Ctrl/Shift+click, Ctrl+A, Shift+arrows), copy to the
-// clipboard, delete and delete all.
+// clipboard, export to a CSV file, delete and delete all.
 Kirigami.ScrollablePage {
     id: page
 
@@ -42,6 +44,15 @@ Kirigami.ScrollablePage {
             tooltip: qsTr("Copy the selected alerts to the clipboard (Ctrl+C)")
             enabled: page.selectionCount > 0
             onTriggered: page.copyRows(page.selectedRows())
+        },
+        Kirigami.Action {
+            text: qsTr("Export…")
+            icon.name: "document-export"
+            tooltip: page.selectionCount > 0
+                ? qsTr("Save the selected alerts to a CSV file")
+                : qsTr("Save the alerts listed to a CSV file")
+            enabled: view.count > 0
+            onTriggered: page.exportRows(page.selectionCount > 0 ? page.selectedRows() : page.listedRows())
         },
         Kirigami.Action {
             text: qsTr("Delete")
@@ -273,9 +284,14 @@ Kirigami.ScrollablePage {
             details.close()
         }
         if (page.selftest && page.selectionCount === 0 && view.count > 1) {
-            // shows the selected rows' colors
+            // shows the selected rows' colors, and the menu
             page.selectOnly(0)
             page.selectRange(0, Math.min(2, view.count - 1))
+            Qt.callLater(() => {
+                if (list.currentItem) {
+                    page.openMenu(list.currentIndex, list.currentItem, list.width / 2, list.currentItem.height / 2)
+                }
+            })
         }
     }
 
@@ -478,6 +494,38 @@ Kirigami.ScrollablePage {
         clipboard.copy()
         clipboard.text = ""
         applicationWindow().showPassiveNotification(qsTr("%n alert(s) copied to the clipboard", "", rows.length))
+    }
+
+    /// Every alert of the list, in list order.
+    function listedRows() {
+        const rows = []
+        for (let i = 0; i < view.count; i++) {
+            const r = page._rows[view.get(i).key]
+            if (r) {
+                rows.push(r)
+            }
+        }
+        return rows
+    }
+
+    /// Asks for a file, then saves the alerts there as CSV (alerts.export).
+    function exportRows(rows) {
+        if (rows.length === 0) {
+            return
+        }
+        exportDialog.ids = rows.map(r => r.id)
+        exportDialog.selectedFile = exportDialog.currentFolder + "/sentry-alerts-"
+            + Qt.formatDateTime(new Date(), "yyyyMMdd-HHmm") + ".csv"
+        exportDialog.open()
+    }
+
+    function exportTo(path, ids) {
+        Api.request("alerts.export", { path: path, ids: ids }, (ok, result) => {
+            if (ok) {
+                applicationWindow().showPassiveNotification(
+                    qsTr("%n alert(s) exported to %1", "", result.exported).arg(path), "long")
+            }
+        }, page)
     }
 
     function confirmDelete(rows) {
@@ -731,6 +779,11 @@ Kirigami.ScrollablePage {
             icon.name: "edit-copy"
             onTriggered: page.copyRows(alertMenu.rows)
         }
+        QQC2.MenuItem {
+            text: alertMenu.rows.length > 1 ? qsTr("Export %n Alerts…", "", alertMenu.rows.length) : qsTr("Export…")
+            icon.name: "document-export"
+            onTriggered: page.exportRows(alertMenu.rows)
+        }
         QQC2.MenuSeparator {}
         QQC2.MenuItem {
             text: qsTr("Select All")
@@ -876,6 +929,20 @@ Kirigami.ScrollablePage {
                 }
             }
         ]
+    }
+
+    QtDialogs.FileDialog {
+        id: exportDialog
+
+        /// The alerts to save.
+        property var ids: []
+
+        title: qsTr("Export Alerts")
+        fileMode: QtDialogs.FileDialog.SaveFile
+        defaultSuffix: "csv"
+        nameFilters: [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+        onAccepted: page.exportTo(decodeURIComponent(selectedFile.toString().replace(/^file:\/\//, "")), ids)
     }
 
     // copies text to the clipboard

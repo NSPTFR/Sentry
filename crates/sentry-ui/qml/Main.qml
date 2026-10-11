@@ -562,6 +562,10 @@ Kirigami.ApplicationWindow {
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) },
         { name: "AlertsPage-selection", run: () => root.showPage("AlertsPage", { selftest: true }) },
+        { name: "AlertsPage-export", run: () => {
+            const alerts = root.pageStack.items[0]
+            alerts.exportRows([{ id: 1 }])
+        } },
         { name: "SettingsPage-server", run: () => root.showServerSettings() },
         { name: "SettingsPage-database", run: () => root.showPage("SettingsPage", { initialCategory: "database" }) },
         { name: "SettingsPage-behavior-notray", run: () => {
