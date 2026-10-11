@@ -508,14 +508,18 @@ pub fn targets(c: &pb::Connection) -> Vec<Target> {
             c.dst_ip.clone(),
         ),
         target("user_id", user_label(c), "simple", "user.id", c.user_id.to_string()),
-        target(
+    ];
+    // pid 0 is an unidentified process: `process.id is 0` would match every
+    // connection whose process is unknown.
+    if c.process_id > 0 {
+        v.push(target(
             "process_id",
             "from this PID".into(),
             "simple",
             "process.id",
             c.process_id.to_string(),
-        ),
-    ];
+        ));
+    }
     if path.starts_with(APPIMAGE_PREFIX) {
         let dir = dirname(&path);
         let shown: String = dir.chars().take(18).collect();
@@ -571,7 +575,9 @@ pub fn ip_targets(c: &pb::Connection) -> Vec<Target> {
 }
 
 /// Upstream's default target selection (AppImage/Snap first, then the
-/// configured default when it applies).
+/// configured default when it applies). Never a target with nothing to
+/// match (e.g. the executable of a process whose path is unknown, which
+/// would match every path-less connection): the port instead.
 pub fn default_target(saved: &str, c: &pb::Connection) -> String {
     let path = &c.process_path;
     if path.starts_with(APPIMAGE_PREFIX) {
@@ -581,13 +587,17 @@ pub fn default_target(saved: &str, c: &pb::Connection) -> String {
         return "snap_path".into();
     }
     let args = c.process_args.join(" ");
-    match saved {
-        "process_id" if c.process_id > 0 => "process_id".into(),
-        "user_id" | "dst_ip" | "dst_port" => saved.into(),
-        "process_path" | "process_args" | "process_id" if c.process_id > 0 && !args.is_empty() => saved.into(),
-        _ if c.process_id > 0 && args.is_empty() => "process_path".into(),
-        _ if !path.is_empty() => "process_path".into(),
-        _ => "dst_port".into(),
+    let key = match saved {
+        "process_id" if c.process_id > 0 => "process_id",
+        "user_id" | "dst_ip" | "dst_port" => saved,
+        "process_path" | "process_args" | "process_id" if c.process_id > 0 && !args.is_empty() => saved,
+        _ if !path.is_empty() => "process_path",
+        _ => "dst_port",
+    };
+    if target_operator(key, c).is_some_and(|o| !o.data.is_empty()) {
+        key.into()
+    } else {
+        "dst_port".into()
     }
 }
 
@@ -607,7 +617,9 @@ pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
 /// python-slugify with default arguments (ASCII transliteration,
 /// lowercase, non alphanumerics collapsed into single dashes).
 pub fn slugify(s: &str) -> String {
-    let ascii = deunicode::deunicode(&s.replace('\'', ""));
+    // Quotes become separators before the transliteration; the quotes it
+    // produces (e.g. from a typographic apostrophe) are dropped.
+    let ascii = deunicode::deunicode(&s.replace('\'', "-")).replace('\'', "");
     let mut out = String::new();
     let mut dash = false;
     let bytes: Vec<char> = ascii.chars().collect();
@@ -667,9 +679,34 @@ fn list_data(ops: &[pb::Operator]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+/// `a` with the main target resolved and the extra conditions that would
+/// add nothing left out: a condition repeating the main target, the port
+/// of a port-less connection (ICMP...), an unknown checksum. An unknown
+/// target falls back to the executable, a target with nothing to match to
+/// the port. The window's preview, its answer and the answer applied on
+/// timeout (raw settings defaults) thus give the same rule.
+pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
+    let mut n = a.clone();
+    if target_operator(&n.target, c).is_none() {
+        n.target = "process_path".into();
+    }
+    if target_operator(&n.target, c).is_none_or(|o| o.data.is_empty()) {
+        n.target = "dst_port".into();
+    }
+    n.check_dst_ip &= n.target != "dst_ip" && n.dst_ip_target != n.target;
+    n.check_dst_port &= n.target != "dst_port" && c.dst_port != 0;
+    n.check_uid &= n.target != "user_id";
+    n.check_sum &= c
+        .process_checksums
+        .get("process.hash.md5")
+        .is_some_and(|s| !s.is_empty());
+    n
+}
+
 /// Builds the rule answering a prompt. `existing` are the node's rules,
 /// used to keep names unique.
 pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeMap<String, pb::Rule>) -> pb::Rule {
+    let a = &normalize(a, c);
     let action = if ACTIONS.contains(&a.action.as_str()) {
         a.action.clone()
     } else {
@@ -680,12 +717,8 @@ pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeM
     } else {
         "once".to_string()
     };
-    let main_key = if target_operator(&a.target, c).is_some() {
-        a.target.clone()
-    } else {
-        "process_path".to_string()
-    };
-    let main = target_operator(&main_key, c).expect("process_path always resolves");
+    let main_key = a.target.clone();
+    let main = target_operator(&main_key, c).expect("normalize resolves the target");
 
     let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum;
     let base = slugify(&format!(
@@ -978,6 +1011,57 @@ mod tests {
         assert_eq!(ip_targets(&conn())[0].key, "simple_host");
         assert_eq!(slugify("Allow 12h"), "allow-12h");
         assert_eq!(slugify("déjà vu, 1,000 /usr/bin/x"), "deja-vu-1000-usr-bin-x");
+        // python-slugify: ASCII quotes are separators, transliterated ones vanish
+        assert_eq!(slugify("/home/alice/Bob's Files/app"), "home-alice-bob-s-files-app");
+        assert_eq!(slugify("Bob\u{2019}s"), "bobs");
+        assert_eq!(slugify("it''s"), "it-s");
+    }
+
+    /// The rule applied on timeout (raw settings defaults) is the one the
+    /// window previews (it leaves out conditions that add nothing).
+    #[test]
+    fn defaults_are_normalized() {
+        let none = BTreeMap::new();
+        let mut p = crate::settings::PromptSettings {
+            default_action: "deny".into(),
+            default_duration: "12h".into(),
+            default_target: "user_id".into(),
+            advanced_uid: true,
+            advanced_dst_port: true,
+            ..Default::default()
+        };
+        // ICMP: no port condition; the uid repeats the target: no list
+        let mut c = conn();
+        c.protocol = "icmp".into();
+        c.dst_port = 0;
+        let r = build(&c, &default_answer(&p, &c), &none);
+        assert_eq!(r.name, "deny-12h-simple-1000");
+        assert_eq!(data(&r), ("simple".into(), "user.id".into(), "1000".into()));
+        // the destination condition repeats a dst_ip target
+        p.default_target = "dst_ip".into();
+        p.advanced_dst_port = false;
+        p.advanced_uid = false;
+        p.advanced_dst_ip = true;
+        c.dst_host.clear();
+        let a = default_answer(&p, &c);
+        assert_eq!((a.target.as_str(), a.dst_ip_target.as_str()), ("dst_ip", "dst_ip"));
+        assert_eq!(build(&c, &a, &none).name, "deny-12h-simple-142-250-184-4");
+        // no checksum known: no checksum condition
+        let mut a = ans("allow", "once", "process_path");
+        a.check_sum = true;
+        assert_eq!(build(&conn(), &a, &none).name, "allow-once-simple-usr-bin-curl");
+        // a known process without path: never `process.path is ""`
+        let mut c = conn();
+        c.process_path.clear();
+        c.process_args.clear();
+        assert_eq!(default_target("process_path", &c), "dst_port");
+        let r = build(&c, &ans("deny", "12h", "process_path"), &none);
+        assert_eq!(data(&r), ("simple".into(), "dest.port".into(), "443".into()));
+        // pid 0 (unidentified process): no "from this PID"
+        c.process_id = 0;
+        assert!(targets(&c).iter().all(|t| t.key != "process_id"));
+        assert_eq!(default_target("process_id", &c), "dst_port");
+        assert!(targets(&conn()).iter().any(|t| t.key == "process_id"));
     }
 
     #[test]
