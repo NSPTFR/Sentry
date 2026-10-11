@@ -311,35 +311,44 @@ Kirigami.Dialog {
         const errors = []
         const reconnecting = []
         const generation = dialog.generation
-        const name = dialog.nodeName || dialog.node
-        /// The form still shows this configuration (else, its errors go to
-        /// a passive notification).
+        const node = dialog.node
+        const name = dialog.nodeName || node
+        // the window outlives the dialog: every outcome reaches the user,
+        // even once the dialog is closed or destroyed (its page replaced)
+        const win = applicationWindow()
+        /// The form still shows this configuration.
         const current = () => generation === dialog.generation
         const done = () => {
-            if (--pending > 0 || !life.alive) {
+            if (--pending > 0) {
                 return
             }
+            const alive = life.alive
+            // errors are shown inline only on the form that was applied
+            const shown = alive && current() && dialog.opened
             if (errors.length === 0) {
-                dialog.saved()
+                if (alive) {
+                    dialog.saved()
+                }
                 if (reconnecting.length > 0) {
-                    applicationWindow().showPassiveNotification(reconnecting.length > 1
+                    win.showPassiveNotification(reconnecting.length > 1
                         ? qsTr("%n node(s) are reconnecting with the new server settings", "", reconnecting.length)
                         : qsTr("%1 is reconnecting with the new server settings").arg(reconnecting[0]))
                 } else {
-                    applicationWindow().showPassiveNotification(targets.length > 1
+                    win.showPassiveNotification(targets.length > 1
                         ? qsTr("Configuration applied to %n node(s)", "", targets.length)
                         : qsTr("Configuration applied to %1").arg(name))
                 }
+            } else if (!shown) {
+                win.showPassiveNotification(qsTr("The configuration could not be applied:\n%1").arg(errors.join("\n")), "long")
             }
-            if (!current()) {
-                if (errors.length > 0) {
-                    applicationWindow().showPassiveNotification(qsTr("The configuration could not be applied:\n%1").arg(errors.join("\n")), "long")
-                }
+            if (!alive || !current()) {
                 return
             }
             dialog.busy = false
             if (errors.length > 0) {
-                dialog.errorText = errors.join("\n")
+                if (shown) {
+                    dialog.errorText = errors.join("\n")
+                }
                 return
             }
             dialog.close()
@@ -353,7 +362,7 @@ Kirigami.Dialog {
             Api.request("node.setConfig", { node: addr, config: configs[i].config }, (ok, result) => {
                 const text = String(result)
                 if (!ok && reconnects && /disconnected before replying|timeout waiting/.test(text)) {
-                    reconnecting.push(addr === dialog.node ? (dialog.nodeName || addr) : addr)
+                    reconnecting.push(addr === node ? name : addr)
                 } else if (!ok) {
                     errors.push(text)
                 }
