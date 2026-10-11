@@ -733,6 +733,16 @@ impl Core {
                 };
                 Ok(self.notify_nodes(vec![addr], ntf))
             }
+            "rules.validate" => {
+                // {rule}: checks a rule like rules.save does (RE2 regexps,
+                // networks, ranges) without sending it, for inline form errors.
+                let res = rulebuilder::rule_from_json(args.get("rule").ok_or("missing argument \"rule\"")?)
+                    .and_then(|r| rulebuilder::validate(&r));
+                Ok(match res {
+                    Ok(()) => json!({"valid": true}),
+                    Err(e) => json!({"valid": false, "error": e}),
+                })
+            }
             "rules.get" => {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
                 let r = n.rules.get(arg_str(&args, "name")?).ok_or("unknown rule")?;
