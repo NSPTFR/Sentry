@@ -2,7 +2,9 @@
 // "org.kde.desktop" Qt Quick Controls style), style selection and engine.
 #include <QApplication>
 #include <QByteArray>
+#include <QDir>
 #include <QIcon>
+#include <QStandardPaths>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -51,6 +53,21 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     QApplication::setApplicationDisplayName(QStringLiteral("Sentry"));
     QApplication::setOrganizationName(QStringLiteral("Sentry"));
     QApplication::setDesktopFileName(QStringLiteral("io.github.nsptfr.sentry-ui"));
+    // Breeze icons outside Plasma too (when the platform has no theme or
+    // its theme lacks an icon). Without a platform theme Qt only searches
+    // ":/icons": add the XDG icon directories.
+    QStringList iconPaths = QIcon::themeSearchPaths();
+    if (iconPaths.size() <= 1) {
+        for (const QString &dir : QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation)) {
+            iconPaths << dir + QStringLiteral("/icons");
+        }
+        iconPaths << QDir::homePath() + QStringLiteral("/.icons");
+        QIcon::setThemeSearchPaths(iconPaths);
+    }
+    if (QIcon::themeName().isEmpty() || QIcon::themeName() == QLatin1String("hicolor")) {
+        QIcon::setThemeName(QStringLiteral("breeze"));
+    }
+    QIcon::setFallbackThemeName(QStringLiteral("breeze"));
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("security-high")));
     QApplication::setQuitOnLastWindowClosed(false);
 

@@ -35,6 +35,15 @@ if [[ ! -d "$PREFIX/lib/qt6/qml/org/kde/kirigami" ]]; then
     cmake --install "$WORK/kirigami/build"
 fi
 
+# Breeze icons (Plasma provides them; elsewhere the app falls back to them).
+if [[ ! -f "$PREFIX/share/icons/breeze/index.theme" ]]; then
+    git clone -q --depth 1 --branch "$KIRIGAMI_TAG" https://github.com/KDE/breeze-icons "$WORK/breeze-icons"
+    cmake -S "$WORK/breeze-icons" -B "$WORK/breeze-icons/build" -G Ninja -DCMAKE_PREFIX_PATH="$PREFIX" \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DBUILD_TESTING=OFF -DWITH_ICON_GENERATION=OFF -DWITH_ICONS_LIBRARY=OFF
+    cmake --build "$WORK/breeze-icons/build"
+    cmake --install "$WORK/breeze-icons/build"
+fi
+
 cat > "$PREFIX/env.sh" <<ENV
 export QMAKE=$PREFIX/bin/qmake6
 export PATH=$PREFIX/bin:\$PATH
@@ -45,5 +54,6 @@ export LD_LIBRARY_PATH=$PREFIX/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
 export QML_IMPORT_PATH=$PREFIX/lib/qt6/qml
 export QT_PLUGIN_PATH=$PREFIX/lib/qt6/plugins
 export LC_ALL=C.UTF-8
+export XDG_DATA_DIRS=$PREFIX/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
 ENV
-echo "Qt $("$PREFIX/bin/qmake6" -query QT_VERSION 2>/dev/null) + Kirigami $KIRIGAMI_TAG ready. Run: source $PREFIX/env.sh"
+echo "Qt $("$PREFIX/bin/qmake6" -query QT_VERSION 2>/dev/null) + Kirigami/Breeze $KIRIGAMI_TAG ready. Run: source $PREFIX/env.sh"
