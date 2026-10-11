@@ -480,6 +480,55 @@ Kirigami.ApplicationWindow {
         ]
     }
 
+    /// Questions answered automatically: one passive notification at a
+    /// time (as long as one shows), the next ones summed up after it. A
+    /// burst would pile up notifications, and Kirigami fails on a 4th one
+    /// while the oldest is not in its list yet (or scrolled out of it).
+    property int _missedPrompts: 0
+
+    /// Texts of the errors and warnings shown, and when (ms).
+    property var _recentNotes: ({})
+
+    /// A "long" passive notification, unless the same text shows already:
+    /// a burst of identical errors shows once.
+    function notifyOnce(text, timeout) {
+        const now = Date.now()
+        const recent = {}
+        for (const k in root._recentNotes) {
+            if (now - root._recentNotes[k] < 12000) {
+                recent[k] = root._recentNotes[k]
+            }
+        }
+        const again = recent[text] !== undefined
+        recent[text] = again ? recent[text] : now
+        root._recentNotes = recent
+        if (!again) {
+            root.showPassiveNotification(text, timeout)
+        }
+    }
+
+    function notifyMissedPrompt(text) {
+        if (missedPromptTimer.running) {
+            root._missedPrompts++
+            return
+        }
+        root.showPassiveNotification(text)
+        missedPromptTimer.start()
+    }
+
+    Timer {
+        id: missedPromptTimer
+        // Kirigami's default passive notification timeout
+        interval: 7000
+        onTriggered: {
+            if (root._missedPrompts > 0) {
+                root.showPassiveNotification(qsTr("%n more question(s) answered automatically", "", root._missedPrompts))
+                root._missedPrompts = 0
+                missedPromptTimer.start()
+            }
+        }
+    }
+
     Connections {
         target: Api
         function onEvent(topic, payload) {
@@ -491,11 +540,11 @@ Kirigami.ApplicationWindow {
                 // Like the desktop notification, unless turned off; only
                 // while the window is shown (the tray signals it otherwise).
                 if (root.visible && root.settings.ui && root.settings.ui.notifyMissedPrompts) {
-                    root.showPassiveNotification(root.plainText(payload.title + ": " + payload.body.split("\n")[0]))
+                    root.notifyMissedPrompt(root.plainText(payload.title + ": " + payload.body.split("\n")[0]))
                 }
                 break
             case "warning":
-                root.showPassiveNotification(root.plainText(payload.body), "long")
+                root.notifyOnce(root.plainText(payload.body), "long")
                 break
             case "server-error":
                 // Api.status is refreshed by the "status" event sent before.
@@ -526,7 +575,7 @@ Kirigami.ApplicationWindow {
             }
         }
         function onFailed(message) {
-            root.showPassiveNotification(root.plainText(message), "long")
+            root.notifyOnce(root.plainText(message), "long")
         }
     }
 

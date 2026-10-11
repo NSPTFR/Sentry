@@ -34,8 +34,8 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 `Api.failed(message)`. Commands that talk to daemons complete later:
 `Api.request(method, args, (ok, resultOrError) => ..., owner)` works for both
 kinds. A failure is also reported by `Api.failed` (Main shows it as a passive
-notification) unless the callback returns `true` because it shows the error
-itself. With `owner` (the page or dialog the callback works on) the
+notification, once while the same text shows) unless the callback returns
+`true` because it shows the error itself. With `owner` (the page or dialog the callback works on) the
 callback is not called once the owner is destroyed (replies can take up to
 10 s); a callback that throws is logged and doesn't stop event delivery.
 `app.*` commands are the GUI bridge's (`src/bridge/backend.rs`), the others
@@ -256,4 +256,4 @@ a size limit: daemons can send many (kernel events, task errors).
 - Use `qsTr()` for every user-visible string. Counts go through `%n`: `qsTr("%n rule(s)", "", n)` reads "1 rule" / "2 rules" (cpp/app.cpp installs an English plural translator for `(s)`; a catalogue for the user's language would take precedence). Format other numbers with `Number(n).toLocaleString(Qt.locale(), "f", decimals)`.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors. Secondary text (hints, times, details) is `textColor` with `opacity: 0.7` (0.9 on selected rows), not `disabledTextColor`, which is for disabled controls and unreadable on a selection.
 - Lists that refresh live while the user works in them (e.g. AlertsPage) merge the new rows by key (insert, remove, update in place) instead of rewriting rows by index, and keep the current row and the Shift-selection anchor by key, so that new rows don't move the focus or the content under the reader.
-- Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results.
+- Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results (never several at once: Kirigami fails on a 4th one that arrives before the first is laid out; Main shows identical errors and warnings once, and sums up missed questions).
