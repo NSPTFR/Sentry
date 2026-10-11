@@ -886,6 +886,17 @@ impl Core {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
                 Ok(n.firewall.as_ref().map(firewall::to_json).unwrap_or(Value::Null))
             }
+            // Suggestions of the firewall rule editor: this host's services,
+            // and its interfaces when the node runs here.
+            "firewall.services" => Ok(json!(firewall::services())),
+            "firewall.interfaces" => {
+                let node = arg_str(&args, "node")?;
+                Ok(json!(if firewall::is_local_node(node) {
+                    firewall::interfaces()
+                } else {
+                    Vec::new()
+                }))
+            }
             "task.start" => {
                 let addr = arg_str(&args, "node")?.to_string();
                 let name = arg_str(&args, "name")?.to_string();

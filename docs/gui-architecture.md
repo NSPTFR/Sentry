@@ -72,6 +72,8 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `firewall.get` | `{node}` | the node's system firewall as JSON (system-fw.json keys) or `null` |
 | `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration |
 | `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling) |
+| `firewall.services` | | `[{name, port, proto, text}]`: the services of this host's `/etc/services` (or `/usr/etc/services`), read once, as upstream's rule editor offers them (`text` like `ssh/22 (tcp)`), plus `wireguard/51820 (udp)`; `[]` when neither file can be read |
+| `firewall.interfaces` | `{node}` | the names of this host's network interfaces when the node's daemon runs here (a unix socket, or one of this host's addresses), else `[]` (suggestions for `iifname`/`oifname`) |
 | `task.start` | `{node, name, data}` | `{task}`; results arrive as `task` events |
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
 | `events.clear` / `alerts.clear` | | |
@@ -107,7 +109,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `alerts` | `text, type, limit` | `id, time, node, type, action, priority, what, body` (newest first; `text` matches the body or the node, `type` is 0 error, 1 warning, 2 information) |
 | `nodes` | | `addr, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
 | `rules` | `node, text` | rule fields + `node, summary` |
-| `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` |
+| `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` (`expressions` is nft-like text with the operators, e.g. `iifname != lo tcp dport != 22`) |
 
 The `column` param filters events on one column (e.g. `{column: "dst_host", value: "kde.org"}`); allowed columns are `node, action, rule, protocol, src_ip, dst_ip, dst_host, process, process_args, uid, dst_port`.
 

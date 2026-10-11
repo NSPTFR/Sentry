@@ -1390,3 +1390,65 @@ async fn address_presets() {
         assert!(p.starts_with("unix:///") && p.ends_with("/opensnitch/osui.sock"), "{p}");
     }
 }
+
+/// The firewall rows keep the operator of every statement (interfaces
+/// included), and the rule editor gets this host's services, and its
+/// interfaces for a node running here only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn firewall_rows_and_editor_suggestions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("fw.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut fw: Value = serde_json::from_str(include_str!("../../../data/system-fw.json")).unwrap();
+    for g in fw["SystemRules"].as_array_mut().unwrap() {
+        for c in g["Chains"].as_array_mut().into_iter().flatten() {
+            if c["Name"] == "filter_input" {
+                c["Rules"] = json!([
+                    {"UUID": "not-lo", "Enabled": true, "Target": "accept", "Expressions": [
+                        {"Statement": {"Op": "!=", "Name": "iifname", "Values": [{"Key": "lo", "Value": ""}]}}]},
+                    {"UUID": "not-ssh", "Enabled": true, "Target": "drop", "Expressions": [
+                        {"Statement": {"Op": "!=", "Name": "tcp", "Values": [{"Key": "dport", "Value": "22"}]}}]}
+                ]);
+            }
+        }
+    }
+    let mut client = connect(sock).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "testhost".into(),
+            config: "{}".into(),
+            system_firewall: Some(sentry_ui_core::firewall::from_json(&fw).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rows = core.query("firewall", &json!({"node": "unix:/local"})).unwrap();
+    let text = |uuid: &str| rows.iter().find(|r| r["uuid"] == uuid).unwrap()["expressions"].clone();
+    assert_eq!(text("not-lo"), "iifname != lo");
+    assert_eq!(text("not-ssh"), "tcp dport != 22");
+
+    let services = core.call("firewall.services", Value::Null).unwrap();
+    let services = services.as_array().unwrap();
+    // WireGuard is not in /etc/services
+    assert!(
+        services.iter().any(|s| s["text"] == "wireguard/51820 (udp)"),
+        "{services:?}"
+    );
+    if std::path::Path::new("/etc/services").exists() {
+        assert!(
+            services.iter().any(|s| s["name"] == "ssh" && s["port"] == 22),
+            "{services:?}"
+        );
+    }
+    let ifaces = |node: &str| core.call("firewall.interfaces", json!({"node": node})).unwrap();
+    if std::path::Path::new("/sys/class/net/lo").exists() {
+        assert!(ifaces("unix:/local").as_array().unwrap().iter().any(|i| i == "lo"));
+        assert!(ifaces("ipv4:127.0.0.1").as_array().unwrap().iter().any(|i| i == "lo"));
+    }
+    assert_eq!(ifaces("ipv4:192.0.2.1"), json!([]));
+    assert!(core.call("firewall.interfaces", Value::Null).is_err());
+    core.stop();
+}
