@@ -64,7 +64,7 @@ thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`
 | `prompt.answer` | answer | the rule sent to the daemon; when the daemon stopped waiting, an error and a `warning` event |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config (keys kept in their order). A node's `config` and `logLevel` change once its daemon accepted it |
-| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). A node's `interception` changes once its daemon applied it; the remembered state (`ui.interceptionEnabled`, with `ui.persistInterception`) too, but only for a pause of every online node (`all:true`, or every online node listed), like upstream |
+| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). A node's `interception` changes once its daemon applied it. For a change of every online node (`all:true`, or every online node listed), the remembered state (`ui.interceptionEnabled`, with `ui.persistInterception`; a `settings` event follows) follows the nodes': paused once every online node is (never if one refused), resumed as soon as one daemon resumed. A single node's switch is not remembered, like upstream |
 | `node.forget` | `{node}` | removes an offline node from the list, with its rules (stored events are kept); an error for a connected node. It comes back when it connects again |
 | `rules.get` | `{node, name}` | rule |
 | `rules.exists` | `{node, name}` | `true` if the node has that rule (exact name; no error for an unknown node) |

@@ -931,8 +931,10 @@ impl Core {
                     .collect();
                 let global = args.get("all").and_then(Value::as_bool).unwrap_or(false)
                     || (!online.is_empty() && online.iter().all(|a| nodes.contains(a)));
-                // The nodes show the new state, and a global pause is
-                // remembered, once a daemon applied it.
+                // The nodes show the new state once their daemon applied
+                // it. The remembered state follows the nodes': a pause once
+                // every online node is paused (never if one refused), a
+                // resume as soon as one daemon applied it.
                 let n = self.nodes.clone();
                 let bus = self.bus.clone();
                 let settings = self.settings.clone();
@@ -944,16 +946,21 @@ impl Core {
                 Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
                     n.update(addr, |node| node.firewall_running = enable);
                     if global {
+                        let list = n.list();
+                        let mut online = list.iter().filter(|x| x.online).peekable();
+                        let all_paused = online.peek().is_some() && online.all(|x| !x.firewall_running);
                         let mut s = settings.write();
-                        if s.ui.persist_interception && s.ui.interception_enabled != enable {
-                            s.ui.interception_enabled = enable;
-                            if let Err(e) = s.save(&path) {
-                                bus.publish(
+                        if s.ui.persist_interception && s.ui.interception_enabled == all_paused {
+                            s.ui.interception_enabled = !all_paused;
+                            match s.save(&path) {
+                                // pages showing the settings stay current
+                                Ok(()) => bus.publish(bus::TOPIC_SETTINGS, Value::Null),
+                                Err(e) => bus.publish(
                                     "warning",
                                     json!({"title": "Settings not saved", "body": format!(
                                         "The interception state could not be saved to {}: {e}",
                                         path.display())}),
-                                );
+                                ),
                             }
                         }
                     }

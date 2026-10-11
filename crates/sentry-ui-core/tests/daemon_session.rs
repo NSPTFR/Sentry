@@ -2321,3 +2321,83 @@ async fn duplicate_copies_what_it_can() {
     assert_eq!(job_result(&mut bus, t).await["result"]["name"], "a-duplicated-1");
     core.stop();
 }
+
+/// The notifications a fake in-process node receives.
+type NodeRx = mpsc::Receiver<Result<pb::Notification, tonic::Status>>;
+
+/// Sends node.interception to every node; each node answers with its code
+/// (they are asked one after the other). Returns the job result.
+async fn interception_all(
+    core: &Arc<Core>,
+    enable: bool,
+    nodes: &mut [(&str, NodeRx)],
+    codes: [pb::NotificationReplyCode; 2],
+) -> Value {
+    let mut rx = core.bus.subscribe();
+    let token = core
+        .call("node.interception", json!({"all": true, "enable": enable}))
+        .unwrap()["pending"]
+        .as_u64()
+        .unwrap();
+    for ((addr, s), code) in nodes.iter_mut().zip(codes) {
+        let ntf = tokio::time::timeout(Duration::from_secs(5), s.recv())
+            .await
+            .expect("notification")
+            .unwrap()
+            .unwrap();
+        core.nodes.on_reply(
+            addr,
+            pb::NotificationReply {
+                id: ntf.id,
+                code: code as i32,
+                data: "refused".into(),
+            },
+        );
+    }
+    job_result(&mut rx, token).await
+}
+
+/// A pause of every node is remembered only once every online node is
+/// paused: not when one of them refuses. A resume is remembered as soon as
+/// one node applied it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_remembered_only_when_every_node_paused() {
+    use pb::NotificationReplyCode::{Error, Ok as Accepted};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.json");
+    let mut settings = Settings::default();
+    settings.ui.persist_interception = true;
+    let core: Arc<Core> = Core::new(settings, path.clone(), tokio::runtime::Handle::current()).unwrap();
+    let mut nodes = Vec::new();
+    for addr in ["ipv4:192.0.2.1", "ipv4:192.0.2.2"] {
+        core.nodes.subscribe(
+            addr,
+            &pb::ClientConfig {
+                name: addr.into(),
+                config: "{}".into(),
+                is_firewall_running: true,
+                ..Default::default()
+            },
+        );
+        let (tx, rx) = mpsc::channel(4);
+        core.nodes.set_notifier(addr, Some(tx));
+        nodes.push((addr, rx));
+    }
+    let remembered = || core.call("settings.get", json!({})).unwrap()["ui"]["interceptionEnabled"].clone();
+
+    // the first node pauses, the second refuses: not remembered
+    let res = interception_all(&core, false, &mut nodes, [Accepted, Error]).await;
+    assert_eq!(res["ok"], false);
+    assert_eq!(remembered(), true);
+    // both pause: remembered
+    let res = interception_all(&core, false, &mut nodes, [Accepted, Accepted]).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(remembered(), false);
+    assert!(!Settings::load(&path).unwrap().ui.interception_enabled);
+    // one node resumes, the other refuses: a node intercepts again, so no
+    // pause is remembered
+    let res = interception_all(&core, true, &mut nodes, [Accepted, Error]).await;
+    assert_eq!(res["ok"], false);
+    assert_eq!(remembered(), true);
+    assert!(Settings::load(&path).unwrap().ui.interception_enabled);
+}
