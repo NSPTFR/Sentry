@@ -273,6 +273,8 @@ async fn main() -> anyhow::Result<()> {
             }
         });
         let mut i = 0usize;
+        // the daemon's own counters of every connection
+        let mut counters = pb::Statistics::default();
         loop {
             i += 1;
             let now = chrono::Utc::now();
@@ -296,8 +298,30 @@ async fn main() -> anyhow::Result<()> {
                         connection: Some(c),
                     }
                 })
-                .collect();
+                .collect::<Vec<pb::Event>>();
+            for e in &events {
+                let c = e.connection.as_ref().expect("a connection");
+                // a few more connections than events: rule misses
+                for (map, key) in [
+                    (&mut counters.by_host, c.dst_host.clone()),
+                    (&mut counters.by_executable, c.process_path.clone()),
+                    (&mut counters.by_address, c.dst_ip.clone()),
+                    (&mut counters.by_port, c.dst_port.to_string()),
+                    (&mut counters.by_uid, c.user_id.to_string()),
+                    (&mut counters.by_proto, c.protocol.clone()),
+                ] {
+                    if !key.is_empty() {
+                        *map.entry(key).or_default() += 2;
+                    }
+                }
+            }
             let stats = pb::Statistics {
+                by_host: counters.by_host.clone(),
+                by_executable: counters.by_executable.clone(),
+                by_address: counters.by_address.clone(),
+                by_port: counters.by_port.clone(),
+                by_uid: counters.by_uid.clone(),
+                by_proto: counters.by_proto.clone(),
                 daemon_version: env!("CARGO_PKG_VERSION").into(),
                 rules: rules.len() as u64,
                 uptime: i as u64,

@@ -53,6 +53,10 @@ pub struct Core {
     /// The database file in use ("" in memory) and why the configured one
     /// could not be opened.
     db_state: RwLock<(String, String)>,
+    /// Network names of the addresses (optional database).
+    asn: crate::asn::Lookup,
+    /// What the pages remember (`state.get` / `state.set`).
+    ui_state: crate::uistate::UiState,
 }
 
 type CallResult = Result<Value, String>;
@@ -116,6 +120,8 @@ impl Core {
         let settings = Arc::new(RwLock::new(settings));
         let bus = Bus::new();
         let nodes = Nodes::new(bus.clone());
+        let asn = crate::asn::Lookup::new(crate::asn::default_dirs(settings_path.parent()));
+        let ui_state = crate::uistate::UiState::new(&settings_path);
         Ok(Arc::new_cyclic(|me| Core {
             me: me.clone(),
             prompts: Prompts::new(settings.clone(), bus.clone(), nodes.clone()),
@@ -132,6 +138,8 @@ impl Core {
             version_warned: Default::default(),
             address_override: RwLock::new(None),
             db_state: RwLock::new(db_state),
+            asn,
+            ui_state,
         }))
     }
 
@@ -319,7 +327,7 @@ impl Core {
     }
 
     pub(crate) fn on_subscribe(&self, addr: &str, cfg: pb::ClientConfig) -> pb::ClientConfig {
-        let new_remote = !addr.starts_with("unix") && self.nodes.get(addr).is_none_or(|n| !n.online);
+        let new_remote = !crate::nodes::is_local(addr) && self.nodes.get(addr).is_none_or(|n| !n.online);
         self.nodes.subscribe(addr, &cfg);
         if new_remote {
             self.bus
@@ -386,7 +394,7 @@ impl Core {
         } else {
             text
         };
-        if !addr.starts_with("unix") {
+        if !crate::nodes::is_local(addr) {
             body = format!("node: {addr}\n\n{body}");
         }
         if a.action == pb::alert::Action::None as i32 {
@@ -416,42 +424,181 @@ impl Core {
     /// rules, firewall, prompts, or an aggregate (hosts, apps, addresses,
     /// ports, users, protocols, rules-hits).
     pub fn query(&self, source: &str, params: &Value) -> Result<Vec<Value>, String> {
-        let filter: Filter = serde_json::from_value(params.clone()).unwrap_or_default();
+        let mut filter: Filter = serde_json::from_value(params.clone()).unwrap_or_default();
         match source {
             "events" => self.db().events(&filter).map_err(err),
             "alerts" => self.db().alerts(&filter).map_err(err),
             "nodes" => Ok(self.nodes.list().iter().map(|n| n.to_json()).collect()),
-            "rules" => {
-                let text = filter.text.unwrap_or_default().to_lowercase();
-                let nodes = match &filter.node {
-                    Some(n) if !n.is_empty() => vec![n.clone()],
-                    _ => self.nodes.addrs(),
-                };
-                let mut out = Vec::new();
-                for addr in nodes {
-                    let Some(n) = self.nodes.get(&addr) else { continue };
-                    for r in n.rules.values() {
-                        let mut j = rulebuilder::rule_to_json(r);
-                        if !text.is_empty() && !j.to_string().to_lowercase().contains(&text) {
-                            continue;
-                        }
-                        j["node"] = json!(addr);
-                        j["summary"] = json!(rulebuilder::describe(r));
-                        out.push(j);
-                    }
-                }
-                Ok(out)
-            }
+            "rules" => self.rules_rows(&filter, params),
+            "counters" => self.counter_rows(&mut filter, params),
             "firewall" => {
                 let addr = filter.node.ok_or("missing node")?;
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
                 Ok(n.firewall.as_ref().map(firewall::rows).unwrap_or_default())
             }
             other if db::AGGREGATES.iter().any(|(n, _)| *n == other) => {
-                self.db().aggregate(other, &filter).map_err(err)
+                self.match_user_names(other, &mut filter);
+                let mut rows = self.db().aggregate(other, &filter).map_err(err)?;
+                if other == "addresses" {
+                    if let Some(asn) = self.asn_db() {
+                        for r in &mut rows {
+                            if let Some(name) = r["what"].as_str().and_then(|ip| asn.name(ip)) {
+                                r["asn"] = json!(name);
+                            }
+                        }
+                    }
+                }
+                Ok(rows)
             }
             other => Err(format!("unknown source {other}")),
         }
+    }
+
+    /// Rows of the "counters" source: the daemons' own counters of every
+    /// connection (`by_host`... of their statistics, summed over the nodes),
+    /// for the statistics view `view`: `[{what, hits}]`, most hit first.
+    fn counter_rows(&self, filter: &mut Filter, params: &Value) -> Result<Vec<Value>, String> {
+        type Counters = std::collections::HashMap<String, u64>;
+        let view = params.get("view").and_then(Value::as_str).unwrap_or("hosts");
+        let pick: fn(&pb::Statistics) -> &Counters = match view {
+            "hosts" => |s| &s.by_host,
+            "apps" => |s| &s.by_executable,
+            "addresses" => |s| &s.by_address,
+            "ports" => |s| &s.by_port,
+            "users" => |s| &s.by_uid,
+            "protocols" => |s| &s.by_proto,
+            other => return Err(format!("the daemons don't count {other}")),
+        };
+        self.match_user_names(view, filter);
+        let text = filter.text.as_deref().unwrap_or("").trim().to_lowercase();
+        let mut sums: std::collections::BTreeMap<String, u64> = Default::default();
+        for n in self.nodes.list() {
+            if filter.node.as_deref().is_some_and(|f| !f.is_empty() && f != n.addr) {
+                continue;
+            }
+            for (what, hits) in n.stats.as_ref().map(pick).into_iter().flatten() {
+                *sums.entry(what.clone()).or_default() += hits;
+            }
+        }
+        let mut rows: Vec<(String, u64)> = sums
+            .into_iter()
+            .filter(|(what, _)| {
+                text.is_empty()
+                    || what.to_lowercase().contains(&text)
+                    || what.parse().is_ok_and(|uid: u32| filter.uids.contains(&uid))
+            })
+            .collect();
+        // most hit first, then by name (the map's order)
+        rows.sort_by_key(|(_, hits)| std::cmp::Reverse(*hits));
+        rows.truncate(filter.limit.unwrap_or(500).clamp(1, 100_000) as usize);
+        let asn = if view == "addresses" { self.asn_db() } else { None };
+        Ok(rows
+            .into_iter()
+            .map(|(what, hits)| {
+                let mut r = json!({"what": what, "hits": hits});
+                if let Some(name) = asn.as_ref().and_then(|a| a.name(&what)) {
+                    r["asn"] = json!(name);
+                }
+                r
+            })
+            .collect())
+    }
+
+    /// Whether the uids of the events matching `f` are this host's: their
+    /// node (or every node) is local.
+    fn local_users(&self, f: &Filter) -> bool {
+        match f.node.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => crate::nodes::is_local(n),
+            None => {
+                let addrs = self.nodes.addrs();
+                !addrs.is_empty() && addrs.iter().all(|a| crate::nodes::is_local(a))
+            }
+        }
+    }
+
+    /// The users aggregate also matches user names, when they are known.
+    fn match_user_names(&self, source: &str, f: &mut Filter) {
+        let text = f.text.as_deref().unwrap_or("").trim().to_lowercase();
+        if source == "users" && !text.is_empty() && self.local_users(f) {
+            f.uids = crate::users::list()
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().contains(&text))
+                .map(|(_, uid)| uid)
+                .collect();
+        }
+    }
+
+    /// The network names database, once loaded (the first call starts
+    /// loading it; the views showing addresses refresh when it is ready).
+    fn asn_db(&self) -> Option<Arc<crate::asn::AsnDb>> {
+        let bus = self.bus.clone();
+        self.asn.get(move || bus.publish(bus::TOPIC_EVENTS, Value::Null))
+    }
+
+    /// Rows of the "rules" source: `{node, text, sort}` (see
+    /// docs/gui-architecture.md), node by node.
+    fn rules_rows(&self, filter: &Filter, params: &Value) -> Result<Vec<Value>, String> {
+        let text = filter.text.clone().unwrap_or_default().to_lowercase();
+        let sort = params.get("sort").and_then(Value::as_str).unwrap_or("name");
+        if !["name", "created", "action", "duration", "lastHit"].contains(&sort) {
+            return Err(format!("unknown sort \"{sort}\""));
+        }
+        let nodes = match &filter.node {
+            Some(n) if !n.is_empty() => vec![n.clone()],
+            _ => self.nodes.addrs(),
+        };
+        let mut out = Vec::new();
+        for addr in nodes {
+            let Some(n) = self.nodes.get(&addr) else { continue };
+            let addr_lc = addr.to_lowercase();
+            let mut rules: Vec<&pb::Rule> = n
+                .rules
+                .values()
+                .filter(|r| text.is_empty() || addr_lc.contains(&text) || rulebuilder::search_text(r).contains(&text))
+                .collect();
+            // name order (the BTreeMap's) is the daemons' evaluation order
+            let hits: std::collections::HashMap<String, (i64, i64)> = if sort == "lastHit" {
+                let f = Filter {
+                    node: Some(addr.clone()),
+                    limit: Some(100_000),
+                    ..Default::default()
+                };
+                self.db()
+                    .aggregate("rules-hits", &f)
+                    .map_err(err)?
+                    .into_iter()
+                    .map(|h| {
+                        let what = h["what"].as_str().unwrap_or("").to_string();
+                        (what, (h["hits"].as_i64().unwrap_or(0), h["last"].as_i64().unwrap_or(0)))
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            };
+            match sort {
+                "created" => rules.sort_by_key(|r| std::cmp::Reverse(r.created)),
+                "action" => rules.sort_by(|a, b| a.action.cmp(&b.action)),
+                "duration" => rules.sort_by_key(|r| rulebuilder::duration_rank(&r.duration)),
+                // most recently matched first, never matched last
+                "lastHit" => rules.sort_by(|a, b| {
+                    let last = |r: &pb::Rule| hits.get(&r.name).map_or(0, |h| h.1);
+                    last(b).cmp(&last(a))
+                }),
+                _ => {}
+            }
+            for r in rules {
+                let mut j = rulebuilder::rule_to_json(r);
+                j["node"] = json!(addr);
+                j["summary"] = json!(rulebuilder::describe(r));
+                if sort == "lastHit" {
+                    let (count, last) = hits.get(&r.name).copied().unwrap_or_default();
+                    j["hits"] = json!(count);
+                    j["lastHit"] = json!(last);
+                }
+                out.push(j);
+            }
+        }
+        Ok(out)
     }
 
     // ---- commands ----------------------------------------------------------
@@ -478,12 +625,12 @@ impl Core {
 
     /// Sends a notification to each node and collects their replies.
     fn notify_nodes(&self, nodes: Vec<String>, ntf: pb::Notification) -> Value {
-        self.notify_nodes_or(nodes, ntf, |_| {})
+        self.notify_nodes_with(nodes, ntf, |_| {})
     }
 
-    /// `notify_nodes`, calling `failed(addr)` for each node that didn't
-    /// apply the notification.
-    fn notify_nodes_or<F>(&self, nodes: Vec<String>, ntf: pb::Notification, failed: F) -> Value
+    /// [`Core::notify_nodes`], running `on_ok` for each node that accepted
+    /// the notification (e.g. to update what the core knows of it).
+    fn notify_nodes_with<F>(&self, nodes: Vec<String>, ntf: pb::Notification, on_ok: F) -> Value
     where
         F: Fn(&str) + Send + 'static,
     {
@@ -491,14 +638,12 @@ impl Core {
         self.spawn_job(async move {
             let mut errors = Vec::new();
             for addr in &nodes {
-                let error = match n.request(addr, ntf.clone(), REPLY_TIMEOUT).await {
-                    Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => Some(r.data),
-                    Ok(_) => None,
-                    Err(e) => Some(e.to_string()),
-                };
-                if let Some(e) = error {
-                    failed(addr);
-                    errors.push(format!("{addr}: {e}"));
+                match n.request(addr, ntf.clone(), REPLY_TIMEOUT).await {
+                    Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
+                        errors.push(format!("{addr}: {}", r.data))
+                    }
+                    Ok(_) => on_ok(addr),
+                    Err(e) => errors.push(format!("{addr}: {e}")),
                 }
             }
             if errors.is_empty() {
@@ -627,7 +772,8 @@ impl Core {
                 let ans: Answer = serde_json::from_value(args).map_err(err)?;
                 if method == "prompt.preview" {
                     let r = self.prompts.preview(id, &ans).ok_or("prompt not pending")?;
-                    return Ok(json!({"rule": rulebuilder::rule_to_json(&r), "summary": rulebuilder::describe(&r)}));
+                    let summary = crate::prompt::display_safe(&rulebuilder::describe(&r));
+                    return Ok(json!({"rule": rulebuilder::rule_to_json(&r), "summary": summary}));
                 }
                 let r = self.prompts.answer(id, &ans).map_err(err)?;
                 Ok(rulebuilder::rule_to_json(&r))
@@ -646,23 +792,9 @@ impl Core {
                 Ok(self.spawn_job(async move {
                     let mut errors = Vec::new();
                     for addr in &nodes {
-                        let ntf = pb::Notification {
-                            r#type: pb::Action::ChangeRule as i32,
-                            rules: vec![rule.clone()],
-                            ..Default::default()
-                        };
-                        match n.request(addr, ntf, REPLY_TIMEOUT).await {
-                            Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
-                                errors.push(format!("{addr}: {}", r.data));
-                                continue;
-                            }
-                            Ok(_) => n.update(addr, |node| {
-                                node.rules.insert(rule.name.clone(), rule.clone());
-                            }),
-                            Err(e) => {
-                                errors.push(format!("{addr}: {e}"));
-                                continue;
-                            }
+                        if let Err(e) = n.change_rule(addr, &rule).await {
+                            errors.push(format!("{addr}: {e}"));
+                            continue;
                         }
                         // Renamed: remove the old rule once the new one exists.
                         if !old_name.is_empty() && old_name != rule.name {
@@ -728,6 +860,9 @@ impl Core {
                     if r.code == pb::NotificationReplyCode::Error as i32 {
                         return Err(r.data);
                     }
+                    if action != pb::Action::DeleteRule {
+                        n.schedule_expiry(&addr, &rule);
+                    }
                     n.update(&addr, |node| {
                         if action == pb::Action::DeleteRule {
                             node.rules.remove(&name);
@@ -747,22 +882,26 @@ impl Core {
                     None => cfg.clone(),
                 };
                 let data = pretty4(&parsed);
-                for addr in &nodes {
-                    let parsed: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-                    let raw = data.clone();
-                    self.nodes.update(addr, |n| {
-                        n.config = parsed;
-                        n.config_raw = raw;
+                let ntf = pb::Notification {
+                    r#type: pb::Action::ChangeConfig as i32,
+                    data: data.clone(),
+                    ..Default::default()
+                };
+                // The node's configuration changes once its daemon accepted
+                // it: a refused one is not shown (or edited) as the node's.
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
+                    n.update(addr, |node| {
+                        node.config = parsed.clone();
+                        node.config_raw = data.clone();
+                        // the daemons apply the new level at once
+                        if let Some(level) = parsed.get("LogLevel").and_then(Value::as_u64) {
+                            node.log_level = level as u32;
+                        }
                     });
-                }
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: pb::Action::ChangeConfig as i32,
-                        data,
-                        ..Default::default()
-                    },
-                ))
+                    bus.publish(bus::TOPIC_NODES, Value::Null);
+                }))
             }
             "node.interception" => {
                 let nodes = self.target_nodes(&args)?;
@@ -775,9 +914,6 @@ impl Core {
                 } else {
                     pb::Action::DisableInterception
                 };
-                for a in &nodes {
-                    self.nodes.update(a, |n| n.firewall_running = enable);
-                }
                 // Like upstream, only a pause of every node is remembered
                 // (tray, Events page), not a single node's switch.
                 let online: Vec<String> = self
@@ -789,34 +925,41 @@ impl Core {
                     .collect();
                 let global = args.get("all").and_then(Value::as_bool).unwrap_or(false)
                     || (!online.is_empty() && online.iter().all(|a| nodes.contains(a)));
-                if global {
-                    let mut s = self.settings.write();
-                    if s.ui.persist_interception && s.ui.interception_enabled != enable {
-                        s.ui.interception_enabled = enable;
-                        if let Err(e) = s.save(&self.settings_path) {
-                            self.bus.publish(
-                                "warning",
-                                json!({"title": "Settings not saved", "body": format!(
-                                    "The interception state could not be saved to {}: {e}",
-                                    self.settings_path.display())}),
-                            );
+                // The nodes show the new state, and a global pause is
+                // remembered, once a daemon applied it.
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                let settings = self.settings.clone();
+                let path = self.settings_path.clone();
+                let ntf = pb::Notification {
+                    r#type: action as i32,
+                    ..Default::default()
+                };
+                Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
+                    n.update(addr, |node| node.firewall_running = enable);
+                    if global {
+                        let mut s = settings.write();
+                        if s.ui.persist_interception && s.ui.interception_enabled != enable {
+                            s.ui.interception_enabled = enable;
+                            if let Err(e) = s.save(&path) {
+                                bus.publish(
+                                    "warning",
+                                    json!({"title": "Settings not saved", "body": format!(
+                                        "The interception state could not be saved to {}: {e}",
+                                        path.display())}),
+                                );
+                            }
                         }
                     }
-                }
-                self.bus.publish(bus::TOPIC_NODES, Value::Null);
-                let (n, b) = (self.nodes.clone(), self.bus.clone());
-                Ok(self.notify_nodes_or(
-                    nodes,
-                    pb::Notification {
-                        r#type: action as i32,
-                        ..Default::default()
-                    },
-                    // The daemon kept its state (e.g. the tray's switch).
-                    move |addr| {
-                        n.update(addr, |node| node.firewall_running = !enable);
-                        b.publish(bus::TOPIC_NODES, Value::Null);
-                    },
-                ))
+                    bus.publish(bus::TOPIC_NODES, Value::Null);
+                }))
+            }
+            "node.forget" => {
+                // {node}: removes an offline node from the list
+                let addr = arg_str(&args, "node")?;
+                self.nodes.forget(addr)?;
+                self.seen_events.lock().remove(addr);
+                Ok(Value::Null)
             }
             "firewall.setEnabled" => {
                 // Daemons don't handle ENABLE/DISABLE_FIREWALL: like upstream,
@@ -950,20 +1093,70 @@ impl Core {
                 let r = n.rules.get(arg_str(&args, "name")?).ok_or("unknown rule")?;
                 Ok(rulebuilder::rule_to_json(r))
             }
+            "rules.exists" => {
+                // {node, name}: whether the node has that rule (no error).
+                let name = arg_str(&args, "name")?;
+                Ok(json!(self
+                    .nodes
+                    .get(arg_str(&args, "node")?)
+                    .is_some_and(|n| n.rules.contains_key(name))))
+            }
             "rules.duplicate" => {
+                // {node, names: [] | name}: copies named <base>-duplicated-N,
+                // unique among the node's rules and the copies being sent.
                 let addr = arg_str(&args, "node")?.to_string();
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
-                let name = arg_str(&args, "name")?;
-                let mut r = n.rules.get(name).cloned().ok_or("unknown rule")?;
-                let base = name.split("-duplicated-").next().unwrap_or(name);
-                r.name = (0..100)
-                    .map(|i| format!("{base}-duplicated-{i}"))
-                    .find(|c| !n.rules.contains_key(c))
-                    .ok_or("too many duplicates")?;
-                self.call(
-                    "rules.save",
-                    json!({"node": addr, "rule": rulebuilder::rule_to_json(&r)}),
-                )
+                let names: Vec<String> = match args.get("names") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(err)?,
+                    None => vec![arg_str(&args, "name")?.to_string()],
+                };
+                let mut copies = Vec::new();
+                for name in &names {
+                    let r = n
+                        .rules
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown rule {name}"))?;
+                    rulebuilder::validate(&r).map_err(|e| format!("{name}: {e}"))?;
+                    copies.push(r);
+                }
+                if copies.is_empty() {
+                    return Err("missing argument \"names\"".into());
+                }
+                let mut taken = Vec::new();
+                for r in &mut copies {
+                    let base = r.name.split("-duplicated-").next().unwrap_or(&r.name).to_string();
+                    let Some(name) = self
+                        .nodes
+                        .reserve_name(&addr, (0..100).map(|i| format!("{base}-duplicated-{i}")))
+                    else {
+                        self.nodes.release_names(&addr, &taken);
+                        return Err(format!("{}: too many duplicates", r.name));
+                    };
+                    taken.push(name.clone());
+                    r.name = name;
+                }
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    let mut done = Vec::new();
+                    let mut errors = Vec::new();
+                    for r in &copies {
+                        match n.change_rule(&addr, r).await {
+                            Ok(()) => done.push(r.name.clone()),
+                            Err(e) => errors.push(format!("{}: {e}", r.name)),
+                        }
+                    }
+                    n.release_names(&addr, &taken);
+                    if !done.is_empty() {
+                        bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
+                    }
+                    if errors.is_empty() {
+                        Ok(json!({"name": done[0], "names": done}))
+                    } else {
+                        Err(errors.join("\n"))
+                    }
+                }))
             }
             "rules.exportText" => {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
@@ -993,7 +1186,10 @@ impl Core {
                 for addr in nodes {
                     let Some(node) = self.nodes.get(&addr) else { continue };
                     let sub = dir.join(rulebuilder::slugify(&addr));
-                    std::fs::create_dir_all(&sub).map_err(err)?;
+                    // rules tell which programs and hosts are allowed
+                    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+                        .create(&sub)
+                        .map_err(err)?;
                     for r in node.rules.values() {
                         if names.as_ref().is_some_and(|ns| !ns.contains(&r.name)) {
                             continue;
@@ -1010,45 +1206,51 @@ impl Core {
                 Ok(json!({"exported": count, "dir": dir}))
             }
             "rules.import" => {
-                // {dir, node? | all}: every JSON file of `dir`, in one CHANGE_RULE.
-                let dir = arg_str(&args, "dir")?;
-                let mut rules = Vec::new();
-                for e in std::fs::read_dir(dir).map_err(err)?.flatten() {
-                    let p = e.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let raw = std::fs::read_to_string(&p).map_err(err)?;
-                    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
-                    let r = rulebuilder::rule_from_json(&v)?;
-                    rulebuilder::validate(&r).map_err(|e| format!("{}: {e}", p.display()))?;
-                    rules.push(r);
-                }
-                if rules.is_empty() {
-                    return Err(format!("no rules found in {dir}"));
-                }
+                // {dir, node? | all}: the rule files (*.json) of `dir`.
+                let dir = std::path::PathBuf::from(arg_str(&args, "dir")?);
+                let rules = import_rules(&dir)?;
                 let nodes = if args.get("node").is_some() {
                     self.target_nodes(&args)?
                 } else {
                     self.target_nodes(&json!({"all": true}))?
                 };
-                for a in &nodes {
-                    let rs = rules.clone();
-                    self.nodes.update(a, |n| {
-                        for r in rs {
-                            n.rules.insert(r.name.clone(), r);
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    // One CHANGE_RULE per node; if the daemon refuses some
+                    // rules, each is sent again alone, so that the list holds
+                    // exactly the ones it accepted.
+                    let mut errors = Vec::new();
+                    for addr in &nodes {
+                        match n.change_rules(addr, &rules).await {
+                            Ok(()) => {}
+                            Err(crate::nodes::ChangeError::Refused(_)) => {
+                                for r in &rules {
+                                    match n.change_rule(addr, r).await {
+                                        Ok(()) => {}
+                                        Err(e @ crate::nodes::ChangeError::Refused(_)) => {
+                                            errors.push(format!("{addr}: {}: {e}", r.name))
+                                        }
+                                        Err(e) => {
+                                            errors.push(format!("{addr}: {e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!("{addr}: {e}"));
+                                continue;
+                            }
                         }
-                    });
-                    self.bus.publish(bus::TOPIC_RULES, json!({"node": a}));
-                }
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: pb::Action::ChangeRule as i32,
-                        rules,
-                        ..Default::default()
-                    },
-                ))
+                        bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
+                    }
+                    if errors.is_empty() {
+                        Ok(json!({"nodes": nodes, "rules": rules.len()}))
+                    } else {
+                        Err(errors.join("\n"))
+                    }
+                }))
             }
             "alerts.delete" => {
                 let ids: Vec<i64> =
@@ -1083,6 +1285,71 @@ impl Core {
                     Value::Null
                 })
                 .map_err(err),
+            "events.summary" => {
+                // {events query params}: {count, oldest, newest} of the matching events
+                let f: Filter = serde_json::from_value(args).map_err(err)?;
+                self.db().summary(&f).map_err(err)
+            }
+            "events.delete" => {
+                // {events query params}: deletes the matching events
+                let f: Filter = serde_json::from_value(args).map_err(err)?;
+                let n = self.db().delete_events(&f).map_err(err)?;
+                self.bus.publish(bus::TOPIC_EVENTS, Value::Null);
+                Ok(json!({"deleted": n}))
+            }
+            "events.export" => {
+                // {path, source?, query params}: every matching row (no
+                // limit) of "events" or an aggregate, as CSV
+                let path = PathBuf::from(arg_str(&args, "path")?);
+                let source = args
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("events")
+                    .to_string();
+                if source != "events" && !db::AGGREGATES.iter().any(|(n, _)| *n == source) {
+                    return Err(format!("unknown source {source}"));
+                }
+                let mut f: Filter = serde_json::from_value(args.clone()).map_err(err)?;
+                self.match_user_names(&source, &mut f);
+                let asn = if source == "addresses" { self.asn_db() } else { None };
+                let local_users = source == "users" && self.local_users(&f);
+                let db = self.db();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let user = |uid: &str| {
+                            let name = uid.parse().map(crate::users::name).unwrap_or_default();
+                            if name == uid {
+                                String::new()
+                            } else {
+                                name
+                            }
+                        };
+                        let network = |ip: &str| asn.as_ref().and_then(|a| a.name(ip)).unwrap_or_default();
+                        let extra: Option<db::ExtraColumn> = if local_users {
+                            Some(("user", &user))
+                        } else if source == "addresses" {
+                            Some(("network", &network))
+                        } else {
+                            None
+                        };
+                        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(err)?);
+                        let rows = db.export_csv(&source, &f, &mut out, extra).map_err(err)?;
+                        std::io::Write::flush(&mut out).map_err(err)?;
+                        Ok(json!({"rows": rows, "path": path}))
+                    })
+                    .await
+                    .map_err(err)?
+                }))
+            }
+            "state.get" => Ok(self.ui_state.get()),
+            "state.set" => {
+                // {key, value}: remembered for the next visit and run (null forgets)
+                let key = arg_str(&args, "key")?;
+                self.ui_state
+                    .set(key, args.get("value").cloned().unwrap_or(Value::Null))
+                    .map(|_| Value::Null)
+                    .map_err(err)
+            }
             "alerts.clear" => self
                 .db()
                 .clear("alerts")
@@ -1115,7 +1382,13 @@ impl Core {
                     process_id: num("pid"),
                     process_path: text("process"),
                     process_cwd: text("process_cwd"),
-                    process_args: cmdline.split(' ').filter(|a| !a.is_empty()).map(String::from).collect(),
+                    // the stored command line as is: the daemons match
+                    // process.command against the arguments joined by spaces
+                    process_args: if cmdline.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![cmdline.clone()]
+                    },
                     ..Default::default()
                 };
                 let mut ans: Answer = serde_json::from_value(args.clone()).map_err(err)?;
@@ -1157,6 +1430,24 @@ impl Core {
                     json!(name)
                 })
             }
+            "users.list" => {
+                // The users of this host: [{name, uid}], by uid.
+                Ok(json!(crate::users::list()
+                    .into_iter()
+                    .map(|(name, uid)| json!({"name": name, "uid": uid}))
+                    .collect::<Vec<_>>()))
+            }
+            "net.interfaces" => {
+                // The network interfaces of this host: [{name, addresses}].
+                Ok(json!(crate::nodes::interfaces()
+                    .into_iter()
+                    .map(|(name, addrs)| json!({
+                        "name": name,
+                        "addresses": addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    }))
+                    .collect::<Vec<_>>()))
+            }
+            "fs.isDir" => Ok(json!(std::path::Path::new(arg_str(&args, "path")?).is_dir())),
             "now" => Ok(json!(now())),
             other => Err(format!("unknown method {other}")),
         }
@@ -1410,6 +1701,7 @@ fn validate_settings(s: &Settings) -> Value {
     let body = crate::prompt::missed_prompt_text(
         &s.ui.missed_prompt_template,
         "ipv4:192.168.1.20",
+        false,
         "laptop",
         &conn,
         &rule,
@@ -1423,6 +1715,60 @@ fn validate_settings(s: &Settings) -> Value {
 }
 
 /// JSON with 4-space indentation, as upstream sends daemon configs.
+/// The rules of the rule files (`*.json`, like the daemons) of `dir`, or
+/// of its only subfolder holding some: Export All writes one subfolder
+/// per node.
+fn import_rules(dir: &std::path::Path) -> Result<Vec<pb::Rule>, String> {
+    let entries = |d: &std::path::Path| -> Result<Vec<std::path::PathBuf>, String> {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .map_err(|e| format!("{}: {e}", d.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        Ok(v)
+    };
+    let json_files = |d: &std::path::Path| -> Result<Vec<std::path::PathBuf>, String> {
+        Ok(entries(d)?
+            .into_iter()
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+            .collect())
+    };
+    let mut files = json_files(dir)?;
+    if files.is_empty() {
+        let subs: Vec<std::path::PathBuf> = entries(dir)?
+            .into_iter()
+            .filter(|p| p.is_dir() && json_files(p).is_ok_and(|f| !f.is_empty()))
+            .collect();
+        match subs.as_slice() {
+            [] => return Err(format!("no rule files (*.json) in {}", dir.display())),
+            [only] => files = json_files(only)?,
+            _ => {
+                let names: Vec<String> = subs
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect();
+                return Err(format!(
+                    "{} holds the rules of several nodes: choose one of its folders ({})",
+                    dir.display(),
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    files
+        .iter()
+        .map(|p| {
+            let raw = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
+            let r = rulebuilder::rule_from_json(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+            rulebuilder::validate(&r).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok(r)
+        })
+        .collect()
+}
+
 fn pretty4(v: &Value) -> String {
     use serde::Serialize;
     let mut buf = Vec::new();

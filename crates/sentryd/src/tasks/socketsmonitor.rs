@@ -178,6 +178,8 @@ pub fn dump_sockets(cfg: &Config) -> SocketsTable {
             Err(e) => crate::debug!("[sockmon] fam: {}, proto: {}, error: {}", fam, proto, e),
         }
     }
+    // Packet sockets have an ethertype, not an IP protocol: the RAW
+    // protocol filter selects them.
     if !exclude(cfg.family, libc::AF_PACKET as u8) && !exclude(cfg.proto, libc::IPPROTO_RAW as u8) {
         if let Ok(data) = std::fs::read_to_string("/proc/net/packet") {
             socks.extend(
@@ -214,12 +216,15 @@ pub fn dump_sockets(cfg: &Config) -> SocketsTable {
 }
 
 /// AF_PACKET sockets from /proc/net/packet:
-/// `sk RefCnt Type Proto Iface R Rmem User Inode`.
+/// `sk RefCnt Type Proto Iface R Rmem User Inode`. The protocol is the
+/// socket's ethertype (hexadecimal, host order, e.g. 3 for ETH_P_ALL), as
+/// upstream's netlink dump reports it.
 fn parse_packet(data: &str) -> Vec<(u16, SocketInfo)> {
     data.lines()
         .skip(1)
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
+            let proto = u16::from_str_radix(f.get(3)?, 16).ok()?;
             let info = SocketInfo {
                 id: SocketId {
                     interface: f.get(4)?.parse().ok()?,
@@ -230,7 +235,7 @@ fn parse_packet(data: &str) -> Vec<(u16, SocketInfo)> {
                 family: libc::AF_PACKET as u8,
                 ..Default::default()
             };
-            Some((libc::IPPROTO_RAW as u16, info))
+            Some((proto, info))
         })
         .collect()
 }
@@ -328,11 +333,15 @@ mod tests {
     #[test]
     fn packet_sockets() {
         let raw = "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n\
-                   ffff90b72f893800 3      3    0003   3     1 0      1000   257944535\n";
+                   ffff90b72f893800 3      3    0003   3     1 0      1000   257944535\n\
+                   ffff90b72f893c00 3      2    88cc   2     1 0      0      257944536\n";
         let socks = parse_packet(raw);
-        assert_eq!(socks.len(), 1);
+        assert_eq!(socks.len(), 2);
         let (proto, s) = &socks[0];
-        assert_eq!((*proto, s.id.interface, s.uid, s.inode), (255, 3, 1000, 257944535));
+        // ETH_P_ALL
+        assert_eq!((*proto, s.id.interface, s.uid, s.inode), (3, 3, 1000, 257944535));
+        // ETH_P_LLDP
+        assert_eq!(socks[1].0, 0x88cc);
         assert_eq!(s.family, libc::AF_PACKET as u8);
     }
 

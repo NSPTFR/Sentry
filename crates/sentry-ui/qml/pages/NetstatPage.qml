@@ -196,12 +196,16 @@ Kirigami.ScrollablePage {
             0: "IP", 1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 33: "DCCP", 41: "IPv6", 58: "ICMPv6",
             132: "SCTP", 136: "UDPLite", 255: "RAW"
         }
+        // packet sockets: the ethertype they receive (host order)
         const packet = {
             3: "ETH_P_ALL", 2048: "ETH_P_IP", 34525: "ETH_P_IPV6", 2054: "ETH_P_ARP", 32821: "ETH_P_RARP",
-            33024: "ETH_P_8021Q", 4: "ETH_P_802_2", 34916: "ETH_P_PPPOE", 34958: "ETH_P_PAE", 35085: "ETH_P_FCOE"
+            33024: "ETH_P_8021Q", 4: "ETH_P_802_2", 34916: "ETH_P_PPPOE", 34958: "ETH_P_PAE", 35085: "ETH_P_FCOE",
+            35020: "ETH_P_LLDP", 1: "ETH_P_802_3"
         }
         if (family === 17) {
-            return packet[proto] || qsTr("packet %1").arg(proto)
+            // 255 (IPPROTO_RAW): a daemon that doesn't report it
+            return packet[proto] || (proto === 255 || proto === 0 ? qsTr("packet")
+                : qsTr("packet 0x%1").arg(proto.toString(16).padStart(4, "0")))
         }
         if (family === 44) {
             return "XDP"
@@ -445,6 +449,45 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// What the page remembers for the next visit.
+    readonly property var savedState: ({
+        proto: page.protoFilter, family: page.familyFilter, state: page.stateFilter,
+        sort: page.sortColumn, desc: page.sortDescending
+    })
+    property bool remember: false
+    onSavedStateChanged: {
+        if (page.remember) {
+            Qt.callLater(page.saveState)
+        }
+    }
+
+    function saveState() {
+        Api.call("state.set", { key: "netstat", value: page.savedState })
+    }
+
+    function restoreState() {
+        const all = Api.call("state.get") || {}
+        const s = all.netstat || {}
+        const known = (list, v) => list.some(x => x.value === v)
+        if (known(page.protocols, s.proto)) page.protoFilter = s.proto
+        if (known(page.families, s.family)) page.familyFilter = s.family
+        if (known(page.states, s.state)) page.stateFilter = s.state
+        if (["process", "local", "remote", "state", "proto", "uid", "inode"].indexOf(s.sort) >= 0) page.sortColumn = s.sort
+        if (typeof s.desc === "boolean") page.sortDescending = s.desc
+    }
+
+    /// The events of this node with `column` = `value` (upstream's jumps
+    /// from a socket to the application, address, port or user).
+    function showEvents(column, value, label) {
+        applicationWindow().pushPage("EventsPage", {
+            nodeFilter: page.node,
+            filterColumn: column,
+            filterValue: String(value),
+            filterLabel: label,
+            title: label
+        })
+    }
+
     function showProcess(row) {
         if (row && row.pid > 0) {
             applicationWindow().pushPage("ProcessDetailsPage", { node: page.node, pid: row.pid })
@@ -466,7 +509,7 @@ Kirigami.ScrollablePage {
         const row = socketsModel.get(index)
         page.selectedKey = row.key
         menu.row = {
-            key: row.key, pid: row.pid, path: row.path,
+            key: row.key, pid: row.pid, path: row.path, dstIp: row.dstIp, dstPort: row.dstPort, uid: row.uid,
             local: page.endpoint(row.srcIp, row.srcPort), remote: page.endpoint(row.dstIp, row.dstPort)
         }
         menu.popup()
@@ -534,6 +577,31 @@ Kirigami.ScrollablePage {
             icon.name: "view-process-tree"
             enabled: (menu.row.pid || 0) > 0
             onTriggered: page.showProcess(menu.row)
+        }
+        QQC2.MenuSeparator {}
+        QQC2.MenuItem {
+            text: qsTr("Events of This Application")
+            icon.name: "view-list-details"
+            enabled: (menu.row.path || "").length > 0
+            onTriggered: page.showEvents("process", menu.row.path, Format.basename(menu.row.path))
+        }
+        QQC2.MenuItem {
+            text: qsTr("Events to This Address")
+            icon.name: "view-list-details"
+            enabled: (menu.row.dstPort || 0) > 0 && (menu.row.dstIp || "").length > 0
+            onTriggered: page.showEvents("dst_ip", menu.row.dstIp, menu.row.dstIp)
+        }
+        QQC2.MenuItem {
+            text: qsTr("Events to This Port")
+            icon.name: "view-list-details"
+            enabled: (menu.row.dstPort || 0) > 0
+            onTriggered: page.showEvents("dst_port", menu.row.dstPort, qsTr("Port %1").arg(menu.row.dstPort))
+        }
+        QQC2.MenuItem {
+            text: qsTr("Events of This User")
+            icon.name: "view-list-details"
+            enabled: menu.row.uid !== undefined && menu.row.uid >= 0
+            onTriggered: page.showEvents("uid", menu.row.uid, qsTr("User %1").arg(menu.row.uid))
         }
         QQC2.MenuSeparator {}
         QQC2.MenuItem {
@@ -744,6 +812,9 @@ Kirigami.ScrollablePage {
             highlighted: ListView.isCurrentItem
             leftPadding: Kirigami.Units.largeSpacing * 2
             rightPadding: Kirigami.Units.largeSpacing * 2
+            Accessible.name: qsTr("%1, %2, %3 to %4, %5").arg(row.processText).arg(page.protoName(row.proto, row.family))
+                .arg(page.endpoint(row.srcIp, row.srcPort)).arg(page.endpoint(row.dstIp, row.dstPort))
+                .arg(page.stateName(row) || qsTr("no state"))
 
             onClicked: {
                 list.currentIndex = index
@@ -902,6 +973,8 @@ Kirigami.ScrollablePage {
     }
 
     Component.onCompleted: {
+        page.restoreState()
+        page.remember = true
         page.readNode()
         syncTimer.restart()
     }

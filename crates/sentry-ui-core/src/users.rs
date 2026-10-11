@@ -43,11 +43,34 @@ pub fn name(uid: u32) -> String {
     n
 }
 
+/// The users of this host (`/etc/passwd`): (name, uid), by uid.
+pub fn list() -> Vec<(String, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut users: Vec<(String, u32)> = passwd
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next().filter(|n| !n.is_empty() && !n.starts_with('#'))?;
+            Some((name.to_string(), f.nth(1)?.parse().ok()?))
+        })
+        .collect();
+    users.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    users.dedup();
+    users
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn resolves_root() {
         assert_eq!(super::name(0), "root");
         assert_eq!(super::name(4_000_000_001), "4000000001");
+    }
+
+    #[test]
+    fn lists_users() {
+        let users = super::list();
+        assert_eq!(users.first(), Some(&("root".to_string(), 0)));
+        assert!(users.windows(2).all(|w| w[0].1 <= w[1].1));
     }
 }

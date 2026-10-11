@@ -1,11 +1,14 @@
+import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs as QtDialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
 /// Connection statistics: hits per host, application, address, port, user,
-/// protocol and rule. Each entry drills down to its events.
+/// protocol and rule, computed from the stored events. Each entry drills
+/// down to its events.
 Kirigami.ScrollablePage {
     id: page
 
@@ -18,10 +21,20 @@ Kirigami.ScrollablePage {
     /// A node address, or "" for every node.
     property string nodeFilter: ""
     property int limit: 100
+    /// Count every connection with the daemons' own counters instead of
+    /// the stored events (no outcome, no rules, no history).
+    property bool counters: false
 
     property var nodes: []
     property var nodeAddrs: []
     readonly property bool multipleNodes: nodes.length > 1
+    /// The uids counted are this host's: user names apply.
+    readonly property bool localUsers: page.nodeFilter
+        ? page.nodes.some(n => n.addr === page.nodeFilter && n.local === true)
+        : page.nodes.length > 0 && page.nodes.every(n => n.local === true)
+    /// unixnano of the oldest stored event of the node(s): the period the
+    /// statistics cover.
+    property real oldest: 0
 
     /// Hits of the most hit entry: the bars are relative to it.
     property real maxHits: 0
@@ -35,18 +48,119 @@ Kirigami.ScrollablePage {
         { source: "apps", column: "process", title: qsTr("Applications"), search: qsTr("Search applications…") },
         { source: "addresses", column: "dst_ip", title: qsTr("Addresses"), search: qsTr("Search addresses…") },
         { source: "ports", column: "dst_port", title: qsTr("Ports"), search: qsTr("Search ports…") },
-        { source: "users", column: "uid", title: qsTr("Users"), search: qsTr("Search user IDs…") },
+        { source: "users", column: "uid", title: qsTr("Users"), search: localUsers ? qsTr("Search users…") : qsTr("Search user IDs…") },
         { source: "protocols", column: "protocol", title: qsTr("Protocols"), search: qsTr("Search protocols…") },
         { source: "rules-hits", column: "rule", title: qsTr("Rules"), search: qsTr("Search rules…") }
     ]
     readonly property var tab: tabs[currentTab]
-    readonly property bool filtered: searchText.length > 0 || actionFilter.length > 0 || nodeFilter.length > 0
+    readonly property bool filtered: searchText.length > 0 || (actionFilter.length > 0 && !counters) || nodeFilter.length > 0
 
     /// Keeps the scroll position across live refreshes (but not when the
     /// tab or the filters change).
     property bool keepPosition: true
     property real savedY: 0
     property bool restoreY: false
+
+    /// No refresh while the user points at, scrolls or walks the list: the
+    /// entries would move under the pointer (like upstream).
+    readonly property bool frozen: statsView.moving || statsView.dragging || statsHover.hovered
+        || (statsView.activeFocus && statsView.currentIndex >= 0)
+    onFrozenChanged: {
+        if (!frozen) {
+            Qt.callLater(page.refreshIfLive)
+        }
+    }
+
+    function refreshIfLive() {
+        if (!page.frozen) {
+            statsModel.refresh()
+        }
+    }
+
+    /// The filters and the tab are remembered for the next visit.
+    property bool remember: false
+    readonly property var savedState: ({
+        tab: page.tabs[page.currentTab].source, limit: page.limit, action: page.actionFilter,
+        search: page.searchText, node: page.nodeFilter, counters: page.counters
+    })
+    onSavedStateChanged: {
+        if (page.remember) {
+            Qt.callLater(page.saveState)
+        }
+    }
+
+    function saveState() {
+        Api.call("state.set", { key: "stats", value: page.savedState })
+    }
+
+    function restoreState() {
+        const all = Api.call("state.get") || {}
+        const s = all.stats || {}
+        const tab = page.tabs.findIndex(t => t.source === s.tab)
+        if (tab >= 0) page.currentTab = tab
+        if ([25, 50, 100, 500, 1000].indexOf(s.limit) >= 0) page.limit = s.limit
+        if (["", "allow", "deny", "reject"].indexOf(s.action) >= 0) page.actionFilter = s.action
+        if (typeof s.search === "string") page.searchText = s.search
+        if (s.node && page.nodeAddrs.indexOf(s.node) >= 0) page.nodeFilter = s.node
+        if (s.counters === true && page.tab.source !== "rules-hits") page.counters = true
+    }
+
+    onSearchTextChanged: {
+        if (page.searchField && page.searchField.text !== page.searchText) {
+            page.searchField.text = page.searchText
+        }
+    }
+
+    /// The query parameters of the current tab, without the limit.
+    function queryParams() {
+        return { text: page.searchText, action: page.actionFilter, node: page.nodeFilter }
+    }
+
+    /// file:// URL to a local path.
+    function localPath(url) {
+        const s = url.toString()
+        return s.startsWith("file://") ? decodeURIComponent(s.substring(7)) : s
+    }
+
+    function exportTo(path) {
+        const args = Object.assign(page.queryParams(), { path: path, source: page.tab.source })
+        Api.request("events.export", args, (ok, result) => {
+            if (ok) {
+                applicationWindow().showPassiveNotification(qsTr("%n entry(ies) exported to %1", "", result.rows).arg(result.path))
+            }
+        })
+    }
+
+    function readOldest() {
+        const s = Api.call("events.summary", { node: page.nodeFilter })
+        page.oldest = s ? Number(s.oldest) || 0 : 0
+    }
+
+    /// "10:02" today, else the date.
+    function dateText(nanos) {
+        const d = new Date(Number(nanos) / 1e6)
+        return d.toDateString() === new Date().toDateString()
+            ? Qt.formatTime(d, "hh:mm")
+            : d.toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+    }
+
+    /// How long events are kept (Settings › Database), for the explanations.
+    readonly property string retentionText: {
+        const w = applicationWindow()
+        const db = w && w.settings && w.settings.db ? w.settings.db : {}
+        const rows = Number(db.maxRows) || 0
+        const days = Number(db.maxDays) || 0
+        if (rows > 0 && days > 0) {
+            return qsTr("the last %1 days, at most %2 events").arg(page.number(days)).arg(page.number(rows))
+        }
+        if (rows > 0) {
+            return qsTr("at most the last %1 events").arg(page.number(rows))
+        }
+        if (days > 0) {
+            return qsTr("the last %1 days").arg(page.number(days))
+        }
+        return qsTr("every event")
+    }
 
     title: qsTr("Statistics")
 
@@ -81,7 +195,8 @@ Kirigami.ScrollablePage {
         switch (page.tab.source) {
         case "users": {
             if (!w.length) return qsTr("Unknown user")
-            const name = Api.call("users.name", { uid: w })
+            // uids of other hosts are not this host's users
+            const name = page.localUsers ? Api.call("users.name", { uid: w }) : null
             return name ? qsTr("%1 (%2)").arg(w).arg(name) : w
         }
         case "protocols": return w.length ? w.toUpperCase() : qsTr("Unknown protocol")
@@ -92,15 +207,14 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// `last` is the unixnano of the latest event (the daemons' own time
+    /// strings are in their time zone).
     function lastSeenText(last) {
-        const s = String(last || "")
-        if (!s.length) {
+        const n = Number(last)
+        if (!n) {
             return ""
         }
-        const d = new Date(s.replace(" ", "T"))
-        if (isNaN(d.getTime())) {
-            return qsTr("Last seen %1").arg(s)
-        }
+        const d = new Date(n / 1e6)
         const today = new Date()
         return d.toDateString() === today.toDateString()
             ? qsTr("Last seen at %1").arg(Qt.formatTime(d, "hh:mm:ss"))
@@ -112,6 +226,7 @@ Kirigami.ScrollablePage {
         case "action": return page.actionFilter
         case "node": return page.nodeFilter
         case "limit": return String(page.limit)
+        case "count": return page.counters ? "counters" : "events"
         }
         return ""
     }
@@ -122,12 +237,25 @@ Kirigami.ScrollablePage {
         case "action": page.actionFilter = value; break
         case "node": page.nodeFilter = value; break
         case "limit": page.limit = Number(value); break
+        case "count": page.setCounters(value === "counters"); break
         }
         page.keepPosition = true
     }
 
+    function setCounters(on) {
+        if (on && page.tab.source === "rules-hits") {
+            page.currentTab = 0
+        }
+        page.counters = on
+        statsView.currentIndex = -1
+    }
+
     function selectTab(i) {
         if (i === page.currentTab || i < 0 || i >= page.tabs.length) {
+            return
+        }
+        if (page.counters && page.tabs[i].source === "rules-hits") {
+            // the daemons don't count rule hits
             return
         }
         page.keepPosition = false
@@ -155,7 +283,7 @@ Kirigami.ScrollablePage {
 
     /// Opens the events of one entry.
     function drillDown(row) {
-        const text = page.displayText(row.what)
+        const text = row.asn ? qsTr("%1 (%2)").arg(page.displayText(row.what)).arg(row.asn) : page.displayText(row.what)
         applicationWindow().pushPage("EventsPage", {
             filterColumn: page.tab.column,
             filterValue: String(row.what === undefined || row.what === null ? "" : row.what),
@@ -239,9 +367,27 @@ Kirigami.ScrollablePage {
             }
         },
         Kirigami.Action {
+            text: page.counters ? qsTr("All Connections") : qsTr("Stored Events")
+            icon.name: "office-chart-bar"
+            tooltip: qsTr("Count the stored events, or every connection with the daemons' own counters")
+            ChoiceAction {
+                group: "count"
+                value: "events"
+                text: qsTr("Stored Events")
+                tooltip: qsTr("The events kept in the database: outcomes, rules and when they were last seen")
+            }
+            ChoiceAction {
+                group: "count"
+                value: "counters"
+                text: qsTr("All Connections (Daemon Counters)")
+                tooltip: qsTr("Every connection the daemons counted since they started, without outcome")
+            }
+        },
+        Kirigami.Action {
             text: page.actionFilter ? page.actionText(page.actionFilter) : qsTr("All Actions")
             icon.name: "view-filter"
-            tooltip: qsTr("Count only the connections with this outcome")
+            enabled: !page.counters
+            tooltip: page.counters ? qsTr("The daemon counters have no outcome") : qsTr("Count only the connections with this outcome")
             ChoiceAction { group: "action"; value: ""; text: qsTr("All Actions") }
             ChoiceAction { group: "action"; value: "allow"; text: qsTr("Allowed"); icon.name: Format.actionIcon("allow") }
             ChoiceAction { group: "action"; value: "deny"; text: qsTr("Denied"); icon.name: Format.actionIcon("deny") }
@@ -263,21 +409,37 @@ Kirigami.ScrollablePage {
             ChoiceAction { group: "limit"; value: "100"; text: qsTr("Top %1").arg(100) }
             ChoiceAction { group: "limit"; value: "500"; text: qsTr("Top %1").arg(500) }
             ChoiceAction { group: "limit"; value: "1000"; text: qsTr("Top %1").arg(page.number(1000)) }
+        },
+        Kirigami.Action {
+            text: qsTr("Export…")
+            icon.name: "document-export"
+            displayHint: Kirigami.DisplayHint.AlwaysHide
+            tooltip: qsTr("Save every entry of this tab as a CSV file")
+            enabled: statsView.count > 0 && !page.counters
+            onTriggered: exportDialog.open()
         }
     ]
+
+    QtDialogs.FileDialog {
+        id: exportDialog
+        title: qsTr("Export Statistics")
+        fileMode: QtDialogs.FileDialog.SaveFile
+        nameFilters: [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        defaultSuffix: "csv"
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
+        selectedFile: currentFolder + "/" + page.tab.source + ".csv"
+        onAccepted: page.exportTo(page.localPath(selectedFile))
+    }
 
     // --- models ----------------------------------------------------------
 
     SentryListModel {
         id: statsModel
-        source: page.tab.source
-        params: JSON.stringify({
-            text: page.searchText,
-            action: page.actionFilter,
-            node: page.nodeFilter,
-            limit: page.limit
-        })
-        live: page.shown && page.refreshSecs === 0
+        source: page.counters ? "counters" : page.tab.source
+        params: JSON.stringify(page.counters
+            ? { view: page.tab.source, text: page.searchText, node: page.nodeFilter, limit: page.limit }
+            : { text: page.searchText, action: page.actionFilter, node: page.nodeFilter, limit: page.limit })
+        live: page.shown && !page.frozen && page.refreshSecs === 0
     }
 
     /// On screen: not refreshed while the window is hidden in the tray or
@@ -297,11 +459,12 @@ Kirigami.ScrollablePage {
         return w && w.settings && w.settings.ui ? (w.settings.ui.refreshSecs || 0) : 0
     }
 
-    // Settings › refresh interval: refresh on a timer instead of live.
+    // Settings › refresh interval: refresh on a timer instead of live. The
+    // daemon counters change with every ping, events or not.
     Timer {
-        interval: Math.max(1, page.refreshSecs) * 1000
+        interval: Math.max(page.counters ? 2 : 1, page.refreshSecs) * 1000
         repeat: true
-        running: page.refreshSecs > 0 && page.shown
+        running: (page.refreshSecs > 0 || page.counters) && !page.frozen && page.shown
         onTriggered: statsModel.refresh()
     }
 
@@ -334,6 +497,9 @@ Kirigami.ScrollablePage {
             page.maxHits = max
             page.totalHits = total
             page.rows = rows
+            if (!page.counters) {
+                page.readOldest()
+            }
             if (page.restoreY) {
                 // the view jumps to the top on a model reset: go back
                 const y = page.savedY
@@ -375,6 +541,7 @@ Kirigami.ScrollablePage {
                     // equal widths when they fit, else scrollable tabs
                     width: Math.max(implicitWidth, Math.floor(page.width / page.tabs.length))
                     text: modelData.title
+                    enabled: !(page.counters && modelData.source === "rules-hits")
                 }
             }
         }
@@ -401,6 +568,10 @@ Kirigami.ScrollablePage {
         reuseItems: true
         Accessible.name: page.tab.title
         Accessible.role: Accessible.List
+
+        HoverHandler {
+            id: statsHover
+        }
 
         Keys.onReturnPressed: {
             if (currentIndex >= 0) page.drillDown(statsModel.get(currentIndex))
@@ -431,13 +602,29 @@ Kirigami.ScrollablePage {
                 spacing: Kirigami.Units.largeSpacing
                 QQC2.Label {
                     Layout.fillWidth: true
-                    text: page.rows < page.limit
-                        ? qsTr("Entries: %1 · Connections: %2").arg(page.number(page.rows)).arg(page.number(page.totalHits))
-                        : qsTr("Top %1 entries").arg(page.number(page.rows))
+                    // the stored events only: say since when
+                    text: page.counters
+                        ? (page.rows < page.limit
+                            ? qsTr("Since the daemons started · Entries: %1 · Connections: %2").arg(page.number(page.rows)).arg(page.number(page.totalHits))
+                            : qsTr("Since the daemons started · Top %1 entries").arg(page.number(page.rows)))
+                        : (page.oldest > 0 ? qsTr("Since %1 · ").arg(page.dateText(page.oldest)) : "")
+                            + (page.rows < page.limit
+                                ? qsTr("Entries: %1 · Events: %2").arg(page.number(page.rows)).arg(page.number(page.totalHits))
+                                : qsTr("Top %1 entries").arg(page.number(page.rows)))
                     elide: Text.ElideRight
                     opacity: 0.7
+                    QQC2.ToolTip.text: page.counters
+                        ? qsTr("The daemons' own counters of every connection since they started, rule misses included.")
+                        : qsTr("Counted from the stored connection events (%1, see Settings), not from every connection the daemons saw.")
+                            .arg(page.retentionText)
+                    QQC2.ToolTip.visible: statsHeaderHover.hovered
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                    HoverHandler {
+                        id: statsHeaderHover
+                    }
                 }
                 RowLayout {
+                    visible: !page.counters
                     spacing: Kirigami.Units.smallSpacing
                     Rectangle {
                         implicitWidth: Kirigami.Units.smallSpacing * 2
@@ -475,6 +662,11 @@ Kirigami.ScrollablePage {
             readonly property real hits: Number(row.hits) || 0
             readonly property real allowed: Number(row.allowed) || 0
             readonly property real denied: Number(row.denied) || 0
+            readonly property real rejected: Number(row.rejected) || 0
+            /// Denied or rejected: the red part of the bar.
+            readonly property real blocked: denied + rejected
+            /// Without a known outcome (all of the daemon counters).
+            readonly property real other: Math.max(0, hits - allowed - blocked)
             readonly property string label: page.displayText(row.what)
             readonly property color textColor: highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
 
@@ -487,8 +679,10 @@ Kirigami.ScrollablePage {
             highlighted: ListView.isCurrentItem && statsView.activeFocus
             hoverEnabled: true
 
-            Accessible.name: qsTr("%1: %2 connections, %3 allowed, %4 denied")
-                .arg(label).arg(page.number(hits)).arg(page.number(allowed)).arg(page.number(denied))
+            Accessible.name: page.counters
+                ? qsTr("%1: %2 connections").arg(label).arg(page.number(hits))
+                : qsTr("%1: %2 connections, %3 allowed, %4 denied, %5 rejected")
+                    .arg(label).arg(page.number(hits)).arg(page.number(allowed)).arg(page.number(denied)).arg(page.number(rejected))
             QQC2.ToolTip.text: qsTr("Show the events of %1").arg(label)
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay * 2
@@ -535,24 +729,29 @@ Kirigami.ScrollablePage {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.largeSpacing
-                        // applications: the full path (elided first), then
-                        // when it was last seen
+                        // applications: the full path (elided first);
+                        // addresses: the network name; then when it was
+                        // last seen
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
                             QQC2.Label {
                                 id: pathLabel
+                                readonly property string detail: page.tab.source === "apps" ? String(delegate.row.what || "")
+                                    : page.tab.source === "addresses" ? String(delegate.row.asn || "")
+                                    : ""
                                 Layout.fillWidth: true
                                 // whole pixels: a rounded-down width would elide it
                                 Layout.maximumWidth: Math.ceil(implicitWidth)
-                                visible: page.tab.source === "apps" && String(delegate.row.what || "").length > 0
-                                text: qsTr("%1 ·").arg(delegate.row.what || "")
+                                visible: detail.length > 0
+                                text: lastSeenLabel.text.length > 0 ? qsTr("%1 ·").arg(detail) : detail
                                 elide: Text.ElideMiddle
                                 font: Kirigami.Theme.smallFont
                                 color: delegate.textColor
                                 opacity: 0.7
                             }
                             QQC2.Label {
+                                id: lastSeenLabel
                                 Layout.fillWidth: true
                                 // the path is elided first
                                 Layout.minimumWidth: pathLabel.visible ? Math.ceil(implicitWidth) : 0
@@ -572,6 +771,12 @@ Kirigami.ScrollablePage {
                         QQC2.Label {
                             visible: delegate.denied > 0
                             text: qsTr("%1 denied").arg(page.number(delegate.denied))
+                            font: Kirigami.Theme.smallFont
+                            color: delegate.highlighted ? delegate.textColor : Kirigami.Theme.negativeTextColor
+                        }
+                        QQC2.Label {
+                            visible: delegate.rejected > 0
+                            text: qsTr("%1 rejected").arg(page.number(delegate.rejected))
                             font: Kirigami.Theme.smallFont
                             color: delegate.highlighted ? delegate.textColor : Kirigami.Theme.negativeTextColor
                         }
@@ -598,18 +803,31 @@ Kirigami.ScrollablePage {
                             height: parent.height
                             width: delegate.hits > 0 ? bar.filled * delegate.allowed / delegate.hits : 0
                             radius: height / 2
-                            topRightRadius: delegate.denied > 0 ? 0 : radius
-                            bottomRightRadius: delegate.denied > 0 ? 0 : radius
+                            topRightRadius: delegate.blocked + delegate.other > 0 ? 0 : radius
+                            bottomRightRadius: delegate.blocked + delegate.other > 0 ? 0 : radius
                             color: Kirigami.Theme.positiveTextColor
                         }
                         Rectangle {
+                            id: blockedBar
                             anchors.left: allowedBar.right
                             height: parent.height
-                            width: delegate.hits > 0 ? bar.filled * delegate.denied / delegate.hits : 0
+                            width: delegate.hits > 0 ? bar.filled * delegate.blocked / delegate.hits : 0
                             radius: height / 2
                             topLeftRadius: delegate.allowed > 0 ? 0 : radius
                             bottomLeftRadius: delegate.allowed > 0 ? 0 : radius
+                            topRightRadius: delegate.other > 0 ? 0 : radius
+                            bottomRightRadius: delegate.other > 0 ? 0 : radius
                             color: Kirigami.Theme.negativeTextColor
+                        }
+                        // outcome unknown: the daemon counters
+                        Rectangle {
+                            anchors.left: blockedBar.right
+                            height: parent.height
+                            width: delegate.hits > 0 ? bar.filled * delegate.other / delegate.hits : 0
+                            radius: height / 2
+                            topLeftRadius: delegate.allowed + delegate.blocked > 0 ? 0 : radius
+                            bottomLeftRadius: delegate.allowed + delegate.blocked > 0 ? 0 : radius
+                            color: page.counters ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
                         }
                     }
                 }
@@ -624,7 +842,9 @@ Kirigami.ScrollablePage {
             icon.name: page.filtered ? "edit-none" : "office-chart-bar"
             text: page.filtered ? qsTr("No matching entries") : qsTr("No statistics yet")
             explanation: page.filtered ? qsTr("Nothing matches the current filters.")
-                : qsTr("Statistics are computed from the stored connection events. They appear once the daemons report connections.")
+                : page.counters ? qsTr("The connected daemons have not counted any connection of this kind yet.")
+                : qsTr("Statistics are computed from the stored connection events (%1, see Settings). They appear once the daemons report connections.")
+                    .arg(page.retentionText)
             helpfulAction: page.filtered ? clearFiltersAction : null
         }
     }
@@ -645,7 +865,8 @@ Kirigami.ScrollablePage {
         }
     }
 
-    // --selftest: visit every tab once, then come back to the first.
+    // --selftest: visit every tab once, then come back to the first; the
+    // daemon counters too.
     Timer {
         id: selftestTimer
         interval: 30
@@ -657,12 +878,20 @@ Kirigami.ScrollablePage {
         }
         onTriggered: {
             step++
-            page.selectTab(step % page.tabs.length)
-            if (step >= page.tabs.length) {
-                stop()
+            if (step <= page.tabs.length) {
+                page.selectTab(step % page.tabs.length)
+            } else {
+                page.setCounters(step === page.tabs.length + 1)
+                if (!page.counters) {
+                    stop()
+                }
             }
         }
     }
 
-    Component.onCompleted: readNodes()
+    Component.onCompleted: {
+        readNodes()
+        page.restoreState()
+        page.remember = true
+    }
 }

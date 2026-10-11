@@ -19,7 +19,7 @@ QtObject {
     /// Why the server can't listen ("" while listening or restarting).
     readonly property string serverError: listening ? "" : (status.error || "")
 
-    /// Callbacks of commands waiting for daemons: token -> {cb, guard}.
+    /// Callbacks of commands waiting for daemons: token -> {cb, quiet, guard}.
     property var _pending: ({})
     /// Watches a callback's owner: `owner` turns null once it is destroyed
     /// (a reference kept in a JS object would not).
@@ -49,9 +49,14 @@ QtObject {
     ///   onDone returns true: it shows the error itself.
     /// - With `owner` (the page or dialog the callback works on), onDone is
     ///   not called once the owner is destroyed (replies can take up to 10 s).
+    ///   `true` instead of an owner: the caller reports every error itself.
     function request(method, args, onDone, owner) {
+        const quiet = owner === true
+        if (quiet) {
+            owner = null
+        }
         const r = JSON.parse(Backend.call(method, JSON.stringify(args || {})))
-        const entry = { cb: onDone || null, guard: onDone && owner ? api._guard.createObject(api, { owner: owner }) : null }
+        const entry = { cb: onDone || null, quiet: quiet, guard: onDone && owner ? api._guard.createObject(api, { owner: owner }) : null }
         if (r.pending !== undefined) {
             api._pending[r.pending] = entry
             return
@@ -71,7 +76,7 @@ QtObject {
         if (entry && entry.guard) {
             entry.guard.destroy()
         }
-        if (!ok && !handled) {
+        if (!ok && !handled && !(entry && entry.quiet)) {
             api.failed(String(value))
         }
     }

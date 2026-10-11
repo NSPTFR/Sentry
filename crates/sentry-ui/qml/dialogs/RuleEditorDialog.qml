@@ -15,7 +15,7 @@ import org.sentry.ui
 Kirigami.Dialog {
     id: root
 
-    /// Connected nodes the rule can be saved to: [{addr, name}].
+    /// Connected nodes the rule can be saved to: [{addr, name, local}].
     property var nodes: []
 
     /// The rule was applied: its node ("" for all nodes) and name.
@@ -45,6 +45,49 @@ Kirigami.Dialog {
     /// Error of the last save, shown at the top.
     property string message: ""
     property string ruleError: ""
+    /// Error about the set of conditions, shown under them.
+    property string conditionsError: ""
+
+    /// The node is this host (and the rule goes to it only): its users,
+    /// interfaces and addresses are offered, and list directories must exist.
+    readonly property bool localNode: !root.applyAll && root.nodes.some(n => n.addr === root.node && n.local === true)
+    /// This host's "name (uid)" users, interface names and addresses; read
+    /// on opening.
+    property var hostUsers: []
+    property var hostInterfaces: []
+    property var hostAddresses: []
+
+    function loadHostInfo() {
+        const users = Api.call("users.list") || []
+        root.hostUsers = users.map(u => qsTr("%1 (%2)").arg(u.name).arg(u.uid))
+        const ifs = Api.call("net.interfaces") || []
+        root.hostInterfaces = ifs.map(i => i.name)
+        const addrs = []
+        for (const i of ifs) {
+            for (const a of i.addresses) {
+                // link-local IPv6 addresses only make sense with their interface
+                if (!addrs.includes(a) && !a.toLowerCase().startsWith("fe80:")) {
+                    addrs.push(a)
+                }
+            }
+        }
+        root.hostAddresses = addrs
+    }
+
+    /// Values offered for a kind of condition on this node.
+    function hostPresets(spec) {
+        if (!spec || !root.localNode) {
+            return []
+        }
+        switch (spec.key) {
+        case "user.id": return root.hostUsers
+        case "iface.in":
+        case "iface.out": return root.hostInterfaces
+        case "source.ip":
+        case "dest.ip": return root.hostAddresses
+        }
+        return []
+    }
 
     /// Callbacks may outlive the dialog (page closed while saving).
     property var _life: ({ alive: true })
@@ -89,8 +132,9 @@ Kirigami.Dialog {
           check: "sha1", regexp: true, lower: true, placeholder: "da39a3ee5e6b4b0d3255bfef95601890afd80709" },
         { key: "user.id", operand: "user.id", group: "user", label: qsTr("User ID"),
           check: "uid", regexp: true, comma: true, placeholder: "1000" },
+        // the daemon turns the name into a uid on its host, for exact names only
         { key: "user.name", operand: "user.name", group: "user", label: qsTr("User name"),
-          check: "word", regexp: true, sensitive: true, placeholder: "alice" },
+          check: "word", placeholder: "alice" },
         { key: "dest.host", operand: "dest.host", group: "dest", label: qsTr("Destination host"),
           check: "host", regexp: true, sensitive: true, comma: true, placeholder: "example.org, kde.org" },
         { key: "dest.ip", operand: "dest.ip", networkOperand: "dest.network", group: "dest",
@@ -145,6 +189,10 @@ Kirigami.Dialog {
         if (o === "dest.port" || o === "source.port") {
             return plain || t === "range" ? o : ""
         }
+        if (o === "user.name") {
+            // daemons compare other types with the numeric uid: never a match
+            return t === "simple" ? o : ""
+        }
         return plain && root.specFor(o) && o !== "process.env." ? o : ""
     }
 
@@ -172,7 +220,7 @@ Kirigami.Dialog {
     }
 
     function ruleExists(node, name) {
-        return Api.query("rules", { node: node, text: name }).some(r => r.name === name)
+        return Api.call("rules.exists", { node: node, name: name }) === true
     }
 
     readonly property string nameError: {
@@ -203,6 +251,7 @@ Kirigami.Dialog {
         root._session++
         root.message = ""
         root.ruleError = ""
+        root.conditionsError = ""
         root.showErrors = false
         root.nameTouched = false
         root.busy = false
@@ -245,6 +294,7 @@ Kirigami.Dialog {
     /// A new rule for `node`; `template` (optional) pre-fills it.
     function openNew(node, template) {
         root.resetForm()
+        root.loadHostInfo()
         root.node = node || (root.nodes.length > 0 ? root.nodes[0].addr : "")
         if (template) {
             root.fill(template)
@@ -253,7 +303,8 @@ Kirigami.Dialog {
     }
 
     /// A template using every kind of condition row (plain value, presets,
-    /// environment variable, directory, unsupported operand), for --selftest.
+    /// environment variable, directory, a note, unsupported operand), for
+    /// --selftest.
     function sampleRule() {
         const op = (type, operand, data) => ({ type: type, operand: operand, data: data, sensitive: false, list: [] })
         return {
@@ -265,6 +316,8 @@ Kirigami.Dialog {
                     op("regexp", "dest.host", "^(example\\.org|kde\\.org)$"),
                     op("network", "dest.network", "LAN"),
                     op("simple", "process.env.LANG", "C"),
+                    op("simple", "user.id", "1000"),
+                    op("network", "source.network", "192.168.0.0/16"),
                     op("lists", "lists.domains", "/etc/opensnitchd/blocklists/domains"),
                     op("simple", "true", "")
                 ]
@@ -279,6 +332,7 @@ Kirigami.Dialog {
             return false
         }
         root.resetForm()
+        root.loadHostInfo()
         root.editing = true
         root.origNode = node
         root.origName = name
@@ -304,6 +358,7 @@ Kirigami.Dialog {
     function addCondition(key) {
         conditions.append({ kind: key, orig: "" })
         root.conditionsChanged = true
+        root.conditionsError = ""
         Qt.callLater(() => {
             const row = conditionRepeater.itemAt(conditions.count - 1)
             if (row) {
@@ -315,6 +370,7 @@ Kirigami.Dialog {
 
     function removeCondition(index) {
         root.ruleError = ""
+        root.conditionsError = ""
         conditions.remove(index)
         root.conditionsChanged = true
     }
@@ -366,7 +422,8 @@ Kirigami.Dialog {
                 && !ops.some(o => o.operand === "process.path")) {
             return {
                 error: qsTr("A checksum condition needs a “Process path” condition, to know which file to check."),
-                item: addButton
+                item: addButton,
+                conditions: true
             }
         }
         let operator
@@ -407,7 +464,9 @@ Kirigami.Dialog {
         root.showErrors = true
         root.message = ""
         const b = root.buildRule()
-        root.ruleError = b.error && !b.inline ? b.error : ""
+        // shown next to the conditions, where the focus goes
+        root.conditionsError = b.error && b.conditions ? b.error : ""
+        root.ruleError = b.error && !b.inline && !b.conditions ? b.error : ""
         if (b.error) {
             if (b.item) {
                 root.ensureVisible(b.item)
@@ -437,6 +496,7 @@ Kirigami.Dialog {
         const session = root._session
         const target = root.applyAll ? "" : root.node
         const editing = root.editing
+        // a failure is shown in the dialog (quiet: no notification as well)
         Api.request("rules.save", args, (ok, res) => {
             if (!life.alive) {
                 return
@@ -459,7 +519,7 @@ Kirigami.Dialog {
                 root.ensureVisible(messageBox)
                 return true // shown in the form
             }
-        })
+        }, true)
     }
 
     title: root.editing ? qsTr("Edit Rule") : qsTr("New Rule")
@@ -468,6 +528,8 @@ Kirigami.Dialog {
     // for that, a dialog pushed past the window edge gets resized in a loop
     maximumHeight: Math.max(Kirigami.Units.gridUnit * 12, absoluteMaximumHeight - Kirigami.Units.gridUnit * 4)
     padding: Kirigami.Units.largeSpacing
+    // a stray click on the dimmed window must not throw the form away
+    closePolicy: QQC2.Popup.CloseOnEscape
     standardButtons: Kirigami.Dialog.Cancel
     customFooterActions: [
         Kirigami.Action {
@@ -610,7 +672,7 @@ Kirigami.Dialog {
                     text: qsTr("Priority rule")
                 }
                 Kirigami.ContextualHelpButton {
-                    toolTipText: qsTr("Priority rules are checked before the other rules: the first one that matches a connection decides, whatever the other rules say.")
+                    toolTipText: qsTr("Rules are checked in the alphabetical order of their names. A matching Deny or Reject rule always decides. A matching Allow rule decides only if it is a priority rule; otherwise a later Deny or Reject rule can still block the connection. Give a priority rule a name that sorts first, e.g. “000-allow-…”.")
                 }
             }
             RowLayout {
@@ -668,11 +730,16 @@ Kirigami.Dialog {
                         required property string orig
                         spec: root.specFor(kind)
                         original: orig.length > 0 ? JSON.parse(orig) : null
+                        extraPresets: root.hostPresets(spec)
+                        checkDirs: root.localNode
                         showErrors: root.showErrors
                         onRemoveRequested: root.removeCondition(index)
                         onAccepted: root.save()
                         onBrowseRequested: root.browse(conditionRow)
-                        onResultChanged: root.ruleError = ""
+                        onResultChanged: {
+                            root.ruleError = ""
+                            root.conditionsError = ""
+                        }
                         onDirtyChanged: {
                             if (dirty) {
                                 root.conditionsChanged = true
@@ -685,7 +752,16 @@ Kirigami.Dialog {
                     id: addButton
                     text: qsTr("Add Condition")
                     icon.name: "list-add"
+                    Accessible.description: root.conditionsError
                     onClicked: addMenu.popup(addButton, 0, addButton.height)
+                }
+                QQC2.Label {
+                    visible: root.conditionsError.length > 0
+                    Layout.fillWidth: true
+                    text: root.conditionsError
+                    color: Kirigami.Theme.negativeTextColor
+                    wrapMode: Text.Wrap
+                    font: Kirigami.Theme.smallFont
                 }
             }
         }

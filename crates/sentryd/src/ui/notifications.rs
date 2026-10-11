@@ -39,7 +39,21 @@ impl Client {
     }
 
     pub(super) async fn subscribe(self: Arc<Self>, generation: u64) {
-        let Some(mut client) = self.grpc() else { return };
+        let Some(client) = self.grpc() else { return };
+        if let Err(e) = self.clone().send_client_config(client.clone()).await {
+            crate::error!("Subscribing to GUI {}", e);
+            self.disconnect();
+            return;
+        }
+        self.listen_for_notifications(client, generation).await;
+    }
+
+    /// Subscribe(): sends our configuration, rules and firewall to the GUI,
+    /// and takes its default action from the reply.
+    async fn send_client_config(
+        self: Arc<Self>,
+        mut client: pb::ui_client::UiClient<tonic::transport::Channel>,
+    ) -> Result<(), tonic::Status> {
         let cfg = {
             let me = self.clone();
             tokio::task::spawn_blocking(move || me.client_config())
@@ -48,21 +62,29 @@ impl Client {
         };
         let mut req = tonic::Request::new(cfg);
         req.set_timeout(Duration::from_secs(10));
-        match client.subscribe(req).await {
-            Ok(r) => {
-                if let Ok(gui) = Config::parse(&r.get_ref().config) {
-                    if !gui.default_action.is_empty() {
-                        self.defaults.write().connected_action = gui.default_action;
-                    }
-                }
-            }
-            Err(e) => {
-                crate::error!("Subscribing to GUI {}", e);
-                self.disconnect();
-                return;
+        let r = client.subscribe(req).await?;
+        if let Ok(gui) = Config::parse(&r.get_ref().config) {
+            if !gui.default_action.is_empty() {
+                self.defaults.write().connected_action = gui.default_action;
             }
         }
-        self.listen_for_notifications(client, generation).await;
+        Ok(())
+    }
+
+    /// Subscribes again on the open connection, so that the GUI's copy of
+    /// the configuration file is current (e.g. after it was edited). Unlike
+    /// a reconnection, it does not open another notifications stream.
+    pub(super) fn resubscribe(&self) {
+        if !self.connected() {
+            return;
+        }
+        let Some(client) = self.grpc() else { return };
+        let me = self.arc();
+        self.rt.spawn(async move {
+            if let Err(e) = me.send_client_config(client).await {
+                crate::warning!("Sending the configuration to the GUI: {}", e);
+            }
+        });
     }
 
     async fn listen_for_notifications(

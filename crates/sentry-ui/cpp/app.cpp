@@ -13,6 +13,7 @@
 #include <QUrl>
 #include <QQmlContext>
 #include "screenshot.h"
+#include "desktopinfo.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -123,6 +124,8 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     }
     Screenshot screenshot;
     engine.rootContext()->setContextProperty(QStringLiteral("screenshot"), &screenshot);
+    DesktopInfo desktopInfo;
+    engine.rootContext()->setContextProperty(QStringLiteral("desktopInfo"), &desktopInfo);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      []() { QCoreApplication::exit(2); }, Qt::QueuedConnection);
     QObject::connect(&engine, &QQmlApplicationEngine::quit, &app, &QCoreApplication::quit);

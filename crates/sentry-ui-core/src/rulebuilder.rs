@@ -62,6 +62,10 @@ pub fn rule_to_json(r: &pb::Rule) -> Value {
     })
 }
 
+/// A rule from its JSON (the UI's, a daemon rule file or an OpenSnitch
+/// export). Missing fields take their protobuf defaults, as in upstream's
+/// `json_format.Parse`: exports leave out the booleans that are false, so a
+/// missing `enabled` means a disabled rule.
 pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     let v = if let Some(s) = v.as_str() {
         serde_json::from_str(s).map_err(|e| e.to_string())?
@@ -74,7 +78,7 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
         created: parse_created(v.get("created")),
         name: s("name"),
         description: s("description"),
-        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        enabled: b("enabled"),
         precedence: b("precedence"),
         nolog: b("nolog"),
         action: s("action"),
@@ -83,24 +87,37 @@ pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     })
 }
 
-/// `created` as unix seconds: a number, a numeric string, RFC3339, or the
-/// upstream export format (local time with a literal Z).
+/// `created` as unix seconds: a number, a numeric string, the upstream
+/// export format (local time with exactly 6 fractional digits and a literal
+/// Z, see [`rule_to_export_json`]), RFC3339 (daemon rule files), or a local
+/// time without offset.
 fn parse_created(v: Option<&Value>) -> i64 {
     let now = || chrono::Utc::now().timestamp();
+    let local = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
+            .map(|d| d.timestamp())
+    };
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or_else(now),
         Some(Value::String(s)) => {
             if let Ok(n) = s.parse::<i64>() {
                 return n;
             }
+            // Upstream writes local time followed by a literal "Z", and reads
+            // it back with strptime("%Y-%m-%dT%H:%M:%S.%fZ") as local time.
+            let export_shape = s.strip_suffix('Z').filter(|body| {
+                body.rsplit_once('.')
+                    .is_some_and(|(_, frac)| frac.len() == 6 && frac.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if let Some(t) = export_shape.and_then(local) {
+                return t;
+            }
             if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
                 return d.timestamp();
             }
-            chrono::NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
-                .ok()
-                .and_then(|n| n.and_local_timezone(chrono::Local).single())
-                .map(|d| d.timestamp())
-                .unwrap_or_else(now)
+            local(s.trim_end_matches('Z')).unwrap_or_else(now)
         }
         _ => now(),
     }
@@ -228,7 +245,9 @@ fn validate_op(o: &pb::Operator, depth: usize) -> Result<(), String> {
     if o.operand.is_empty() {
         return Err("missing operand".into());
     }
-    if o.data.is_empty() && o.operand != "true" && o.r#type != "list" {
+    // Like the daemons: simple and regexp operators may match an empty
+    // value (e.g. connections without a host name).
+    if o.data.is_empty() && o.operand != "true" && !matches!(o.r#type.as_str(), "list" | "simple" | "regexp") {
         return Err(format!("{} cannot be empty", o.operand));
     }
     Ok(())
@@ -244,12 +263,7 @@ pub fn validate(r: &pb::Rule) -> Result<(), String> {
     if !ACTIONS.contains(&r.action.as_str()) {
         return Err(format!("invalid action \"{}\"", r.action));
     }
-    let temp = r
-        .duration
-        .strip_suffix('s')
-        .or(r.duration.strip_suffix('m'))
-        .or(r.duration.strip_suffix('h'));
-    if !DURATIONS.contains(&r.duration.as_str()) && !temp.is_some_and(|n| n.parse::<u32>().is_ok()) {
+    if !DURATIONS.contains(&r.duration.as_str()) && go_duration(&r.duration).is_none() {
         return Err(format!("invalid duration \"{}\"", r.duration));
     }
     validate_op(r.operator.as_ref().ok_or("the rule has no condition")?, 0)
@@ -271,6 +285,46 @@ fn describe_op(o: &pb::Operator) -> String {
 pub fn describe(r: &pb::Rule) -> String {
     let cond = r.operator.as_ref().map(describe_op).unwrap_or_default();
     format!("{} {}: {}", r.action, r.duration, cond)
+}
+
+/// What the rules search looks in, lower-cased, one value per line: the
+/// name, description, action, duration, "enabled" or "disabled", and the
+/// type, operand and data of every condition (as upstream's rules filter).
+/// Not the JSON key names, nor the creation time.
+pub fn search_text(r: &pb::Rule) -> String {
+    fn op(o: &pb::Operator, out: &mut Vec<String>) {
+        out.push(o.r#type.clone());
+        out.push(o.operand.clone());
+        // a list's data is the JSON of its conditions, listed below
+        if o.r#type != "list" {
+            out.push(o.data.clone());
+        }
+        for c in &o.list {
+            op(c, out);
+        }
+    }
+    let mut out = vec![
+        r.name.clone(),
+        r.description.clone(),
+        r.action.clone(),
+        r.duration.clone(),
+        (if r.enabled { "enabled" } else { "disabled" }).to_string(),
+    ];
+    if let Some(o) = &r.operator {
+        op(o, &mut out);
+    }
+    out.join("\n").to_lowercase()
+}
+
+/// Orders durations from the shortest-lived: once, temporary ones by
+/// length, until restart, always (unknown ones last).
+pub fn duration_rank(d: &str) -> (u8, std::time::Duration) {
+    match d {
+        "once" => (0, Default::default()),
+        "until restart" => (2, Default::default()),
+        "always" => (3, Default::default()),
+        _ => go_duration(d).map_or((4, Default::default()), |t| (1, t)),
+    }
 }
 
 // ---- prompt answers -------------------------------------------------------------
@@ -508,14 +562,18 @@ pub fn targets(c: &pb::Connection) -> Vec<Target> {
             c.dst_ip.clone(),
         ),
         target("user_id", user_label(c), "simple", "user.id", c.user_id.to_string()),
-        target(
+    ];
+    // pid 0 is an unidentified process: `process.id is 0` would match every
+    // connection whose process is unknown.
+    if c.process_id > 0 {
+        v.push(target(
             "process_id",
             "from this PID".into(),
             "simple",
             "process.id",
             c.process_id.to_string(),
-        ),
-    ];
+        ));
+    }
     if path.starts_with(APPIMAGE_PREFIX) {
         let dir = dirname(&path);
         let shown: String = dir.chars().take(18).collect();
@@ -571,7 +629,9 @@ pub fn ip_targets(c: &pb::Connection) -> Vec<Target> {
 }
 
 /// Upstream's default target selection (AppImage/Snap first, then the
-/// configured default when it applies).
+/// configured default when it applies). Never a target with nothing to
+/// match (e.g. the executable of a process whose path is unknown, which
+/// would match every path-less connection): the port instead.
 pub fn default_target(saved: &str, c: &pb::Connection) -> String {
     let path = &c.process_path;
     if path.starts_with(APPIMAGE_PREFIX) {
@@ -581,13 +641,17 @@ pub fn default_target(saved: &str, c: &pb::Connection) -> String {
         return "snap_path".into();
     }
     let args = c.process_args.join(" ");
-    match saved {
-        "process_id" if c.process_id > 0 => "process_id".into(),
-        "user_id" | "dst_ip" | "dst_port" => saved.into(),
-        "process_path" | "process_args" | "process_id" if c.process_id > 0 && !args.is_empty() => saved.into(),
-        _ if c.process_id > 0 && args.is_empty() => "process_path".into(),
-        _ if !path.is_empty() => "process_path".into(),
-        _ => "dst_port".into(),
+    let key = match saved {
+        "process_id" if c.process_id > 0 => "process_id",
+        "user_id" | "dst_ip" | "dst_port" => saved,
+        "process_path" | "process_args" | "process_id" if c.process_id > 0 && !args.is_empty() => saved,
+        _ if !path.is_empty() => "process_path",
+        _ => "dst_port",
+    };
+    if target_operator(key, c).is_some_and(|o| !o.data.is_empty()) {
+        key.into()
+    } else {
+        "dst_port".into()
     }
 }
 
@@ -607,7 +671,9 @@ pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
 /// python-slugify with default arguments (ASCII transliteration,
 /// lowercase, non alphanumerics collapsed into single dashes).
 pub fn slugify(s: &str) -> String {
-    let ascii = deunicode::deunicode(&s.replace('\'', ""));
+    // Quotes become separators before the transliteration; the quotes it
+    // produces (e.g. from a typographic apostrophe) are dropped.
+    let ascii = deunicode::deunicode(&s.replace('\'', "-")).replace('\'', "");
     let mut out = String::new();
     let mut dash = false;
     let bytes: Vec<char> = ascii.chars().collect();
@@ -652,7 +718,7 @@ fn target_operator(key: &str, c: &pb::Connection) -> Option<pb::Operator> {
 }
 
 /// JSON of a list operator's children, as upstream stores it in `data`.
-fn list_data(ops: &[pb::Operator]) -> String {
+pub(crate) fn list_data(ops: &[pb::Operator]) -> String {
     let items: Vec<String> = ops
         .iter()
         .map(|o| {
@@ -667,9 +733,34 @@ fn list_data(ops: &[pb::Operator]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+/// `a` with the main target resolved and the extra conditions that would
+/// add nothing left out: a condition repeating the main target, the port
+/// of a port-less connection (ICMP...), an unknown checksum. An unknown
+/// target falls back to the executable, a target with nothing to match to
+/// the port. The window's preview, its answer and the answer applied on
+/// timeout (raw settings defaults) thus give the same rule.
+pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
+    let mut n = a.clone();
+    if target_operator(&n.target, c).is_none() {
+        n.target = "process_path".into();
+    }
+    if target_operator(&n.target, c).is_none_or(|o| o.data.is_empty()) {
+        n.target = "dst_port".into();
+    }
+    n.check_dst_ip &= n.target != "dst_ip" && n.dst_ip_target != n.target;
+    n.check_dst_port &= n.target != "dst_port" && c.dst_port != 0;
+    n.check_uid &= n.target != "user_id";
+    n.check_sum &= c
+        .process_checksums
+        .get("process.hash.md5")
+        .is_some_and(|s| !s.is_empty());
+    n
+}
+
 /// Builds the rule answering a prompt. `existing` are the node's rules,
 /// used to keep names unique.
 pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeMap<String, pb::Rule>) -> pb::Rule {
+    let a = &normalize(a, c);
     let action = if ACTIONS.contains(&a.action.as_str()) {
         a.action.clone()
     } else {
@@ -680,12 +771,8 @@ pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeM
     } else {
         "once".to_string()
     };
-    let main_key = if target_operator(&a.target, c).is_some() {
-        a.target.clone()
-    } else {
-        "process_path".to_string()
-    };
-    let main = target_operator(&main_key, c).expect("process_path always resolves");
+    let main_key = a.target.clone();
+    let main = target_operator(&main_key, c).expect("normalize resolves the target");
 
     let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum;
     let base = slugify(&format!(
@@ -786,6 +873,65 @@ pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeM
     rule
 }
 
+/// A rule of the node pinning the executable of a connection to another
+/// checksum (upstream "bad checksum" warning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChecksumMismatch {
+    pub name: String,
+    /// The MD5 the rule expects.
+    pub expected: String,
+    /// The rule with the connection's MD5 instead, for CHANGE_RULE.
+    pub updated: pb::Rule,
+}
+
+/// Enabled, non-`once` list rules matching the executable of `c` (a simple
+/// `process.path` condition) whose simple `process.hash.md5` condition
+/// differs from the checksum of the connection; newest first. None when
+/// the daemon sent no checksum.
+pub fn checksum_mismatches(
+    c: &pb::Connection,
+    rules: &std::collections::BTreeMap<String, pb::Rule>,
+) -> Vec<ChecksumMismatch> {
+    let Some(md5) = c.process_checksums.get("process.hash.md5").filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let simple = |o: &pb::Operator, operand: &str| o.r#type == "simple" && o.operand == operand;
+    let mut found: Vec<(&pb::Rule, String)> = rules
+        .values()
+        .filter(|r| r.enabled && r.duration != "once" && !c.process_path.is_empty())
+        .filter_map(|r| {
+            let o = r.operator.as_ref().filter(|o| o.r#type == "list")?;
+            o.list
+                .iter()
+                .any(|x| simple(x, "process.path") && x.data == c.process_path)
+                .then_some(())?;
+            let expected = o
+                .list
+                .iter()
+                .find(|x| simple(x, "process.hash.md5") && x.data != *md5)?;
+            Some((r, expected.data.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(r, _)| std::cmp::Reverse(r.created));
+    found
+        .into_iter()
+        .map(|(r, expected)| {
+            let mut updated = r.clone();
+            if let Some(o) = updated.operator.as_mut() {
+                for x in o.list.iter_mut().filter(|x| simple(x, "process.hash.md5")) {
+                    x.data = md5.clone();
+                }
+                o.data = list_data(&o.list);
+            }
+            ChecksumMismatch {
+                name: r.name.clone(),
+                expected,
+                updated,
+            }
+        })
+        .collect()
+}
+
 /// `name`, or `name-0` .. `name-99` if taken.
 pub fn unique_name(name: &str, existing: &std::collections::BTreeMap<String, pb::Rule>) -> String {
     if !existing.contains_key(name) {
@@ -797,19 +943,50 @@ pub fn unique_name(name: &str, existing: &std::collections::BTreeMap<String, pb:
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Seconds a temporary rule lasts, None for once/until restart/always.
+/// A duration as Go's `time.ParseDuration` reads the duration of a
+/// temporary rule: one or more `<number><unit>` (units ns, us, µs, ms, s,
+/// m, h; the number may have a fraction), e.g. "5m", "1h30m", "1.5h".
+/// None for anything else, including once, until restart and always.
+pub fn go_duration(d: &str) -> Option<std::time::Duration> {
+    const UNITS: &[(&str, f64)] = &[
+        ("ns", 1e-9),
+        ("us", 1e-6),
+        ("\u{b5}s", 1e-6),
+        ("\u{3bc}s", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+    ];
+    let mut rest = d;
+    let mut secs = 0.0;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(num_len);
+        if num.is_empty() || num.starts_with('.') || num.ends_with('.') || num.matches('.').count() > 1 {
+            return None;
+        }
+        let n: f64 = num.parse().ok()?;
+        // the longest unit first: "ms" before "m"
+        let (unit, factor) = UNITS
+            .iter()
+            .filter(|(u, _)| tail.starts_with(u))
+            .max_by_key(|(u, _)| u.len())?;
+        secs += n * factor;
+        rest = &tail[unit.len()..];
+    }
+    std::time::Duration::try_from_secs_f64(secs).ok()
+}
+
+/// Whole seconds a temporary rule lasts (rounded up), None for
+/// once/until restart/always.
 pub fn duration_secs(d: &str) -> Option<u64> {
-    let (n, unit) = d.split_at(d.find(|c: char| !c.is_ascii_digit())?);
-    let n: u64 = n.parse().ok()?;
-    Some(
-        n * match unit {
-            "s" => 1,
-            "m" => 60,
-            "h" => 3600,
-            "d" => 86400,
-            _ => return None,
-        },
-    )
+    go_duration(d).map(|t| t.as_secs() + u64::from(t.subsec_nanos() > 0))
 }
 
 #[cfg(test)]
@@ -978,6 +1155,94 @@ mod tests {
         assert_eq!(ip_targets(&conn())[0].key, "simple_host");
         assert_eq!(slugify("Allow 12h"), "allow-12h");
         assert_eq!(slugify("déjà vu, 1,000 /usr/bin/x"), "deja-vu-1000-usr-bin-x");
+        // python-slugify: ASCII quotes are separators, transliterated ones vanish
+        assert_eq!(slugify("/home/alice/Bob's Files/app"), "home-alice-bob-s-files-app");
+        assert_eq!(slugify("Bob\u{2019}s"), "bobs");
+        assert_eq!(slugify("it''s"), "it-s");
+    }
+
+    #[test]
+    fn checksum_mismatches_of_pinned_rules() {
+        let mut c = conn();
+        c.process_checksums.insert("process.hash.md5".into(), "new".into());
+        let mut a = ans("allow", "always", "process_path");
+        a.check_sum = true;
+        let mut old = c.clone();
+        old.process_checksums.insert("process.hash.md5".into(), "old".into());
+        let pinned = build(&old, &a, &BTreeMap::new());
+        let mut rules = BTreeMap::new();
+        rules.insert(pinned.name.clone(), pinned.clone());
+        // the first rule too (upstream skips it), and only pinned rules
+        let other = build(&old, &ans("allow", "always", "process_path"), &BTreeMap::new());
+        rules.insert("other".into(), other);
+        let m = checksum_mismatches(&c, &rules);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            (m[0].name.as_str(), m[0].expected.as_str()),
+            (pinned.name.as_str(), "old")
+        );
+        let o = m[0].updated.operator.as_ref().unwrap();
+        assert_eq!(o.list[0].operand, "process.hash.md5");
+        assert_eq!(o.list[0].data, "new");
+        assert!(o.data.contains("\"data\": \"new\""), "{}", o.data);
+        assert_eq!(m[0].updated.name, pinned.name);
+        // same checksum, disabled or once rules, unknown checksum: nothing
+        assert!(checksum_mismatches(&old, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().enabled = false;
+        assert!(checksum_mismatches(&c, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().enabled = true;
+        rules.get_mut(&pinned.name).unwrap().duration = "once".into();
+        assert!(checksum_mismatches(&c, &rules).is_empty());
+        rules.get_mut(&pinned.name).unwrap().duration = "12h".into();
+        c.process_checksums.insert("process.hash.md5".into(), String::new());
+        assert!(checksum_mismatches(&c, &rules).is_empty());
+    }
+
+    /// The rule applied on timeout (raw settings defaults) is the one the
+    /// window previews (it leaves out conditions that add nothing).
+    #[test]
+    fn defaults_are_normalized() {
+        let none = BTreeMap::new();
+        let mut p = crate::settings::PromptSettings {
+            default_action: "deny".into(),
+            default_duration: "12h".into(),
+            default_target: "user_id".into(),
+            advanced_uid: true,
+            advanced_dst_port: true,
+            ..Default::default()
+        };
+        // ICMP: no port condition; the uid repeats the target: no list
+        let mut c = conn();
+        c.protocol = "icmp".into();
+        c.dst_port = 0;
+        let r = build(&c, &default_answer(&p, &c), &none);
+        assert_eq!(r.name, "deny-12h-simple-1000");
+        assert_eq!(data(&r), ("simple".into(), "user.id".into(), "1000".into()));
+        // the destination condition repeats a dst_ip target
+        p.default_target = "dst_ip".into();
+        p.advanced_dst_port = false;
+        p.advanced_uid = false;
+        p.advanced_dst_ip = true;
+        c.dst_host.clear();
+        let a = default_answer(&p, &c);
+        assert_eq!((a.target.as_str(), a.dst_ip_target.as_str()), ("dst_ip", "dst_ip"));
+        assert_eq!(build(&c, &a, &none).name, "deny-12h-simple-142-250-184-4");
+        // no checksum known: no checksum condition
+        let mut a = ans("allow", "once", "process_path");
+        a.check_sum = true;
+        assert_eq!(build(&conn(), &a, &none).name, "allow-once-simple-usr-bin-curl");
+        // a known process without path: never `process.path is ""`
+        let mut c = conn();
+        c.process_path.clear();
+        c.process_args.clear();
+        assert_eq!(default_target("process_path", &c), "dst_port");
+        let r = build(&c, &ans("deny", "12h", "process_path"), &none);
+        assert_eq!(data(&r), ("simple".into(), "dest.port".into(), "443".into()));
+        // pid 0 (unidentified process): no "from this PID"
+        c.process_id = 0;
+        assert!(targets(&c).iter().all(|t| t.key != "process_id"));
+        assert_eq!(default_target("process_id", &c), "dst_port");
+        assert!(targets(&conn()).iter().any(|t| t.key == "process_id"));
     }
 
     #[test]
@@ -1021,5 +1286,111 @@ mod tests {
             "duration": "always", "enabled": true, "operator": {"type": "simple", "operand": "dest.port", "data": "22"}});
         assert_eq!(rule_from_json(&daemon_style).unwrap().created, 1767319445);
         assert_eq!(duration_secs("always"), None);
+    }
+
+    /// Exports leave out false booleans (protobuf JSON): importing them
+    /// back keeps a disabled rule disabled.
+    #[test]
+    fn disabled_rules_stay_disabled_through_an_export() {
+        let mut r = build(&conn(), &ans("deny", "always", "process_path"), &BTreeMap::new());
+        r.enabled = false;
+        r.precedence = false;
+        r.nolog = true;
+        let exported = rule_to_export_json(&r);
+        assert!(!exported.contains("\"enabled\""), "{exported}");
+        let back = rule_from_json(&serde_json::from_str::<Value>(&exported).unwrap()).unwrap();
+        assert_eq!((back.enabled, back.precedence, back.nolog), (false, false, true));
+        r.enabled = true;
+        let back = rule_from_json(&serde_json::from_str::<Value>(&rule_to_export_json(&r)).unwrap()).unwrap();
+        assert!(back.enabled);
+        assert!(!rule_from_json(&json!({"name": "x"})).unwrap().enabled);
+    }
+
+    /// The export's "Z" is not UTC: upstream writes and reads local time.
+    /// Independent of the test's time zone (also run it with e.g.
+    /// TZ=Europe/Paris).
+    #[test]
+    fn exported_created_is_local_time() {
+        let local = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        let v = json!({"created": "2026-01-02T03:04:05.000000Z"});
+        assert_eq!(parse_created(v.get("created")), local("2026-01-02T03:04:05"));
+        // RFC3339 with another fraction or an offset: as written
+        let v = json!({"created": "2026-01-02T03:04:05.123Z"});
+        assert_eq!(parse_created(v.get("created")), 1767323045);
+        let v = json!({"created": "2026-01-02T03:04:05.123456+02:00"});
+        assert_eq!(parse_created(v.get("created")), 1767315845);
+        for created in [1_767_323_045, 1_790_000_000, 1_800_000_000] {
+            let r = pb::Rule {
+                created,
+                name: "x".into(),
+                ..Default::default()
+            };
+            let back = rule_from_json(&serde_json::from_str::<Value>(&rule_to_export_json(&r)).unwrap()).unwrap();
+            assert_eq!(back.created, created);
+        }
+    }
+
+    #[test]
+    fn search_text_has_values_only() {
+        let mut r = build(&conn(), &ans("allow", "12h", "process_path"), &BTreeMap::new());
+        r.created = 1_790_000_017;
+        r.operator = Some(pb::Operator {
+            r#type: "list".into(),
+            operand: "list".into(),
+            data: "[{\"type\": \"regexp\"}]".into(),
+            list: vec![
+                op("regexp", "dest.host", "example\\.org"),
+                op("simple", "dest.port", "443"),
+            ],
+            ..Default::default()
+        });
+        let t = search_text(&r);
+        assert!(t.contains("example\\.org") && t.contains("dest.port") && t.contains("allow"));
+        assert!(t.contains("enabled") && t.contains("12h"));
+        for absent in ["17", "created", "operand", "sensitive", "\"type\""] {
+            assert!(!t.contains(absent), "{absent}: {t}");
+        }
+        let mut ds = vec!["always", "5m", "until restart", "once", "1h", "30s", "weird"];
+        ds.sort_by_key(|d| duration_rank(d));
+        assert_eq!(ds, vec!["once", "30s", "5m", "1h", "until restart", "always", "weird"]);
+    }
+
+    /// The validator accepts what the daemons accept.
+    #[test]
+    fn daemon_rules_validate() {
+        let mut r = build(&conn(), &ans("allow", "always", "process_path"), &BTreeMap::new());
+        // empty values: simple and regexp only
+        r.operator = Some(op("simple", "dest.host", ""));
+        assert!(validate(&r).is_ok());
+        r.operator = Some(op("regexp", "dest.host", ""));
+        assert!(validate(&r).is_ok());
+        for t in ["network", "lists", "range"] {
+            r.operator = Some(op(t, "dest.network", ""));
+            assert!(validate(&r).is_err(), "{t}");
+        }
+        r.operator = Some(op("simple", "dest.port", "22"));
+        // Go durations
+        for d in ["1h30m", "90s", "1.5h", "250ms", "2h45m30s", "5m", "until restart"] {
+            r.duration = d.into();
+            assert!(validate(&r).is_ok(), "{d}");
+        }
+        for d in ["", "2d", "h", "1.h", "5 m", "-5m", "forever", "1h-"] {
+            r.duration = d.into();
+            assert!(validate(&r).is_err(), "{d}");
+        }
+        assert_eq!(go_duration("1h30m"), Some(std::time::Duration::from_secs(5400)));
+        assert_eq!(go_duration("1.5h"), Some(std::time::Duration::from_secs(5400)));
+        assert_eq!(go_duration("250ms"), Some(std::time::Duration::from_millis(250)));
+        assert_eq!(go_duration("3\u{b5}s"), Some(std::time::Duration::from_micros(3)));
+        assert_eq!(duration_secs("250ms"), Some(1));
+        assert_eq!(duration_secs("2h"), Some(7200));
+        assert_eq!(duration_secs("once"), None);
     }
 }

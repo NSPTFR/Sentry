@@ -12,6 +12,13 @@ Kirigami.Page {
 
     property string node
     property int pid: 0
+    /// The executable that had this PID (e.g. in an old event), or "": a
+    /// warning says when the PID now belongs to another program.
+    property string expectedPath: ""
+    /// Processes to choose from, [{node, pid}] (e.g. those of an
+    /// application's events): with more than one, a list picks the one
+    /// monitored.
+    property var pids: []
 
     /// Last result of the task (the daemon's procmon.Process JSON).
     property var proc: null
@@ -44,19 +51,16 @@ Kirigami.Page {
     readonly property var tree: page.proc && Array.isArray(page.proc.Tree)
         ? page.proc.Tree.slice().reverse().map(t => ({ path: String(t.key || ""), pid: Number(t.value) || 0 }))
         : []
-    readonly property var env: {
-        const e = page.proc && page.proc.Env && typeof page.proc.Env === "object" ? page.proc.Env : {}
-        return Object.keys(e).sort().map(k => ({ name: k, value: String(e[k]) }))
-    }
-    readonly property var descriptors: page.proc && Array.isArray(page.proc.Descriptors)
-        ? page.proc.Descriptors.map(d => ({
-            fd: String(d.Name || ""),
-            target: String(d.SymLink || ""),
-            size: Number(d.Size) || 0,
-            modified: String(d.ModTime || ""),
-            kind: page.descriptorKind(String(d.SymLink || ""))
-        })).sort((a, b) => Number(a.fd) - Number(b.fd))
-        : []
+    /// Open files and environment variables of the last result: rows with
+    /// a `key`, sorted. The lists show them through fdModel and envModel,
+    /// which are updated in place (the views keep their position).
+    property var descriptors: []
+    property var env: []
+    /// The last data they were read from: unchanged data is skipped.
+    property string descriptorsJson: ""
+    property string envJson: ""
+    /// The open files shown: "all", "files" or "sockets".
+    property string fdFilter: "all"
 
     title: page.path ? qsTr("%1 (%2)").arg(Format.basename(page.path)).arg(page.pid) : qsTr("Process %1").arg(page.pid)
     // a full-width page: its content doesn't fit a column
@@ -134,9 +138,9 @@ Kirigami.Page {
         }
     }
 
-    /// Statm values are in pages.
-    function pages(n) {
-        return Format.bytes((Number(n) || 0) * 4096)
+    /// A memory size (the daemons send Statm values in bytes).
+    function memory(key) {
+        return Format.bytes(Number(page.stat("Statm", key)) || 0)
     }
 
     function stat(group, key) {
@@ -145,6 +149,92 @@ Kirigami.Page {
 
     function count(n) {
         return Number(n || 0).toLocaleString(Qt.locale(), "f", 0)
+    }
+
+    /// Reads the open files and the environment of `p` (a result), when
+    /// they changed.
+    function readLists(p) {
+        const fds = p && Array.isArray(p.Descriptors) ? p.Descriptors : []
+        const fdJson = JSON.stringify(fds)
+        if (fdJson !== page.descriptorsJson) {
+            page.descriptorsJson = fdJson
+            page.descriptors = fds.map(d => ({
+                key: String(d.Name || ""),
+                fd: String(d.Name || ""),
+                target: String(d.SymLink || ""),
+                size: Number(d.Size) || 0,
+                kind: page.descriptorKind(String(d.SymLink || ""))
+            })).sort((a, b) => Number(a.fd) - Number(b.fd))
+            page.fillDescriptors()
+        }
+        const e = p && p.Env && typeof p.Env === "object" ? p.Env : {}
+        const envJson = JSON.stringify(e)
+        if (envJson !== page.envJson) {
+            page.envJson = envJson
+            page.env = Object.keys(e).sort().map(k => ({ key: k, name: k, value: String(e[k]) }))
+            page.fillEnv()
+        }
+    }
+
+    function fillDescriptors() {
+        const f = page.fdFilter
+        page.syncRows(fdModel, page.descriptors.filter(d => f === "all"
+            || (f === "sockets" && d.kind === "socket")
+            || (f === "files" && d.kind !== "socket")))
+    }
+
+    function fillEnv() {
+        const t = envSearch.text.toLowerCase()
+        page.syncRows(envModel, t ? page.env.filter(e => (e.name + "=" + e.value).toLowerCase().indexOf(t) >= 0) : page.env)
+    }
+
+    /// Makes `model` hold `rows` (each with a unique `key`), changing,
+    /// moving, adding and removing rows in place: the view keeps its
+    /// position, and rows that didn't change are left alone.
+    function syncRows(model, rows) {
+        const wanted = new Set(rows.map(r => r.key))
+        for (let i = model.count - 1; i >= 0; i--) {
+            if (!wanted.has(model.get(i).key)) {
+                model.remove(i)
+            }
+        }
+        for (let i = 0; i < rows.length; i++) {
+            if (i < model.count && model.get(i).key === rows[i].key) {
+                model.set(i, rows[i])
+                continue
+            }
+            let j = -1
+            for (let k = i + 1; k < model.count; k++) {
+                if (model.get(k).key === rows[i].key) {
+                    j = k
+                    break
+                }
+            }
+            if (j >= 0) {
+                model.move(j, i, 1)
+                model.set(i, rows[i])
+            } else {
+                model.insert(i, rows[i])
+            }
+        }
+    }
+
+    /// Monitors another process of `page.pids`.
+    function choose(index) {
+        const p = page.pids[index]
+        if (!p || (p.pid === page.pid && p.node === page.node)) {
+            return
+        }
+        page.stop()
+        page.node = p.node
+        page.pid = p.pid
+        page.proc = null
+        page.readLists(null)
+        page.errorText = ""
+        page.exited = false
+        page.retries = 0
+        page.readNode()
+        syncTimer.restart()
     }
 
     function readNode() {
@@ -238,6 +328,7 @@ Kirigami.Page {
         }
         try {
             page.proc = JSON.parse(p.data)
+            page.readLists(page.proc)
             page.updated = new Date()
             page.errorText = ""
             page.retries = 0
@@ -259,6 +350,16 @@ Kirigami.Page {
         id: syncTimer
         interval: Kirigami.Units.humanMoment / 4
         onTriggered: page.sync()
+    }
+
+    onFdFilterChanged: page.fillDescriptors()
+
+    ListModel {
+        id: fdModel
+    }
+
+    ListModel {
+        id: envModel
     }
 
     SentryListModel {
@@ -290,10 +391,16 @@ Kirigami.Page {
     }
 
     /// Read-only monospace text that keeps its scroll position on updates.
+    /// The text is only laid out while `active` (its tab is shown): long
+    /// texts (memory maps) take a while.
     component MonoText: QQC2.ScrollView {
         id: mono
         property string text
-        onTextChanged: {
+        property bool active: false
+        function show() {
+            if (!mono.active || area.text === mono.text) {
+                return
+            }
             const f = mono.contentItem
             const y = f ? f.contentY : 0
             area.text = mono.text
@@ -301,6 +408,8 @@ Kirigami.Page {
                 f.contentY = Math.min(y, Math.max(0, f.contentHeight - f.height))
             }
         }
+        onTextChanged: show()
+        onActiveChanged: show()
         QQC2.TextArea {
             id: area
             readOnly: true
@@ -341,6 +450,15 @@ Kirigami.Page {
             Layout.fillWidth: true
         }
 
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            type: Kirigami.MessageType.Warning
+            visible: page.expectedPath.length > 0 && page.path.length > 0 && page.path !== page.expectedPath
+            text: qsTr("PID %1 now belongs to %2, not to %3: that process has probably exited and its PID was reused.")
+                .arg(page.pid).arg(page.path).arg(page.expectedPath)
+        }
+
         // header: icon, name, command line
         RowLayout {
             visible: page.proc !== null
@@ -367,6 +485,19 @@ Kirigami.Page {
                         text: Format.basename(page.path) || qsTr("Process %1").arg(page.pid)
                         elide: Text.ElideRight
                         Layout.fillWidth: true
+                    }
+                    QQC2.ComboBox {
+                        id: pidCombo
+                        readonly property bool severalNodes: page.pids.some(p => p.node !== page.pids[0].node)
+                        visible: page.pids.length > 1
+                        model: page.pids.map(p => pidCombo.severalNodes
+                            ? qsTr("PID %1 on %2").arg(p.pid).arg(p.node) : qsTr("PID %1").arg(p.pid))
+                        currentIndex: page.pids.findIndex(p => p.pid === page.pid && p.node === page.node)
+                        onActivated: index => page.choose(index)
+                        Accessible.name: qsTr("Process")
+                        QQC2.ToolTip.visible: hovered
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        QQC2.ToolTip.text: qsTr("The processes of this application: choose the one to inspect")
                     }
                     QQC2.Label {
                         text: page.exited ? qsTr("Exited")
@@ -501,23 +632,23 @@ Kirigami.Page {
                     }
                     QQC2.Label {
                         Kirigami.FormData.label: qsTr("Resident:")
-                        text: page.pages(page.stat("Statm", "Resident"))
+                        text: page.memory("Resident")
                     }
                     QQC2.Label {
                         Kirigami.FormData.label: qsTr("Shared:")
-                        text: page.pages(page.stat("Statm", "Shared"))
+                        text: page.memory("Shared")
                     }
                     QQC2.Label {
                         Kirigami.FormData.label: qsTr("Virtual:")
-                        text: page.pages(page.stat("Statm", "Size"))
+                        text: page.memory("Size")
                     }
                     QQC2.Label {
                         Kirigami.FormData.label: qsTr("Code:")
-                        text: page.pages(page.stat("Statm", "Text"))
+                        text: page.memory("Text")
                     }
                     QQC2.Label {
                         Kirigami.FormData.label: qsTr("Data and stack:")
-                        text: page.pages(page.stat("Statm", "Data"))
+                        text: page.memory("Data")
                     }
 
                     Kirigami.Separator {
@@ -551,27 +682,29 @@ Kirigami.Page {
                     RowLayout {
                         anchors.fill: parent
                         spacing: Kirigami.Units.smallSpacing
-                        QQC2.ButtonGroup { id: fdFilter }
+                        QQC2.ButtonGroup { id: fdFilterGroup }
                         QQC2.ToolButton {
-                            id: fdAll
                             text: qsTr("All")
                             checkable: true
-                            checked: true
-                            QQC2.ButtonGroup.group: fdFilter
+                            checked: page.fdFilter === "all"
+                            QQC2.ButtonGroup.group: fdFilterGroup
+                            onClicked: page.fdFilter = "all"
                         }
                         QQC2.ToolButton {
-                            id: fdFiles
                             text: qsTr("Files")
                             icon.name: "text-x-generic"
                             checkable: true
-                            QQC2.ButtonGroup.group: fdFilter
+                            checked: page.fdFilter === "files"
+                            QQC2.ButtonGroup.group: fdFilterGroup
+                            onClicked: page.fdFilter = "files"
                         }
                         QQC2.ToolButton {
-                            id: fdSockets
                             text: qsTr("Sockets")
                             icon.name: "network-connect"
                             checkable: true
-                            QQC2.ButtonGroup.group: fdFilter
+                            checked: page.fdFilter === "sockets"
+                            QQC2.ButtonGroup.group: fdFilterGroup
+                            onClicked: page.fdFilter = "sockets"
                         }
                         Item { Layout.fillWidth: true }
                     }
@@ -584,43 +717,45 @@ Kirigami.Page {
                     ListView {
                         id: fdList
                         clip: true
-                        model: page.descriptors.filter(d => fdAll.checked
-                            || (fdSockets.checked && d.kind === "socket")
-                            || (fdFiles.checked && d.kind !== "socket"))
+                        model: fdModel
                         delegate: QQC2.ItemDelegate {
                             id: fdItem
-                            required property var modelData
+                            required property string fd
+                            required property string target
+                            required property real size
+                            required property string kind
                             width: ListView.view.width
                             leftPadding: Kirigami.Units.largeSpacing * 2
                             rightPadding: Kirigami.Units.largeSpacing * 2
+                            Accessible.name: qsTr("File descriptor %1: %2").arg(fdItem.fd).arg(fdItem.target)
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.largeSpacing
                                 QQC2.Label {
-                                    text: fdItem.modelData.fd
+                                    text: fdItem.fd
                                     font: Kirigami.Theme.fixedWidthFont
                                     horizontalAlignment: Text.AlignRight
                                     color: Kirigami.Theme.disabledTextColor
                                     Layout.preferredWidth: Kirigami.Units.gridUnit * 2
                                 }
                                 Kirigami.Icon {
-                                    source: page.descriptorIcon(fdItem.modelData.kind)
+                                    source: page.descriptorIcon(fdItem.kind)
                                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                                 }
                                 QQC2.Label {
-                                    text: fdItem.modelData.target
+                                    text: fdItem.target
                                     elide: Text.ElideMiddle
                                     Layout.fillWidth: true
                                 }
                                 QQC2.Label {
-                                    visible: fdItem.modelData.size > 0
-                                    text: Format.bytes(fdItem.modelData.size)
+                                    visible: fdItem.size > 0
+                                    text: Format.bytes(fdItem.size)
                                     color: Kirigami.Theme.disabledTextColor
                                 }
                             }
-                            QQC2.ToolTip.visible: hovered && fdItem.modelData.target.length > 0
+                            QQC2.ToolTip.visible: hovered && fdItem.target.length > 0
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            QQC2.ToolTip.text: fdItem.modelData.target
+                            QQC2.ToolTip.text: fdItem.target
                         }
 
                         Kirigami.PlaceholderMessage {
@@ -646,6 +781,7 @@ Kirigami.Page {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.min(parent.width, Kirigami.Units.gridUnit * 18)
                         placeholderText: qsTr("Filter variables…")
+                        onTextChanged: page.fillEnv()
                     }
                 }
 
@@ -656,26 +792,25 @@ Kirigami.Page {
                     ListView {
                         id: envList
                         clip: true
-                        model: {
-                            const t = envSearch.text.toLowerCase()
-                            return t ? page.env.filter(e => (e.name + "=" + e.value).toLowerCase().indexOf(t) >= 0) : page.env
-                        }
+                        model: envModel
                         delegate: QQC2.ItemDelegate {
                             id: envItem
-                            required property var modelData
+                            required property string name
+                            required property string value
                             width: ListView.view.width
                             leftPadding: Kirigami.Units.largeSpacing * 2
                             rightPadding: Kirigami.Units.largeSpacing * 2
+                            Accessible.name: envItem.name + "=" + envItem.value
                             contentItem: ColumnLayout {
                                 spacing: 0
                                 QQC2.Label {
-                                    text: envItem.modelData.name
+                                    text: envItem.name
                                     font.bold: true
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
                                 Kirigami.SelectableLabel {
-                                    text: envItem.modelData.value
+                                    text: envItem.value
                                     font: Kirigami.Theme.fixedWidthFont
                                     wrapMode: Text.WrapAnywhere
                                     Layout.fillWidth: true
@@ -695,12 +830,15 @@ Kirigami.Page {
             }
 
             MonoText {
+                active: tabs.currentIndex === 3
                 text: page.proc ? String(page.proc.Maps || "") : ""
             }
             MonoText {
+                active: tabs.currentIndex === 4
                 text: page.proc ? String(page.proc.Stack || "") : ""
             }
             MonoText {
+                active: tabs.currentIndex === 5
                 text: page.proc ? String(page.proc.Status || "") : ""
             }
         }

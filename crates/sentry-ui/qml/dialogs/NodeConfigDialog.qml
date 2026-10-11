@@ -28,18 +28,23 @@ Kirigami.Dialog {
     /// Bumped when the form shows another configuration: replies to an
     /// earlier Apply then leave the form alone.
     property int generation: 0
+    /// The node sent a configuration that can be edited (a JSON object).
+    property bool configValid: true
+    /// Replies may arrive after the dialog is gone.
+    property var _life: ({ alive: true })
+    Component.onDestruction: _life.alive = false
 
     readonly property bool hasServer: dialog.config.Server !== null && typeof dialog.config.Server === "object"
     /// Current form values, by dotted JSON path.
     readonly property var values: dialog.readForm()
     readonly property var changedKeys: Object.keys(dialog.values).filter(k => dialog.values[k] !== dialog.initial[k])
-    readonly property bool addressValid: !dialog.hasServer || String(dialog.values["Server.Address"] || "").trim().length > 0
+    readonly property bool addressValid: String(dialog.values["Server.Address"] || "").trim().length > 0
     readonly property bool serverChanged: dialog.changedKeys.some(k => k.startsWith("Server.Address") || k.startsWith("Server.Authentication"))
-    readonly property bool tls: authCombo.currentIndex > 0
+    readonly property bool tls: authCombo.currentValue === "tls-simple" || authCombo.currentValue === "tls-mutual"
 
     readonly property var monitorMethods: [
-        { value: "ebpf", text: qsTr("eBPF (recommended)") },
         { value: "proc", text: qsTr("/proc") },
+        { value: "ebpf", text: qsTr("eBPF") },
         { value: "audit", text: qsTr("Audit") }
     ]
     readonly property var logLevels: [
@@ -64,7 +69,8 @@ Kirigami.Dialog {
     ]
     readonly property var firewalls: [
         { value: "nftables", text: qsTr("nftables") },
-        { value: "iptables", text: qsTr("iptables") }
+        { value: "iptables", text: qsTr("iptables") },
+        { value: "none", text: qsTr("None (leave the system firewall alone)") }
     ]
 
     title: dialog.node
@@ -81,7 +87,8 @@ Kirigami.Dialog {
         Kirigami.Action {
             text: applyAll.checked ? qsTr("Apply to All Nodes") : qsTr("Apply")
             icon.name: "dialog-ok-apply"
-            enabled: dialog.node !== "" && !dialog.busy && dialog.addressValid && dialog.changedKeys.length > 0
+            enabled: dialog.node !== "" && dialog.configValid && !dialog.busy && dialog.addressValid
+                && dialog.changedKeys.length > 0
             onTriggered: dialog.apply()
         }
     ]
@@ -115,8 +122,17 @@ Kirigami.Dialog {
         return s.length > 0 && consumed === s.length ? total : NaN
     }
 
-    function setCombo(combo, value) {
-        combo.currentIndex = Math.max(0, combo.indexOfValue(value))
+    /// Shows `value` in `combo`, whose choices are `list` ([{value, text}]).
+    /// A value that is not one of them is added as is, so that it is kept.
+    function setCombo(combo, list, value) {
+        const i = list.findIndex(o => o.value === value)
+        if (i >= 0 || value === undefined || value === null || value === "") {
+            combo.model = list
+            combo.currentIndex = Math.max(0, i)
+        } else {
+            combo.model = list.concat([{ value: value, text: String(value) }])
+            combo.currentIndex = list.length
+        }
     }
 
     function setEditable(combo, value) {
@@ -134,20 +150,30 @@ Kirigami.Dialog {
         dialog.open()
     }
 
-    /// Loads the configuration of `addr` into the form, with the daemon's
-    /// defaults for missing keys.
+    function isObject(v) {
+        return v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v)
+    }
+
+    /// Loads the configuration of `addr` into the form, with the values the
+    /// daemons use for missing keys.
     function load(addr) {
         // an Apply still running is for the previous configuration
         dialog.generation++
         dialog.busy = false
         let cfg = {}
         let logLevel = 1
+        let local = false
         dialog.nodeName = ""
+        dialog.configValid = true
         if (addr) {
             const n = Api.call("node.get", { node: addr })
+            // a daemon that could not read its configuration file sends
+            // none: there is nothing to edit
+            dialog.configValid = n !== undefined && dialog.isObject(n.config)
             if (n) {
-                cfg = n.config !== null && typeof n.config === "object" ? n.config : {}
+                cfg = dialog.isObject(n.config) ? n.config : {}
                 logLevel = n.logLevel || 0
+                local = n.local === true
                 dialog.nodeName = n.name || ""
             }
         }
@@ -158,50 +184,55 @@ Kirigami.Dialog {
 
         // upstream labels "deny" as "drop"
         const action = cfg.DefaultAction === "drop" ? "deny" : cfg.DefaultAction
-        setCombo(actionCombo, action || "allow")
-        setCombo(methodCombo, cfg.ProcMonitorMethod || "ebpf")
+        setCombo(actionCombo, Format.actions, action || "allow")
+        setCombo(methodCombo, dialog.monitorMethods, cfg.ProcMonitorMethod || "proc")
         interceptUnknown.checked = cfg.InterceptUnknown === true
-        setCombo(logLevelCombo, cfg.LogLevel !== undefined ? Number(cfg.LogLevel) : logLevel)
-        logUtc.checked = cfg.LogUTC !== undefined ? cfg.LogUTC === true : true
+        setCombo(logLevelCombo, dialog.logLevels, cfg.LogLevel !== undefined && cfg.LogLevel !== null ? Number(cfg.LogLevel) : logLevel)
+        logUtc.checked = cfg.LogUTC === true
         logMicro.checked = cfg.LogMicro === true
 
+        // Without a Server section, the daemon got this application's
+        // address from its command line: applying adds one, with the
+        // address it uses (ours, for a daemon on this computer).
         const server = dialog.hasServer ? cfg.Server : {}
-        const auth = server.Authentication || {}
-        const tlsOpts = auth.TLSOptions || {}
-        addressCombo.model = [...new Set([server.Address || "", Api.status.address || "", "unix:///tmp/osui.sock"].filter(a => a))]
-        setEditable(addressCombo, server.Address || "")
+        const auth = dialog.isObject(server.Authentication) ? server.Authentication : {}
+        const tlsOpts = dialog.isObject(auth.TLSOptions) ? auth.TLSOptions : {}
+        const address = dialog.hasServer ? String(server.Address || "")
+            : local || !addr ? String(Api.status.address || "") : ""
+        addressCombo.model = [...new Set([address, Api.status.address || "", "unix:///tmp/osui.sock"].filter(a => a))]
+        setEditable(addressCombo, address)
         setEditable(logFileCombo, server.LogFile || "")
-        setCombo(authCombo, auth.Type || "simple")
+        setCombo(authCombo, dialog.authTypes, auth.Type || "simple")
         caCert.text = tlsOpts.CACert || ""
         serverCert.text = tlsOpts.ServerCert || ""
         clientCert.text = tlsOpts.ClientCert || ""
         clientKey.text = tlsOpts.ClientKey || ""
         skipVerify.checked = tlsOpts.SkipVerify === true
-        setCombo(clientAuthCombo, tlsOpts.ClientAuthType || "no-client-cert")
+        setCombo(clientAuthCombo, dialog.clientAuthTypes, tlsOpts.ClientAuthType || "no-client-cert")
 
-        const rules = cfg.Rules || {}
+        const rules = dialog.isObject(cfg.Rules) ? cfg.Rules : {}
         rulesPath.text = rules.Path || "/etc/opensnitchd/rules"
         checksums.checked = rules.EnableChecksums === true
 
-        const fw = cfg.FwOptions || {}
-        setCombo(firewallCombo, cfg.Firewall || "nftables")
+        const fw = dialog.isObject(cfg.FwOptions) ? cfg.FwOptions : {}
+        setCombo(firewallCombo, dialog.firewalls, cfg.Firewall || "nftables")
         const secs = durationSecs(fw.MonitorInterval)
         monitorInterval.value = isNaN(secs) ? 15 : Math.round(secs)
-        // checked: block traffic when the daemon dies (no queue bypass)
-        blockOnCrash.checked = fw.QueueBypass === false
+        // checked: block traffic when the daemon dies (no queue bypass,
+        // the daemons' default)
+        blockOnCrash.checked = fw.QueueBypass !== true
 
-        const internal = cfg.Internal || {}
+        const internal = dialog.isObject(cfg.Internal) ? cfg.Internal : {}
         flushConns.checked = internal.FlushConnsOnStart === true
         gcPercent.value = internal.GCPercent !== undefined ? Number(internal.GCPercent) : 100
-        const stats = cfg.Stats || {}
+        const stats = dialog.isObject(cfg.Stats) ? cfg.Stats : {}
         maxEvents.value = stats.MaxEvents !== undefined ? Number(stats.MaxEvents) : 250
         maxStats.value = stats.MaxStats !== undefined ? Number(stats.MaxStats) : 50
 
         dialog.initial = dialog.readForm()
     }
 
-    /// Form values by dotted JSON path (only the Server keys when the
-    /// configuration has a Server section).
+    /// Form values by dotted JSON path.
     function readForm() {
         const v = {
             "DefaultAction": actionCombo.currentValue,
@@ -218,66 +249,92 @@ Kirigami.Dialog {
             "Internal.FlushConnsOnStart": flushConns.checked,
             "Internal.GCPercent": gcPercent.value,
             "Stats.MaxEvents": maxEvents.value,
-            "Stats.MaxStats": maxStats.value
-        }
-        if (dialog.hasServer) {
-            v["Server.Address"] = addressCombo.editText.trim()
-            v["Server.LogFile"] = logFileCombo.editText.trim()
-            v["Server.Authentication.Type"] = authCombo.currentValue
-            v["Server.Authentication.TLSOptions.CACert"] = caCert.text
-            v["Server.Authentication.TLSOptions.ServerCert"] = serverCert.text
-            v["Server.Authentication.TLSOptions.ClientCert"] = clientCert.text
-            v["Server.Authentication.TLSOptions.ClientKey"] = clientKey.text
-            v["Server.Authentication.TLSOptions.SkipVerify"] = skipVerify.checked
-            v["Server.Authentication.TLSOptions.ClientAuthType"] = clientAuthCombo.currentValue
+            "Stats.MaxStats": maxStats.value,
+            "Server.Address": addressCombo.editText.trim(),
+            "Server.LogFile": logFileCombo.editText.trim(),
+            "Server.Authentication.Type": authCombo.currentValue,
+            "Server.Authentication.TLSOptions.CACert": caCert.text,
+            "Server.Authentication.TLSOptions.ServerCert": serverCert.text,
+            "Server.Authentication.TLSOptions.ClientCert": clientCert.text,
+            "Server.Authentication.TLSOptions.ClientKey": clientKey.text,
+            "Server.Authentication.TLSOptions.SkipVerify": skipVerify.checked,
+            "Server.Authentication.TLSOptions.ClientAuthType": clientAuthCombo.currentValue
         }
         return v
     }
 
     /// `base` (a node's configuration) with the form values of `keys`.
     function build(base, keys) {
-        const cfg = JSON.parse(JSON.stringify(base !== null && typeof base === "object" ? base : {}))
+        const cfg = JSON.parse(JSON.stringify(base))
         for (const k of keys) {
-            if (k.startsWith("Server.") && (cfg.Server === null || typeof cfg.Server !== "object")) {
-                continue
-            }
             dialog.setPath(cfg, k, dialog.values[k])
         }
         return cfg
     }
 
+    /// The configuration to send to `addr`, or an error message. Only the
+    /// changed settings are written, on top of each node's own
+    /// configuration: other keys, and defaults the daemon applies to
+    /// missing keys, are left as they are.
+    function configFor(addr) {
+        if (addr === dialog.node) {
+            // without a Server section the daemon would forget the address
+            // it was started with: add it
+            const keys = dialog.hasServer ? dialog.changedKeys
+                : dialog.changedKeys.concat(dialog.changedKeys.indexOf("Server.Address") < 0 ? ["Server.Address"] : [])
+            return { config: dialog.build(dialog.config, keys) }
+        }
+        const n = Api.call("node.get", { node: addr })
+        const name = n && n.name ? n.name : addr
+        if (!n) {
+            return { error: qsTr("%1: unknown node").arg(addr) }
+        }
+        if (!dialog.isObject(n.config)) {
+            return { error: qsTr("%1: this node did not send a readable configuration").arg(name) }
+        }
+        if (!dialog.isObject(n.config.Server)) {
+            return { error: qsTr("%1: its configuration has no Server section; configure this node on its own").arg(name) }
+        }
+        return { config: dialog.build(n.config, dialog.changedKeys) }
+    }
+
     function apply() {
-        // Only the changed settings are written, on top of each node's own
-        // configuration: other keys, and defaults the daemon applies to
-        // missing keys, are left as they are.
         const targets = applyAll.checked ? dialog.onlineNodes.map(n => n.addr) : [dialog.node]
-        const configs = targets.map(addr => {
-            if (addr === dialog.node) {
-                return dialog.build(dialog.config, dialog.changedKeys)
-            }
-            const n = Api.call("node.get", { node: addr })
-            return n ? dialog.build(n.config, dialog.changedKeys) : null
-        })
+        const configs = targets.map(addr => dialog.configFor(addr))
+        // A daemon whose server settings change disconnects before it
+        // replies (OpenSnitch daemons): it is reconnecting, not failing.
+        const reconnects = dialog.serverChanged || !dialog.hasServer
+        const life = dialog._life
         dialog.busy = true
         dialog.errorText = ""
         let pending = targets.length
         const errors = []
+        const reconnecting = []
         const generation = dialog.generation
         const name = dialog.nodeName || dialog.node
         /// The form still shows this configuration (else, its errors go to
-        /// passive notifications).
+        /// a passive notification).
         const current = () => generation === dialog.generation
         const done = () => {
-            if (--pending > 0) {
+            if (--pending > 0 || !life.alive) {
                 return
             }
             if (errors.length === 0) {
                 dialog.saved()
-                applicationWindow().showPassiveNotification(targets.length > 1
-                    ? qsTr("Configuration applied to %n node(s)", "", targets.length)
-                    : qsTr("Configuration applied to %1").arg(name))
+                if (reconnecting.length > 0) {
+                    applicationWindow().showPassiveNotification(reconnecting.length > 1
+                        ? qsTr("%n node(s) are reconnecting with the new server settings", "", reconnecting.length)
+                        : qsTr("%1 is reconnecting with the new server settings").arg(reconnecting[0]))
+                } else {
+                    applicationWindow().showPassiveNotification(targets.length > 1
+                        ? qsTr("Configuration applied to %n node(s)", "", targets.length)
+                        : qsTr("Configuration applied to %1").arg(name))
+                }
             }
             if (!current()) {
+                if (errors.length > 0) {
+                    applicationWindow().showPassiveNotification(qsTr("The configuration could not be applied:\n%1").arg(errors.join("\n")), "long")
+                }
                 return
             }
             dialog.busy = false
@@ -288,18 +345,20 @@ Kirigami.Dialog {
             dialog.close()
         }
         targets.forEach((addr, i) => {
-            if (!configs[i]) {
-                errors.push(qsTr("%1: unknown node").arg(addr))
+            if (configs[i].error) {
+                errors.push(configs[i].error)
                 done()
                 return
             }
-            Api.request("node.setConfig", { node: addr, config: configs[i] }, (ok, result) => {
-                if (!ok) {
-                    errors.push(String(result))
+            Api.request("node.setConfig", { node: addr, config: configs[i].config }, (ok, result) => {
+                const text = String(result)
+                if (!ok && reconnects && /disconnected before replying|timeout waiting/.test(text)) {
+                    reconnecting.push(addr === dialog.node ? (dialog.nodeName || addr) : addr)
+                } else if (!ok) {
+                    errors.push(text)
                 }
                 done()
-                return current() // errors shown in the form
-            }, dialog)
+            }, true)
         })
     }
 
@@ -314,9 +373,23 @@ Kirigami.Dialog {
         }
 
         Kirigami.InlineMessage {
+            visible: dialog.node !== "" && !dialog.configValid
+            type: Kirigami.MessageType.Error
+            text: qsTr("This node did not send a readable configuration: it can't be edited here.")
+            Layout.fillWidth: true
+        }
+
+        Kirigami.InlineMessage {
             visible: dialog.errorText.length > 0
             type: Kirigami.MessageType.Error
             text: qsTr("The configuration could not be applied:\n%1").arg(dialog.errorText)
+            Layout.fillWidth: true
+        }
+
+        Kirigami.InlineMessage {
+            visible: dialog.node !== "" && dialog.configValid && !dialog.hasServer
+            type: Kirigami.MessageType.Warning
+            text: qsTr("This configuration has no Server section: the daemon was given the address of this application on its command line. Applying adds a Server section with the address below; without one, the daemon would forget the address and disconnect.")
             Layout.fillWidth: true
         }
 
@@ -378,6 +451,13 @@ Kirigami.Dialog {
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
+            QQC2.Label {
+                text: qsTr("Sentry daemons only have /proc; OpenSnitch daemons fall back to it when another method fails.")
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
 
             QQC2.CheckBox {
                 id: interceptUnknown
@@ -406,7 +486,6 @@ Kirigami.Dialog {
                 id: logFileCombo
                 Kirigami.FormData.label: qsTr("File:")
                 editable: true
-                enabled: dialog.hasServer
                 model: ["/var/log/opensnitchd.log", "/dev/stdout"]
                 Layout.fillWidth: true
             }
@@ -427,24 +506,14 @@ Kirigami.Dialog {
                 Kirigami.FormData.label: qsTr("Connection to the GUI")
             }
 
-            QQC2.Label {
-                visible: !dialog.hasServer
-                Kirigami.FormData.label: qsTr("Server:")
-                text: qsTr("This configuration has no Server section: the daemon uses its defaults.")
-                wrapMode: Text.Wrap
-                color: Kirigami.Theme.disabledTextColor
-                Layout.fillWidth: true
-            }
-
             QQC2.ComboBox {
                 id: addressCombo
                 Kirigami.FormData.label: qsTr("Address:")
-                visible: dialog.hasServer
                 editable: true
                 Layout.fillWidth: true
             }
             QQC2.Label {
-                visible: dialog.hasServer && !dialog.addressValid
+                visible: !dialog.addressValid
                 text: qsTr("The address can't be empty.")
                 color: Kirigami.Theme.negativeTextColor
                 font: Kirigami.Theme.smallFont
@@ -453,7 +522,6 @@ Kirigami.Dialog {
             QQC2.ComboBox {
                 id: authCombo
                 Kirigami.FormData.label: qsTr("Authentication:")
-                visible: dialog.hasServer
                 model: dialog.authTypes
                 textRole: "text"
                 valueRole: "value"
@@ -463,7 +531,6 @@ Kirigami.Dialog {
             QQC2.TextField {
                 id: caCert
                 Kirigami.FormData.label: qsTr("CA certificate:")
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 placeholderText: qsTr("Path on the node")
                 Layout.fillWidth: true
@@ -471,7 +538,6 @@ Kirigami.Dialog {
             QQC2.TextField {
                 id: serverCert
                 Kirigami.FormData.label: qsTr("Server certificate:")
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 placeholderText: qsTr("Path on the node")
                 Layout.fillWidth: true
@@ -479,7 +545,6 @@ Kirigami.Dialog {
             QQC2.TextField {
                 id: clientCert
                 Kirigami.FormData.label: qsTr("Client certificate:")
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 placeholderText: qsTr("Path on the node")
                 Layout.fillWidth: true
@@ -487,7 +552,6 @@ Kirigami.Dialog {
             QQC2.TextField {
                 id: clientKey
                 Kirigami.FormData.label: qsTr("Client key:")
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 placeholderText: qsTr("Path on the node")
                 Layout.fillWidth: true
@@ -495,7 +559,6 @@ Kirigami.Dialog {
             QQC2.ComboBox {
                 id: clientAuthCombo
                 Kirigami.FormData.label: qsTr("Client authentication:")
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 model: dialog.clientAuthTypes
                 textRole: "text"
@@ -504,7 +567,6 @@ Kirigami.Dialog {
             }
             QQC2.CheckBox {
                 id: skipVerify
-                visible: dialog.hasServer
                 enabled: dialog.tls
                 text: qsTr("Don't verify the certificates")
             }

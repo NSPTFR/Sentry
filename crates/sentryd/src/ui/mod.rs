@@ -371,6 +371,10 @@ impl Client {
                     crate::error!("[client] error loading config file: {}", e);
                     self.send_warning_alert(&e);
                 }
+                if reload {
+                    // The GUI edits its copy of the file: keep it current.
+                    self.resubscribe();
+                }
             }
             Err(e) => crate::warning!(
                 "[config] Error loading configuration from disk {}: {}",
@@ -410,7 +414,7 @@ impl Client {
     }
 
     /// Applies a new configuration, reloading only what changed.
-    pub fn apply_configuration(&self, reload: bool, mut new: Config) -> Result<(), String> {
+    pub fn apply_configuration(&self, reload: bool, new: Config) -> Result<(), String> {
         // May run on watcher threads: tasks need the runtime in scope.
         let _rt = self.rt.enter();
         let old = self.config.read().clone();
@@ -466,12 +470,15 @@ impl Client {
             }
         }
 
-        let reload_proc = old.proc_monitor_method.is_empty() || new.proc_monitor_method != old.proc_monitor_method;
+        // The configuration keeps the method as written (this daemon only
+        // has "proc"), so an unchanged method is not a reload. An
+        // unsupported one is a warning, not an error: the rest of the
+        // configuration is applied and saved.
+        let reload_proc = !reload || new.proc_monitor_method != old.proc_monitor_method;
         if reload_proc {
             if let Err(e) = procmon::set_monitor_method(&new.proc_monitor_method) {
                 crate::warning!("{}", e);
-                new.proc_monitor_method = procmon::METHOD_PROC.into();
-                err = Some(e);
+                self.send_warning_alert(&e);
             }
         }
 
