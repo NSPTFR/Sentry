@@ -24,7 +24,7 @@ struct Args {
     /// Process monitor method. Only "proc" is supported.
     #[arg(long, default_value = "")]
     process_monitor_method: String,
-    /// UI gRPC service address (unix:///path, unix-abstract:name or host:port).
+    /// UI gRPC service address (unix:///path, unix-abstract:name, unix:@name or host:port).
     #[arg(long, default_value = "")]
     ui_socket: String,
     /// Netfilter queue number (overrides FwOptions.QueueNum when > 0).

@@ -173,7 +173,7 @@ Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 
 `default-config.json` uses the same schema as OpenSnitch. Notable keys:
 
-- `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` or `host:port`.
+- `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` (also `unix:@name`) or `host:port`.
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's
