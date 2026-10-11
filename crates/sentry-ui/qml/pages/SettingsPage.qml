@@ -1011,8 +1011,15 @@ Kirigami.Page {
                         Kirigami.Action {
                             text: qsTr("Try Again")
                             icon.name: "view-refresh"
-                            // settings.set opens the configured file again
-                            onTriggered: Api.call("settings.set", page.saved)
+                            // settings.set opens the configured file again;
+                            // the core's settings, not this page's snapshot
+                            // (e.g. a remembered pause changed since)
+                            onTriggered: {
+                                const current = Api.call("settings.get")
+                                if (current) {
+                                    Api.call("settings.set", current)
+                                }
+                            }
                         }
                     ]
                 }
