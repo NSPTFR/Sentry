@@ -17,6 +17,12 @@ Kirigami.Dialog {
     property var onlineNodes: []
     /// Display name of a node address.
     property var nodeName: addr => addr
+    /// Whether a node address is a daemon on this host (its uids are this
+    /// host's users).
+    property var isLocal: addr => false
+
+    /// "Edit in Rule Editor…": the full editor, filled with this rule.
+    signal editRequested(string node, var rule)
 
     property string action: ""
     property string duration: "always"
@@ -30,9 +36,11 @@ Kirigami.Dialog {
     property var preview: null
     property var targets: []
     property bool saving: false
+    /// Why the daemons would refuse the rule (rules.validate), or "".
+    property string ruleError: ""
 
     readonly property bool nodeOnline: onlineNodes.indexOf(event.node) >= 0
-    readonly property bool canSave: preview !== null && !saving
+    readonly property bool canSave: preview !== null && !saving && ruleError.length === 0
         && (allNodes ? onlineNodes.length > 0 : nodeOnline)
     readonly property bool targetIsDestination: /^(dst_ip|simple_host|regex_host:|regex_ip:|dst_network:)/.test(target)
 
@@ -40,6 +48,17 @@ Kirigami.Dialog {
     preferredWidth: Kirigami.Units.gridUnit * 32
     standardButtons: Kirigami.Dialog.Cancel
     customFooterActions: [
+        Kirigami.Action {
+            text: qsTr("Edit in Rule Editor…")
+            icon.name: "document-edit"
+            tooltip: qsTr("Refine this rule with every condition the rule editor offers")
+            enabled: dialog.preview !== null
+            onTriggered: {
+                const rule = dialog.preview.rule
+                dialog.close()
+                dialog.editRequested(dialog.event.node || "", rule)
+            }
+        },
         Kirigami.Action {
             text: qsTr("Create Rule")
             icon.name: "dialog-ok-apply"
@@ -81,6 +100,8 @@ Kirigami.Dialog {
             dialog.action = p.answer.action
             dialog.target = p.answer.target
         }
+        const v = p ? Api.call("rules.validate", { rule: p.rule }) : undefined
+        dialog.ruleError = v && v.valid === false ? String(v.error || "") : ""
     }
 
     function save() {
@@ -99,8 +120,7 @@ Kirigami.Dialog {
     /// The uid, with the user name for local nodes: uids belong to the
     /// daemon's host.
     function userText(uid) {
-        const local = String(dialog.event.node || "").startsWith("unix:")
-        const name = local ? Api.call("users.name", { uid: Number(uid) }) : null
+        const name = dialog.isLocal(dialog.event.node || "") ? Api.call("users.name", { uid: Number(uid) }) : null
         return name ? qsTr("%1 (%2)").arg(uid).arg(name) : String(uid)
     }
 
@@ -121,7 +141,10 @@ Kirigami.Dialog {
     }
 
     readonly property var durations: Format.durations.filter(d => d.value !== "once")
-    readonly property var targetItems: dialog.targets.map(t => ({ value: t.key, text: dialog.targetText(t) }))
+    /// Targets with something to match (e.g. no executable for a kernel
+    /// connection).
+    readonly property var targetItems: dialog.targets.filter(t => String(t.data || "").length > 0 || t.key === dialog.target)
+        .map(t => ({ value: t.key, text: dialog.targetText(t) }))
 
     ColumnLayout {
         spacing: 0
@@ -132,6 +155,15 @@ Kirigami.Dialog {
             type: Kirigami.MessageType.Warning
             visible: !dialog.allNodes && !dialog.nodeOnline
             text: qsTr("%1 is not connected: the rule can't be sent to it.").arg(dialog.nodeName(dialog.event.node || ""))
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            Layout.margins: Kirigami.Units.largeSpacing
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+            type: Kirigami.MessageType.Error
+            visible: dialog.ruleError.length > 0
+            text: qsTr("This rule can't be created: %1. Choose something else to match.").arg(dialog.ruleError)
         }
 
         Kirigami.FormLayout {

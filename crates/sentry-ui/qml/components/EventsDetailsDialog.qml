@@ -12,20 +12,38 @@ Kirigami.Dialog {
     property var event: ({})
     /// Display name of a node address.
     property var nodeName: addr => addr
+    /// Whether a node address is a daemon on this host (its uids are this
+    /// host's users).
+    property var isLocal: addr => false
     /// Whether the event's node is connected (process details need it).
     property bool nodeOnline: false
     property bool multipleNodes: false
 
     signal createRuleRequested(var event)
+    signal editRuleRequested(var event)
     signal copyRequested(string text)
 
     readonly property string process: event.process || ""
     readonly property string host: event.dst_host || ""
+    /// Width of the values that wrap: without a limit, a long command line
+    /// would widen the dialog to the window instead of wrapping.
+    readonly property real valueWidth: Kirigami.Units.gridUnit * 22
 
     title: qsTr("Connection Details")
     preferredWidth: Kirigami.Units.gridUnit * 34
+    maximumHeight: parent ? Math.round(parent.height * 0.85) : absoluteMaximumHeight
     standardButtons: Kirigami.Dialog.Close
     customFooterActions: [
+        Kirigami.Action {
+            text: qsTr("Edit Rule…")
+            icon.name: "document-edit"
+            visible: (dialog.event.rule || "").length > 0
+            tooltip: qsTr("Edit the rule that matched this connection")
+            onTriggered: {
+                dialog.close()
+                dialog.editRuleRequested(dialog.event)
+            }
+        },
         Kirigami.Action {
             text: qsTr("Create Rule…")
             icon.name: "list-add"
@@ -46,13 +64,19 @@ Kirigami.Dialog {
             visible: (dialog.event.pid || 0) > 0
             enabled: dialog.nodeOnline
             text: qsTr("Process Details")
-            icon.name: "system-search"
+            icon.name: "view-process-tree"
             QQC2.ToolTip.text: dialog.nodeOnline ? qsTr("Inspect the running process") : qsTr("The node is not connected")
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
             onClicked: {
                 dialog.close()
-                applicationWindow().pushPage("ProcessDetailsPage", { node: dialog.event.node, pid: dialog.event.pid })
+                // the PID may belong to another program by now: the page
+                // says so
+                applicationWindow().pushPage("ProcessDetailsPage", {
+                    node: dialog.event.node,
+                    pid: dialog.event.pid,
+                    expectedPath: dialog.event.process || ""
+                })
             }
         }
     }
@@ -77,8 +101,7 @@ Kirigami.Dialog {
         if (e.uid === undefined || e.uid === null) {
             return ""
         }
-        const local = String(e.node || "").startsWith("unix:")
-        const name = local ? Api.call("users.name", { uid: e.uid }) : null
+        const name = dialog.isLocal(e.node || "") ? Api.call("users.name", { uid: e.uid }) : null
         return name ? qsTr("%1 (%2)").arg(e.uid).arg(name) : String(e.uid)
     }
 
@@ -127,12 +150,14 @@ Kirigami.Dialog {
                 spacing: 0
                 Kirigami.Heading {
                     Layout.fillWidth: true
+                    Layout.maximumWidth: dialog.valueWidth
                     level: 3
                     text: Format.basename(dialog.process) || qsTr("Unknown process")
                     elide: Text.ElideRight
                 }
                 QQC2.Label {
                     Layout.fillWidth: true
+                    Layout.maximumWidth: dialog.valueWidth
                     text: qsTr("%1 to %2").arg(String(dialog.event.protocol || "").toUpperCase())
                         .arg(dialog.hostPort(Format.destination(dialog.host, dialog.event.dst_ip), dialog.event.dst_port))
                     elide: Text.ElideMiddle
@@ -159,12 +184,14 @@ Kirigami.Dialog {
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Time:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 text: dialog.timeText(dialog.event)
                 wrapMode: Text.Wrap
             }
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Node:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 visible: dialog.multipleNodes
                 text: {
                     const addr = dialog.event.node || ""
@@ -176,6 +203,7 @@ Kirigami.Dialog {
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Rule:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 text: dialog.event.rule || qsTr("None")
                 wrapMode: Text.WrapAnywhere
             }
@@ -187,12 +215,14 @@ Kirigami.Dialog {
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Executable:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 text: dialog.process || qsTr("Unknown")
                 wrapMode: Text.WrapAnywhere
             }
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Command line:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 visible: text.length > 0
                 text: dialog.event.process_args || ""
                 wrapMode: Text.WrapAnywhere
@@ -200,6 +230,7 @@ Kirigami.Dialog {
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Working directory:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 visible: text.length > 0
                 text: dialog.event.process_cwd || ""
                 wrapMode: Text.WrapAnywhere
@@ -228,6 +259,7 @@ Kirigami.Dialog {
             Kirigami.SelectableLabel {
                 Kirigami.FormData.label: qsTr("Destination host:")
                 Layout.fillWidth: true
+                Layout.maximumWidth: dialog.valueWidth
                 visible: dialog.host.length > 0
                 text: dialog.host
                 wrapMode: Text.WrapAnywhere

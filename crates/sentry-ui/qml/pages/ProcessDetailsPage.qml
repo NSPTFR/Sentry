@@ -12,6 +12,9 @@ Kirigami.Page {
 
     property string node
     property int pid: 0
+    /// The executable that had this PID (e.g. in an old event), or "": a
+    /// warning says when the PID now belongs to another program.
+    property string expectedPath: ""
 
     /// Last result of the task (the daemon's procmon.Process JSON).
     property var proc: null
@@ -339,6 +342,15 @@ Kirigami.Page {
                 }
             ]
             Layout.fillWidth: true
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            type: Kirigami.MessageType.Warning
+            visible: page.expectedPath.length > 0 && page.path.length > 0 && page.path !== page.expectedPath
+            text: qsTr("PID %1 now belongs to %2, not to %3: that process has probably exited and its PID was reused.")
+                .arg(page.pid).arg(page.path).arg(page.expectedPath)
         }
 
         // header: icon, name, command line

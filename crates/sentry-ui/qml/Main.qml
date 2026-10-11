@@ -239,6 +239,7 @@ Kirigami.ApplicationWindow {
         { name: "NetstatPage", run: () => root.pushPage("NetstatPage", { node: "unix:/local" }) },
         { name: "PromptWindow", window: () => promptWindow, run: () => promptWindow.showPrompt(promptWindow.samplePrompt()) },
         { name: "PromptClosed", run: () => promptWindow.close() },
+        { name: "EventsPage-dialogs", run: () => root.showPage("EventsPage", { selftest: true }) },
         { name: "RulesPage-dialogs", run: () => root.showPage("RulesPage", { selftest: true }) },
         { name: "NodesPage-dialogs", run: () => root.showPage("NodesPage", { selftest: true }) },
         { name: "FirewallPage-dialogs", run: () => root.showPage("FirewallPage", { selftest: true }) }
