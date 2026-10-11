@@ -979,3 +979,307 @@ async fn prompt_display_deadline_checksums_and_previewed_timeout() {
     );
     core.stop();
 }
+
+/// A daemon that subscribes with `rules`, answers every notification and
+/// refuses rules whose name starts with "bad"; returns the core, the node
+/// and the notifications received.
+async fn rules_daemon(
+    dir: &std::path::Path,
+    rules: Vec<pb::Rule>,
+) -> (Arc<Core>, String, Arc<std::sync::Mutex<Vec<pb::Notification>>>) {
+    let sock = dir.join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.db.file = String::new();
+    let core: Arc<Core> = Core::new(settings, dir.join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let mut client = connect(sock).await;
+    client
+        .subscribe(pb::ClientConfig {
+            name: "host".into(),
+            config: "{}".into(),
+            rules,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let node = sentry_ui_core::nodes::LOCAL_ADDR.to_string();
+    let (tx, rx) = mpsc::channel::<pb::NotificationReply>(64);
+    tx.send(pb::NotificationReply::default()).await.unwrap();
+    let mut stream = client
+        .notifications(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    wait_for("notifier", || core.nodes.is_connected(&node).then_some(())).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        while let Some(Ok(n)) = stream.next().await {
+            let bad: Vec<&str> = n
+                .rules
+                .iter()
+                .map(|r| r.name.as_str())
+                .filter(|name| name.starts_with("bad"))
+                .collect();
+            let reply = pb::NotificationReply {
+                id: n.id,
+                code: if bad.is_empty() { 0 } else { 1 },
+                data: bad
+                    .iter()
+                    .map(|b| format!("cannot load {b}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            seen2.lock().unwrap().push(n);
+            tx.send(reply).await.unwrap();
+        }
+    });
+    (core, node, seen)
+}
+
+fn simple_rule(name: &str, operand: &str, data: &str) -> pb::Rule {
+    pb::Rule {
+        name: name.into(),
+        action: "allow".into(),
+        duration: "always".into(),
+        enabled: true,
+        created: 1_700_000_017,
+        operator: Some(pb::Operator {
+            r#type: "simple".into(),
+            operand: operand.into(),
+            data: data.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn names(rows: &[Value]) -> Vec<String> {
+    rows.iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// The rules search looks at values only; exact lookups; sorting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_search_lookup_and_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut re = simple_rule("b-host \"quoted\\", "dest.host", "^(|.*\\.)example\\.org$");
+    re.operator.as_mut().unwrap().r#type = "regexp".into();
+    re.created = 1_700_000_100;
+    re.duration = "1h".into();
+    let mut c = simple_rule("c-port", "dest.port", "1700");
+    c.action = "deny".into();
+    c.duration = "5m".into();
+    let (core, node, _) = rules_daemon(
+        dir.path(),
+        vec![simple_rule("a-curl", "process.path", "/usr/bin/curl"), re, c],
+    )
+    .await;
+    let search = |text: &str| names(&core.query("rules", &json!({"text": text})).unwrap());
+    // not key names, timestamps or JSON escapes
+    assert_eq!(search("operand"), Vec::<String>::new());
+    assert_eq!(search("1700000"), Vec::<String>::new());
+    assert_eq!(search("example\\.org"), vec!["b-host \"quoted\\"]);
+    assert_eq!(search("17"), vec!["c-port"]);
+    assert_eq!(search("DEST.PORT"), vec!["c-port"]);
+    assert_eq!(search("enabled").len(), 3);
+    assert_eq!(search("unix:/local").len(), 3);
+    // exact lookups, whatever the characters
+    let exists = |name: &str| core.call("rules.exists", json!({"node": node, "name": name})).unwrap();
+    assert_eq!(exists("b-host \"quoted\\"), true);
+    assert_eq!(exists("b-host"), false);
+    assert_eq!(
+        core.call("rules.exists", json!({"node": "nope", "name": "a-curl"}))
+            .unwrap(),
+        false
+    );
+    // sorting, within each node
+    let sorted = |sort: &str| names(&core.query("rules", &json!({"sort": sort})).unwrap());
+    assert_eq!(sorted("name"), vec!["a-curl", "b-host \"quoted\\", "c-port"]);
+    assert_eq!(sorted("created")[0], "b-host \"quoted\\");
+    assert_eq!(sorted("action")[2], "c-port");
+    assert_eq!(sorted("duration"), vec!["c-port", "b-host \"quoted\\", "a-curl"]);
+    assert!(core.query("rules", &json!({"sort": "bogus"})).is_err());
+    // last hit: from the stored events
+    let mut client = connect(dir.path().join("osui.sock")).await;
+    let hit = |rule: &str, time: &str| {
+        let mut e = event("x.org", "allow");
+        e.time = time.into();
+        e.rule.as_mut().unwrap().name = rule.into();
+        e
+    };
+    client
+        .ping(pb::PingRequest {
+            id: 1,
+            stats: Some(pb::Statistics {
+                events: vec![
+                    hit("c-port", "2026-10-11 09:00:00"),
+                    hit("a-curl", "2026-10-11 10:00:00"),
+                    hit("a-curl", "2026-10-11 08:00:00"),
+                ],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let rows = core.query("rules", &json!({"sort": "lastHit"})).unwrap();
+    assert_eq!(names(&rows), vec!["a-curl", "c-port", "b-host \"quoted\\"]);
+    assert_eq!(
+        (rows[0]["hits"].as_i64(), rows[0]["lastHit"].as_str()),
+        (Some(2), Some("2026-10-11 10:00:00"))
+    );
+    assert_eq!(
+        (rows[2]["hits"].as_i64(), rows[2]["lastHit"].as_str()),
+        (Some(0), Some(""))
+    );
+    // local node; host helpers for the rule editor
+    assert_eq!(core.query("nodes", &json!({})).unwrap()[0]["local"], true);
+    let users = core.call("users.list", json!({})).unwrap();
+    assert_eq!(users[0], json!({"name": "root", "uid": 0}));
+    let ifs = core.call("net.interfaces", json!({})).unwrap();
+    assert!(ifs
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["name"].is_string() && i["addresses"].is_array()));
+    assert_eq!(core.call("fs.isDir", json!({"path": dir.path()})).unwrap(), true);
+    assert_eq!(
+        core.call("fs.isDir", json!({"path": dir.path().join("s.json")}))
+            .unwrap(),
+        false
+    );
+    core.stop();
+}
+
+/// Import reads *.json only (also from the only node folder of an Export
+/// All), keeps disabled rules disabled, and lists only what the daemon
+/// accepted. Exports are private. Duplicates get distinct names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_import_export_and_duplicates() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut off = simple_rule("off", "dest.port", "22");
+    off.enabled = false;
+    let (core, node, seen) = rules_daemon(dir.path(), vec![simple_rule("a", "dest.port", "80"), off]).await;
+    let mut bus = core.bus.subscribe();
+    let run = |r: Value| r["pending"].as_u64().unwrap();
+
+    // export: a private folder per node
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let r = core.call("rules.export", json!({"dir": out})).unwrap();
+    assert_eq!(r["exported"], 2);
+    let sub = out.join("unix-local");
+    assert_eq!(std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o700);
+    assert!(!std::fs::read_to_string(sub.join("off.json"))
+        .unwrap()
+        .contains("enabled"));
+
+    // import from the Export All folder (one node), with stray files
+    std::fs::write(sub.join(".directory"), "[Desktop Entry]\n").unwrap();
+    std::fs::write(sub.join("README"), "not a rule").unwrap();
+    std::fs::create_dir(sub.join("old")).unwrap();
+    core.nodes.update(&node, |n| n.rules.clear());
+    let res = job_result(
+        &mut bus,
+        run(core.call("rules.import", json!({"dir": out, "all": true})).unwrap()),
+    )
+    .await;
+    assert_eq!(res["ok"], true, "{res}");
+    let rows = core.query("rules", &json!({})).unwrap();
+    assert_eq!(names(&rows), vec!["a", "off"]);
+    assert_eq!(rows[1]["enabled"], false);
+    let last = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.rules.len(), 2);
+    assert!(!last.rules.iter().find(|r| r.name == "off").unwrap().enabled);
+
+    // several node folders: the user has to pick one
+    std::fs::create_dir(out.join("ipv4-10-0-0-2")).unwrap();
+    std::fs::write(out.join("ipv4-10-0-0-2").join("x.json"), "{}").unwrap();
+    let e = core.call("rules.import", json!({"dir": out, "all": true})).unwrap_err();
+    assert!(e.contains("ipv4-10-0-0-2") && e.contains("unix-local"), "{e}");
+    assert!(core
+        .call("rules.import", json!({"dir": dir.path().join("none"), "all": true}))
+        .is_err());
+
+    // rules the daemon refuses are not listed
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    for name in ["bad-one", "good-one"] {
+        let j = sentry_ui_core::rulebuilder::rule_to_export_json(&simple_rule(name, "dest.port", "443"));
+        std::fs::write(src.join(format!("{name}.json")), j).unwrap();
+    }
+    let res = job_result(
+        &mut bus,
+        run(core.call("rules.import", json!({"dir": src, "all": true})).unwrap()),
+    )
+    .await;
+    assert_eq!(res["ok"], false);
+    assert!(res["error"].as_str().unwrap().contains("bad-one"), "{res}");
+    let listed = names(&core.query("rules", &json!({})).unwrap());
+    assert!(
+        listed.contains(&"good-one".to_string()) && !listed.contains(&"bad-one".to_string()),
+        "{listed:?}"
+    );
+
+    // duplicates picked together, or quickly one after the other, differ
+    let r0 = core
+        .call("rules.duplicate", json!({"node": node, "name": "a"}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, run(r0)).await["result"]["name"], "a-duplicated-0");
+    let r1 = core
+        .call(
+            "rules.duplicate",
+            json!({"node": node, "names": ["a", "a-duplicated-0"]}),
+        )
+        .unwrap();
+    let r2 = core
+        .call("rules.duplicate", json!({"node": node, "name": "a"}))
+        .unwrap();
+    let (t1, t2) = (run(r1), run(r2));
+    let (mut res1, mut res2) = (Value::Null, Value::Null);
+    while res1.is_null() || res2.is_null() {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.topic == "result" && ev.payload["token"] == t1 {
+            res1 = ev.payload;
+        } else if ev.topic == "result" && ev.payload["token"] == t2 {
+            res2 = ev.payload;
+        }
+    }
+    assert_eq!(
+        res1["result"]["names"],
+        json!(["a-duplicated-1", "a-duplicated-2"]),
+        "{res1}"
+    );
+    assert_eq!(res2["result"]["names"], json!(["a-duplicated-3"]), "{res2}");
+    let listed = names(&core.query("rules", &json!({})).unwrap());
+    assert_eq!(listed.iter().filter(|n| n.starts_with("a-duplicated-")).count(), 4);
+    core.stop();
+}
+
+/// Temporary rules saved or enabled from the GUI leave the list when the
+/// daemon drops them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_rules_leave_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, node, _) = rules_daemon(dir.path(), vec![]).await;
+    let mut bus = core.bus.subscribe();
+    let mut temp = sentry_ui_core::rulebuilder::rule_to_json(&simple_rule("temp", "dest.port", "80"));
+    temp["duration"] = json!("1s");
+    let r = core.call("rules.save", json!({"node": node, "rule": temp})).unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    let listed = || names(&core.query("rules", &json!({})).unwrap());
+    assert_eq!(listed(), vec!["temp"]);
+    wait_for("expiry", || listed().is_empty().then_some(())).await;
+    // a permanent rule stays
+    let r = core
+        .call("rules.save", json!({"node": node, "rule": sentry_ui_core::rulebuilder::rule_to_json(&simple_rule("perm", "dest.port", "81"))}))
+        .unwrap();
+    assert_eq!(job_result(&mut bus, r["pending"].as_u64().unwrap()).await["ok"], true);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(listed(), vec!["perm"]);
+    core.stop();
+}

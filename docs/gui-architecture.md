@@ -48,13 +48,19 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config |
 | `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause) |
 | `rules.get` | `{node, name}` | rule |
-| `rules.save` | `{node \| all:true, rule, oldName?}` | async; CHANGE_RULE (+ DELETE_RULE of `oldName` when renamed). Validated first. |
+| `rules.exists` | `{node, name}` | `true` if the node has that rule (exact name; no error for an unknown node) |
+| `rules.validate` | `{rule}` | `{valid, error?}`: the checks of `rules.save`, without sending |
+| `rules.save` | `{node \| all:true, rule, oldName?}` | async; CHANGE_RULE (+ DELETE_RULE of `oldName` when renamed). Validated first. Listed once the daemon accepted it |
 | `rules.enable` | `{node, name, enabled}` | async; ENABLE_RULE / DISABLE_RULE |
 | `rules.delete` | `{node, name}` | async; DELETE_RULE |
-| `rules.duplicate` | `{node, name}` | async; saves `<name>-duplicated-N` |
+| `rules.duplicate` | `{node, names: [] \| name}` | async; `{names, name}` (`name`: the first); saves copies named `<base>-duplicated-N`, unique among the node's rules and the copies being sent (also by earlier calls still running) |
 | `rules.exportText` | `{node, names: []}` | text for the clipboard (upstream JSON) |
-| `rules.export` | `{dir, node?, names?}` | `{exported}`; files `<dir>/<node-slug>/<rule>.json` |
-| `rules.import` | `{dir, node? \| all}` | async; one CHANGE_RULE with every rule file of `dir` |
+| `rules.export` | `{dir, node?, names?}` | `{exported}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700) |
+| `rules.import` | `{dir, node? \| all}` | async; `{nodes, rules}`. The `*.json` files of `dir`, or of its only subfolder with some (the Export All layout; several: an error naming them). One CHANGE_RULE per node; when the daemon refuses some, each rule is sent again alone: the error names the refused ones, and only the accepted ones are listed |
+| `users.name` | `{uid}` | the user name on this host, or `null` |
+| `users.list` | | `[{name, uid}]`: the users of this host (`/etc/passwd`), by uid |
+| `net.interfaces` | | `[{name, addresses: []}]`: the network interfaces of this host |
+| `fs.isDir` | `{path}` | whether `path` is a directory on this host |
 | `firewall.get` | `{node}` | the node's system firewall as JSON (system-fw.json keys) or `null` |
 | `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration |
 | `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling) |
@@ -73,8 +79,19 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
               "sensitive": false, "list": []}}
 ```
 
+- Missing fields take their protobuf defaults (as OpenSnitch exports
+  leave out false booleans): a rule without `enabled` is disabled.
 - Actions: `allow`, `deny`, `reject`.
-- Durations: `once`, `30s`, `5m`, `15m`, `30m`, `1h`, `12h`, `until restart`, `always`.
+- Durations: `once`, `30s`, `5m`, `15m`, `30m`, `1h`, `12h`, `until restart`, `always`,
+  or any Go duration the daemons accept (`1h30m`, `1.5h`, `90s`).
+- Simple and regexp conditions may have empty `data` (e.g. a connection
+  without host name), as in the daemons.
+- Temporary rules (a Go duration) leave the rules list when their duration
+  has elapsed since the daemon last applied them (saved, enabled, imported
+  or answered), as sentryd drops them; disabling one stops that.
+- The daemons check rules in the order of their names: a matching deny or
+  reject rule decides; a matching allow rule decides only if it has
+  `precedence` (priority), otherwise a later deny can still block.
 - Operator types: `simple`, `regexp`, `network`, `lists`, `range`, `list`. A `list` operator has `operand: "list"` and its conditions in `list`.
 - Operands are the daemon's:
   - `process.path`, `process.command`, `process.id`, `process.parent.path`, `process.env.NAME`, `process.hash.md5`, `process.hash.sha1`
@@ -90,9 +107,19 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 | `events` | `node, action, text, column, value, limit, offset` | `id, time, unixnano, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd` (newest first) |
 | `hosts`, `apps`, `addresses`, `ports`, `users`, `protocols`, `rules-hits` | `node, action, text, limit` | `what, hits, last, allowed, denied` (most hit first) |
 | `alerts` | `text, limit` | `id, time, node, type, action, priority, what, body` |
-| `nodes` | | `addr, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
-| `rules` | `node, text` | rule fields + `node, summary` |
+| `nodes` | | `addr, local, name, version, daemonVersion, online, lastSeen, logLevel, interception, firewallEnabled, firewallVersion, firewallType, rules, uptime, connections, dropped, accepted, ignored, dnsResponses, ruleHits, ruleMisses, config` |
+| `rules` | `node, text, sort` | rule fields + `node, summary`; with `sort: "lastHit"` also `hits, lastHit` (time of the last stored event, `""` if none) |
 | `firewall` | `node` | `group, chainIndex, ruleIndex, chain, table, family, hook, policy, uuid, enabled, description, expressions, target, targetParameters` |
+
+`nodes`: `local` is true for a daemon on this host (`nodes::is_local`, see
+Prompt): only then do this host's users, interfaces and folders apply to it.
+
+`rules`: `text` matches the values of a rule (node, name, description,
+action, duration, `enabled`/`disabled`, and the type, operand and data of
+each condition), not JSON key names or times. `sort` orders the rules of
+each node: `name` (default; the daemons' evaluation order), `created`
+(newest first), `action`, `duration` (shortest-lived first), `lastHit`
+(most recently matched first, from the stored events).
 
 The `column` param filters events on one column (e.g. `{column: "dst_host", value: "kde.org"}`); allowed columns are `node, action, rule, protocol, src_ip, dst_ip, dst_host, process, process_args, uid, dst_port`.
 

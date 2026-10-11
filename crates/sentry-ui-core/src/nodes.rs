@@ -5,7 +5,7 @@ use crate::bus::{self, Bus};
 use parking_lot::RwLock;
 use sentry_proto::protocol as pb;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -44,6 +44,7 @@ impl Node {
         let s = self.stats.as_ref();
         json!({
             "addr": self.addr,
+            "local": is_local(&self.addr),
             "name": self.name,
             "version": self.version,
             "daemonVersion": self.daemon_version,
@@ -80,6 +81,29 @@ struct Registry {
     nodes: BTreeMap<String, Node>,
     notifiers: HashMap<String, NotificationTx>,
     pending: HashMap<u64, (String, i32, Pending)>,
+    /// The expiry timer in force for each temporary rule, by (node, rule
+    /// name): the latest one scheduled.
+    expiry: HashMap<(String, String), u64>,
+    expiry_seq: u64,
+    /// Rule names taken by copies being sent, by (node, rule name).
+    reserved: HashSet<(String, String)>,
+}
+
+/// Why a rule change was not applied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChangeError {
+    /// The daemon refused it (its reply's message).
+    Refused(String),
+    /// No reply: the node is not connected, went away or timed out.
+    Link(String),
+}
+
+impl std::fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChangeError::Refused(e) | ChangeError::Link(e) => f.write_str(e),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -132,7 +156,13 @@ fn local_addresses() -> Vec<std::net::IpAddr> {
 }
 
 fn interface_addresses() -> Vec<std::net::IpAddr> {
-    let mut out = Vec::new();
+    interfaces().into_iter().flat_map(|(_, addrs)| addrs).collect()
+}
+
+/// This host's network interfaces and their addresses, in the system's
+/// order (interfaces without an address included).
+pub fn interfaces() -> Vec<(String, Vec<std::net::IpAddr>)> {
+    let mut out: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a linked list that is only read while
     // walking it, each address according to its family, then freed once.
@@ -142,18 +172,37 @@ fn interface_addresses() -> Vec<std::net::IpAddr> {
         }
         let mut p = ifap;
         while !p.is_null() {
+            let name = if (*p).ifa_name.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr((*p).ifa_name).to_string_lossy().into_owned()
+            };
             let sa = (*p).ifa_addr;
-            if !sa.is_null() {
+            let addr: Option<std::net::IpAddr> = if sa.is_null() {
+                None
+            } else {
                 match i32::from((*sa).sa_family) {
                     libc::AF_INET => {
                         let sin = &*(sa as *const libc::sockaddr_in);
-                        out.push(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into());
+                        Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into())
                     }
                     libc::AF_INET6 => {
                         let sin6 = &*(sa as *const libc::sockaddr_in6);
-                        out.push(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).into());
+                        Some(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).into())
                     }
-                    _ => {}
+                    _ => None,
+                }
+            };
+            let i = match out.iter().position(|(n, _)| *n == name) {
+                Some(i) => i,
+                None => {
+                    out.push((name, Vec::new()));
+                    out.len() - 1
+                }
+            };
+            if let Some(a) = addr {
+                if !out[i].1.contains(&a) {
+                    out[i].1.push(a);
                 }
             }
             p = (*p).ifa_next;
@@ -174,6 +223,9 @@ impl Nodes {
                 nodes: BTreeMap::new(),
                 notifiers: HashMap::new(),
                 pending: HashMap::new(),
+                expiry: HashMap::new(),
+                expiry_seq: 0,
+                reserved: HashSet::new(),
             })),
             bus,
             // OpenSnitch daemons post the results of tasks whose id is not
@@ -318,6 +370,112 @@ impl Nodes {
 
     pub fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends `rule` to `addr` (CHANGE_RULE). Once the daemon accepted it,
+    /// records it in the node's rules and schedules its expiry (see
+    /// [`Nodes::schedule_expiry`]). Does not publish the change.
+    pub async fn change_rule(&self, addr: &str, rule: &pb::Rule) -> Result<(), ChangeError> {
+        self.change_rules(addr, std::slice::from_ref(rule)).await
+    }
+
+    /// [`Nodes::change_rule`] for several rules in one CHANGE_RULE, as
+    /// upstream imports them. On an error reply none is recorded: the
+    /// daemon may have applied some of them.
+    pub async fn change_rules(&self, addr: &str, rules: &[pb::Rule]) -> Result<(), ChangeError> {
+        let ntf = pb::Notification {
+            r#type: pb::Action::ChangeRule as i32,
+            rules: rules.to_vec(),
+            ..Default::default()
+        };
+        let r = self
+            .request(addr, ntf, crate::api::REPLY_TIMEOUT)
+            .await
+            .map_err(|e| ChangeError::Link(e.to_string()))?;
+        if r.code == pb::NotificationReplyCode::Error as i32 {
+            return Err(ChangeError::Refused(r.data));
+        }
+        self.update(addr, |n| {
+            for rule in rules {
+                n.rules.insert(rule.name.clone(), rule.clone());
+            }
+        });
+        for rule in rules {
+            self.schedule_expiry(addr, rule);
+        }
+        Ok(())
+    }
+
+    /// Drops `rule` from the node's rules once its duration has elapsed,
+    /// as the daemon does with temporary rules (nobody is notified). Call
+    /// it whenever the daemon applied a rule (saved, enabled, answered):
+    /// the latest call for a rule name is the one in force, as in sentryd,
+    /// and a rule that is not an enabled temporary rule (e.g. disabled, or
+    /// now permanent) cancels a pending expiry. The rule is only dropped if
+    /// it still has the same duration. Needs a tokio runtime.
+    pub fn schedule_expiry(&self, addr: &str, rule: &pb::Rule) {
+        let after = if rule.enabled {
+            crate::rulebuilder::go_duration(&rule.duration)
+        } else {
+            None
+        };
+        self.expire_after(addr, rule, after);
+    }
+
+    fn expire_after(&self, addr: &str, rule: &pb::Rule, after: Option<std::time::Duration>) {
+        let key = (addr.to_string(), rule.name.clone());
+        let Some(after) = after else {
+            self.inner.write().expiry.remove(&key);
+            return;
+        };
+        let token = {
+            let mut r = self.inner.write();
+            r.expiry_seq += 1;
+            let token = r.expiry_seq;
+            r.expiry.insert(key.clone(), token);
+            token
+        };
+        let me = self.clone();
+        let duration = rule.duration.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let expired = {
+                let mut r = me.inner.write();
+                if r.expiry.get(&key) != Some(&token) {
+                    return;
+                }
+                r.expiry.remove(&key);
+                r.nodes
+                    .get_mut(&key.0)
+                    .filter(|n| n.rules.get(&key.1).is_some_and(|x| x.duration == duration))
+                    .and_then(|n| n.rules.remove(&key.1))
+                    .is_some()
+            };
+            if expired {
+                me.bus.publish(bus::TOPIC_RULES, json!({"node": key.0}));
+            }
+        });
+    }
+
+    /// Reserves for node `addr` the first of `candidates` that is neither
+    /// one of its rules nor reserved, until [`Nodes::release_names`]: rules
+    /// only enter the node's list once the daemon replied.
+    pub fn reserve_name(&self, addr: &str, mut candidates: impl Iterator<Item = String>) -> Option<String> {
+        let mut r = self.inner.write();
+        let Registry { nodes, reserved, .. } = &mut *r;
+        let rules = nodes.get(addr).map(|n| &n.rules);
+        let name = candidates.find(|c| {
+            !rules.is_some_and(|rs| rs.contains_key(c)) && !reserved.contains(&(addr.to_string(), c.clone()))
+        })?;
+        reserved.insert((addr.to_string(), name.clone()));
+        Some(name)
+    }
+
+    pub fn release_names(&self, addr: &str, names: &[String]) {
+        let mut r = self.inner.write();
+        for n in names {
+            r.reserved.remove(&(addr.to_string(), n.clone()));
+        }
     }
 
     fn send(&self, addr: &str, ntf: pb::Notification, pending: Pending) -> anyhow::Result<u64> {
@@ -495,5 +653,79 @@ mod tests {
             .request("nope", Default::default(), std::time::Duration::from_millis(10))
             .await
             .is_err());
+    }
+
+    fn temp_rule(name: &str, duration: &str) -> pb::Rule {
+        pb::Rule {
+            name: name.into(),
+            duration: duration.into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Temporary rules leave the list when they expire; the latest
+    /// schedule of a rule is the one in force.
+    #[tokio::test]
+    async fn temporary_rules_expire() {
+        let nodes = Nodes::new(Bus::new());
+        nodes.subscribe("n1", &Default::default());
+        let ms = std::time::Duration::from_millis;
+        let insert = |r: &pb::Rule| nodes.update("n1", |n| drop(n.rules.insert(r.name.clone(), r.clone())));
+        let has = |name: &str| nodes.get("n1").unwrap().rules.contains_key(name);
+        let a = temp_rule("a", "5m");
+        insert(&a);
+        nodes.expire_after("n1", &a, Some(ms(50)));
+        // saved again later: the first timer no longer applies
+        let b = temp_rule("b", "5m");
+        insert(&b);
+        nodes.expire_after("n1", &b, Some(ms(50)));
+        nodes.expire_after("n1", &b, Some(ms(300)));
+        // its duration changed meanwhile: kept
+        let c = temp_rule("c", "5m");
+        insert(&c);
+        nodes.expire_after("n1", &c, Some(ms(50)));
+        insert(&temp_rule("c", "always"));
+        // disabled (or made permanent): the expiry is cancelled
+        let mut d = temp_rule("d", "5m");
+        insert(&d);
+        nodes.expire_after("n1", &d, Some(ms(50)));
+        d.enabled = false;
+        nodes.schedule_expiry("n1", &d);
+        tokio::time::sleep(ms(150)).await;
+        assert!(!has("a"));
+        assert!(has("b") && has("c") && has("d"));
+        tokio::time::sleep(ms(300)).await;
+        assert!(!has("b"));
+        // permanent rules are never scheduled
+        nodes.schedule_expiry("n1", &temp_rule("e", "always"));
+        assert!(nodes.inner.read().expiry.is_empty());
+    }
+
+    #[test]
+    fn reserved_names() {
+        let nodes = Nodes::new(Bus::new());
+        nodes.subscribe(
+            "n1",
+            &pb::ClientConfig {
+                rules: vec![temp_rule("x-0", "always")],
+                ..Default::default()
+            },
+        );
+        let names = || (0..3).map(|i| format!("x-{i}"));
+        assert_eq!(nodes.reserve_name("n1", names()).as_deref(), Some("x-1"));
+        assert_eq!(nodes.reserve_name("n1", names()).as_deref(), Some("x-2"));
+        assert_eq!(nodes.reserve_name("n1", names()), None);
+        nodes.release_names("n1", &["x-1".into()]);
+        assert_eq!(nodes.reserve_name("n1", names()).as_deref(), Some("x-1"));
+        // another node has its own names
+        assert_eq!(nodes.reserve_name("n2", names()).as_deref(), Some("x-0"));
+    }
+
+    #[test]
+    fn interfaces_have_names() {
+        let ifs = interfaces();
+        assert!(ifs.iter().all(|(n, _)| !n.is_empty()));
+        assert!(ifs.iter().any(|(_, a)| a.iter().any(|ip| ip.is_loopback())));
     }
 }

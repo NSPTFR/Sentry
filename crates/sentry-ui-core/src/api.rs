@@ -341,27 +341,7 @@ impl Core {
             "events" => self.db().events(&filter).map_err(err),
             "alerts" => self.db().alerts(&filter).map_err(err),
             "nodes" => Ok(self.nodes.list().iter().map(|n| n.to_json()).collect()),
-            "rules" => {
-                let text = filter.text.unwrap_or_default().to_lowercase();
-                let nodes = match &filter.node {
-                    Some(n) if !n.is_empty() => vec![n.clone()],
-                    _ => self.nodes.addrs(),
-                };
-                let mut out = Vec::new();
-                for addr in nodes {
-                    let Some(n) = self.nodes.get(&addr) else { continue };
-                    for r in n.rules.values() {
-                        let mut j = rulebuilder::rule_to_json(r);
-                        if !text.is_empty() && !j.to_string().to_lowercase().contains(&text) {
-                            continue;
-                        }
-                        j["node"] = json!(addr);
-                        j["summary"] = json!(rulebuilder::describe(r));
-                        out.push(j);
-                    }
-                }
-                Ok(out)
-            }
+            "rules" => self.rules_rows(&filter, params),
             "firewall" => {
                 let addr = filter.node.ok_or("missing node")?;
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
@@ -372,6 +352,73 @@ impl Core {
             }
             other => Err(format!("unknown source {other}")),
         }
+    }
+
+    /// Rows of the "rules" source: `{node, text, sort}` (see
+    /// docs/gui-architecture.md), node by node.
+    fn rules_rows(&self, filter: &Filter, params: &Value) -> Result<Vec<Value>, String> {
+        let text = filter.text.clone().unwrap_or_default().to_lowercase();
+        let sort = params.get("sort").and_then(Value::as_str).unwrap_or("name");
+        if !["name", "created", "action", "duration", "lastHit"].contains(&sort) {
+            return Err(format!("unknown sort \"{sort}\""));
+        }
+        let nodes = match &filter.node {
+            Some(n) if !n.is_empty() => vec![n.clone()],
+            _ => self.nodes.addrs(),
+        };
+        let mut out = Vec::new();
+        for addr in nodes {
+            let Some(n) = self.nodes.get(&addr) else { continue };
+            let addr_lc = addr.to_lowercase();
+            let mut rules: Vec<&pb::Rule> = n
+                .rules
+                .values()
+                .filter(|r| text.is_empty() || addr_lc.contains(&text) || rulebuilder::search_text(r).contains(&text))
+                .collect();
+            // name order (the BTreeMap's) is the daemons' evaluation order
+            let hits: std::collections::HashMap<String, (i64, String)> = if sort == "lastHit" {
+                let f = Filter {
+                    node: Some(addr.clone()),
+                    limit: Some(100_000),
+                    ..Default::default()
+                };
+                self.db()
+                    .aggregate("rules-hits", &f)
+                    .map_err(err)?
+                    .into_iter()
+                    .map(|h| {
+                        let what = h["what"].as_str().unwrap_or("").to_string();
+                        let last = h["last"].as_str().unwrap_or("").to_string();
+                        (what, (h["hits"].as_i64().unwrap_or(0), last))
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            };
+            match sort {
+                "created" => rules.sort_by_key(|r| std::cmp::Reverse(r.created)),
+                "action" => rules.sort_by(|a, b| a.action.cmp(&b.action)),
+                "duration" => rules.sort_by_key(|r| rulebuilder::duration_rank(&r.duration)),
+                // most recently matched first, never matched last
+                "lastHit" => rules.sort_by(|a, b| {
+                    let last = |r: &pb::Rule| hits.get(&r.name).map(|h| h.1.clone()).unwrap_or_default();
+                    last(b).cmp(&last(a))
+                }),
+                _ => {}
+            }
+            for r in rules {
+                let mut j = rulebuilder::rule_to_json(r);
+                j["node"] = json!(addr);
+                j["summary"] = json!(rulebuilder::describe(r));
+                if sort == "lastHit" {
+                    let (count, last) = hits.get(&r.name).cloned().unwrap_or_default();
+                    j["hits"] = json!(count);
+                    j["lastHit"] = json!(last);
+                }
+                out.push(j);
+            }
+        }
+        Ok(out)
     }
 
     // ---- commands ----------------------------------------------------------
@@ -519,23 +566,9 @@ impl Core {
                 Ok(self.spawn_job(async move {
                     let mut errors = Vec::new();
                     for addr in &nodes {
-                        let ntf = pb::Notification {
-                            r#type: pb::Action::ChangeRule as i32,
-                            rules: vec![rule.clone()],
-                            ..Default::default()
-                        };
-                        match n.request(addr, ntf, REPLY_TIMEOUT).await {
-                            Ok(r) if r.code == pb::NotificationReplyCode::Error as i32 => {
-                                errors.push(format!("{addr}: {}", r.data));
-                                continue;
-                            }
-                            Ok(_) => n.update(addr, |node| {
-                                node.rules.insert(rule.name.clone(), rule.clone());
-                            }),
-                            Err(e) => {
-                                errors.push(format!("{addr}: {e}"));
-                                continue;
-                            }
+                        if let Err(e) = n.change_rule(addr, &rule).await {
+                            errors.push(format!("{addr}: {e}"));
+                            continue;
                         }
                         // Renamed: remove the old rule once the new one exists.
                         if !old_name.is_empty() && old_name != rule.name {
@@ -600,6 +633,9 @@ impl Core {
                     let r = n.request(&addr, ntf, REPLY_TIMEOUT).await.map_err(err)?;
                     if r.code == pb::NotificationReplyCode::Error as i32 {
                         return Err(r.data);
+                    }
+                    if action != pb::Action::DeleteRule {
+                        n.schedule_expiry(&addr, &rule);
                     }
                     n.update(&addr, |node| {
                         if action == pb::Action::DeleteRule {
@@ -788,20 +824,70 @@ impl Core {
                 let r = n.rules.get(arg_str(&args, "name")?).ok_or("unknown rule")?;
                 Ok(rulebuilder::rule_to_json(r))
             }
+            "rules.exists" => {
+                // {node, name}: whether the node has that rule (no error).
+                let name = arg_str(&args, "name")?;
+                Ok(json!(self
+                    .nodes
+                    .get(arg_str(&args, "node")?)
+                    .is_some_and(|n| n.rules.contains_key(name))))
+            }
             "rules.duplicate" => {
+                // {node, names: [] | name}: copies named <base>-duplicated-N,
+                // unique among the node's rules and the copies being sent.
                 let addr = arg_str(&args, "node")?.to_string();
                 let n = self.nodes.get(&addr).ok_or("unknown node")?;
-                let name = arg_str(&args, "name")?;
-                let mut r = n.rules.get(name).cloned().ok_or("unknown rule")?;
-                let base = name.split("-duplicated-").next().unwrap_or(name);
-                r.name = (0..100)
-                    .map(|i| format!("{base}-duplicated-{i}"))
-                    .find(|c| !n.rules.contains_key(c))
-                    .ok_or("too many duplicates")?;
-                self.call(
-                    "rules.save",
-                    json!({"node": addr, "rule": rulebuilder::rule_to_json(&r)}),
-                )
+                let names: Vec<String> = match args.get("names") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(err)?,
+                    None => vec![arg_str(&args, "name")?.to_string()],
+                };
+                let mut copies = Vec::new();
+                for name in &names {
+                    let r = n
+                        .rules
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown rule {name}"))?;
+                    rulebuilder::validate(&r).map_err(|e| format!("{name}: {e}"))?;
+                    copies.push(r);
+                }
+                if copies.is_empty() {
+                    return Err("missing argument \"names\"".into());
+                }
+                let mut taken = Vec::new();
+                for r in &mut copies {
+                    let base = r.name.split("-duplicated-").next().unwrap_or(&r.name).to_string();
+                    let Some(name) = self
+                        .nodes
+                        .reserve_name(&addr, (0..100).map(|i| format!("{base}-duplicated-{i}")))
+                    else {
+                        self.nodes.release_names(&addr, &taken);
+                        return Err(format!("{}: too many duplicates", r.name));
+                    };
+                    taken.push(name.clone());
+                    r.name = name;
+                }
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    let mut done = Vec::new();
+                    let mut errors = Vec::new();
+                    for r in &copies {
+                        match n.change_rule(&addr, r).await {
+                            Ok(()) => done.push(r.name.clone()),
+                            Err(e) => errors.push(format!("{}: {e}", r.name)),
+                        }
+                    }
+                    n.release_names(&addr, &taken);
+                    if !done.is_empty() {
+                        bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
+                    }
+                    if errors.is_empty() {
+                        Ok(json!({"name": done[0], "names": done}))
+                    } else {
+                        Err(errors.join("\n"))
+                    }
+                }))
             }
             "rules.exportText" => {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
@@ -831,7 +917,10 @@ impl Core {
                 for addr in nodes {
                     let Some(node) = self.nodes.get(&addr) else { continue };
                     let sub = dir.join(rulebuilder::slugify(&addr));
-                    std::fs::create_dir_all(&sub).map_err(err)?;
+                    // rules tell which programs and hosts are allowed
+                    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+                        .create(&sub)
+                        .map_err(err)?;
                     for r in node.rules.values() {
                         if names.as_ref().is_some_and(|ns| !ns.contains(&r.name)) {
                             continue;
@@ -848,45 +937,51 @@ impl Core {
                 Ok(json!({"exported": count, "dir": dir}))
             }
             "rules.import" => {
-                // {dir, node? | all}: every JSON file of `dir`, in one CHANGE_RULE.
-                let dir = arg_str(&args, "dir")?;
-                let mut rules = Vec::new();
-                for e in std::fs::read_dir(dir).map_err(err)?.flatten() {
-                    let p = e.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let raw = std::fs::read_to_string(&p).map_err(err)?;
-                    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
-                    let r = rulebuilder::rule_from_json(&v)?;
-                    rulebuilder::validate(&r).map_err(|e| format!("{}: {e}", p.display()))?;
-                    rules.push(r);
-                }
-                if rules.is_empty() {
-                    return Err(format!("no rules found in {dir}"));
-                }
+                // {dir, node? | all}: the rule files (*.json) of `dir`.
+                let dir = std::path::PathBuf::from(arg_str(&args, "dir")?);
+                let rules = import_rules(&dir)?;
                 let nodes = if args.get("node").is_some() {
                     self.target_nodes(&args)?
                 } else {
                     self.target_nodes(&json!({"all": true}))?
                 };
-                for a in &nodes {
-                    let rs = rules.clone();
-                    self.nodes.update(a, |n| {
-                        for r in rs {
-                            n.rules.insert(r.name.clone(), r);
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    // One CHANGE_RULE per node; if the daemon refuses some
+                    // rules, each is sent again alone, so that the list holds
+                    // exactly the ones it accepted.
+                    let mut errors = Vec::new();
+                    for addr in &nodes {
+                        match n.change_rules(addr, &rules).await {
+                            Ok(()) => {}
+                            Err(crate::nodes::ChangeError::Refused(_)) => {
+                                for r in &rules {
+                                    match n.change_rule(addr, r).await {
+                                        Ok(()) => {}
+                                        Err(e @ crate::nodes::ChangeError::Refused(_)) => {
+                                            errors.push(format!("{addr}: {}: {e}", r.name))
+                                        }
+                                        Err(e) => {
+                                            errors.push(format!("{addr}: {e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!("{addr}: {e}"));
+                                continue;
+                            }
                         }
-                    });
-                    self.bus.publish(bus::TOPIC_RULES, json!({"node": a}));
-                }
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: pb::Action::ChangeRule as i32,
-                        rules,
-                        ..Default::default()
-                    },
-                ))
+                        bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
+                    }
+                    if errors.is_empty() {
+                        Ok(json!({"nodes": nodes, "rules": rules.len()}))
+                    } else {
+                        Err(errors.join("\n"))
+                    }
+                }))
             }
             "alerts.delete" => {
                 let ids: Vec<i64> =
@@ -977,6 +1072,24 @@ impl Core {
                     json!(name)
                 })
             }
+            "users.list" => {
+                // The users of this host: [{name, uid}], by uid.
+                Ok(json!(crate::users::list()
+                    .into_iter()
+                    .map(|(name, uid)| json!({"name": name, "uid": uid}))
+                    .collect::<Vec<_>>()))
+            }
+            "net.interfaces" => {
+                // The network interfaces of this host: [{name, addresses}].
+                Ok(json!(crate::nodes::interfaces()
+                    .into_iter()
+                    .map(|(name, addrs)| json!({
+                        "name": name,
+                        "addresses": addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    }))
+                    .collect::<Vec<_>>()))
+            }
+            "fs.isDir" => Ok(json!(std::path::Path::new(arg_str(&args, "path")?).is_dir())),
             "now" => Ok(json!(now())),
             other => Err(format!("unknown method {other}")),
         }
@@ -1155,6 +1268,60 @@ fn validate_settings(s: &Settings) -> Value {
 }
 
 /// JSON with 4-space indentation, as upstream sends daemon configs.
+/// The rules of the rule files (`*.json`, like the daemons) of `dir`, or
+/// of its only subfolder holding some: Export All writes one subfolder
+/// per node.
+fn import_rules(dir: &std::path::Path) -> Result<Vec<pb::Rule>, String> {
+    let entries = |d: &std::path::Path| -> Result<Vec<std::path::PathBuf>, String> {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .map_err(|e| format!("{}: {e}", d.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        Ok(v)
+    };
+    let json_files = |d: &std::path::Path| -> Result<Vec<std::path::PathBuf>, String> {
+        Ok(entries(d)?
+            .into_iter()
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+            .collect())
+    };
+    let mut files = json_files(dir)?;
+    if files.is_empty() {
+        let subs: Vec<std::path::PathBuf> = entries(dir)?
+            .into_iter()
+            .filter(|p| p.is_dir() && json_files(p).is_ok_and(|f| !f.is_empty()))
+            .collect();
+        match subs.as_slice() {
+            [] => return Err(format!("no rule files (*.json) in {}", dir.display())),
+            [only] => files = json_files(only)?,
+            _ => {
+                let names: Vec<String> = subs
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect();
+                return Err(format!(
+                    "{} holds the rules of several nodes: choose one of its folders ({})",
+                    dir.display(),
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    files
+        .iter()
+        .map(|p| {
+            let raw = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
+            let r = rulebuilder::rule_from_json(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+            rulebuilder::validate(&r).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok(r)
+        })
+        .collect()
+}
+
 fn pretty4(v: &Value) -> String {
     use serde::Serialize;
     let mut buf = Vec::new();

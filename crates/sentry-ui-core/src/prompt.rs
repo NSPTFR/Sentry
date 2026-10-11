@@ -324,22 +324,7 @@ impl Prompts {
                 n.rules.insert(r.name.clone(), r);
             });
             self.bus.publish(bus::TOPIC_RULES, json!({"node": node}));
-            if let Some(secs) = rulebuilder::duration_secs(&rule.duration) {
-                let (nodes, bus, node, rule) = (self.nodes.clone(), self.bus.clone(), node.to_string(), rule.clone());
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                    let mut expired = false;
-                    nodes.update(&node, |n| {
-                        if n.rules.get(&rule.name).is_some_and(|r| r.created == rule.created) {
-                            n.rules.remove(&rule.name);
-                            expired = true;
-                        }
-                    });
-                    if expired {
-                        bus.publish(bus::TOPIC_RULES, json!({"node": node}));
-                    }
-                });
-            }
+            self.nodes.schedule_expiry(node, rule);
         }
         if automatic {
             let target = if conn.dst_host.is_empty() {

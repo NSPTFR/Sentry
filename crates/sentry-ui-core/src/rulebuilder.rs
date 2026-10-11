@@ -287,6 +287,46 @@ pub fn describe(r: &pb::Rule) -> String {
     format!("{} {}: {}", r.action, r.duration, cond)
 }
 
+/// What the rules search looks in, lower-cased, one value per line: the
+/// name, description, action, duration, "enabled" or "disabled", and the
+/// type, operand and data of every condition (as upstream's rules filter).
+/// Not the JSON key names, nor the creation time.
+pub fn search_text(r: &pb::Rule) -> String {
+    fn op(o: &pb::Operator, out: &mut Vec<String>) {
+        out.push(o.r#type.clone());
+        out.push(o.operand.clone());
+        // a list's data is the JSON of its conditions, listed below
+        if o.r#type != "list" {
+            out.push(o.data.clone());
+        }
+        for c in &o.list {
+            op(c, out);
+        }
+    }
+    let mut out = vec![
+        r.name.clone(),
+        r.description.clone(),
+        r.action.clone(),
+        r.duration.clone(),
+        (if r.enabled { "enabled" } else { "disabled" }).to_string(),
+    ];
+    if let Some(o) = &r.operator {
+        op(o, &mut out);
+    }
+    out.join("\n").to_lowercase()
+}
+
+/// Orders durations from the shortest-lived: once, temporary ones by
+/// length, until restart, always (unknown ones last).
+pub fn duration_rank(d: &str) -> (u8, std::time::Duration) {
+    match d {
+        "once" => (0, Default::default()),
+        "until restart" => (2, Default::default()),
+        "always" => (3, Default::default()),
+        _ => go_duration(d).map_or((4, Default::default()), |t| (1, t)),
+    }
+}
+
 // ---- prompt answers -------------------------------------------------------------
 //
 // Mirrors the OpenSnitch prompt: a main "target" (what the rule matches),
@@ -1295,6 +1335,31 @@ mod tests {
             let back = rule_from_json(&serde_json::from_str::<Value>(&rule_to_export_json(&r)).unwrap()).unwrap();
             assert_eq!(back.created, created);
         }
+    }
+
+    #[test]
+    fn search_text_has_values_only() {
+        let mut r = build(&conn(), &ans("allow", "12h", "process_path"), &BTreeMap::new());
+        r.created = 1_790_000_017;
+        r.operator = Some(pb::Operator {
+            r#type: "list".into(),
+            operand: "list".into(),
+            data: "[{\"type\": \"regexp\"}]".into(),
+            list: vec![
+                op("regexp", "dest.host", "example\\.org"),
+                op("simple", "dest.port", "443"),
+            ],
+            ..Default::default()
+        });
+        let t = search_text(&r);
+        assert!(t.contains("example\\.org") && t.contains("dest.port") && t.contains("allow"));
+        assert!(t.contains("enabled") && t.contains("12h"));
+        for absent in ["17", "created", "operand", "sensitive", "\"type\""] {
+            assert!(!t.contains(absent), "{absent}: {t}");
+        }
+        let mut ds = vec!["always", "5m", "until restart", "once", "1h", "30s", "weird"];
+        ds.sort_by_key(|d| duration_rank(d));
+        assert_eq!(ds, vec!["once", "30s", "5m", "1h", "until restart", "always", "weird"]);
     }
 
     /// The validator accepts what the daemons accept.
