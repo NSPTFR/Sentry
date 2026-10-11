@@ -2010,6 +2010,10 @@ async fn events_export_delete_names_and_page_state() {
         1
     );
     assert!(core.call("events.summary", json!({"limit": "x"})).is_err());
+    // the oldest event alone (statistics header): no count
+    assert_eq!(core.call("events.oldest", json!({"node": node})).unwrap(), s["oldest"]);
+    assert_eq!(core.call("events.oldest", json!({})).unwrap(), s["oldest"]);
+    assert_eq!(core.call("events.oldest", json!({"node": "unix:/nope"})).unwrap(), 0);
     let csv = dir.path().join("events.csv");
     let r = core
         .call(

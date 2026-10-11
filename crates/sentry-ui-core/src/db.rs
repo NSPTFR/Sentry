@@ -575,6 +575,19 @@ impl Db {
         Ok(json!({"count": count, "oldest": oldest.unwrap_or(0), "newest": newest.unwrap_or(0)}))
     }
 
+    /// `unixnano` of the oldest stored event (of `node`, unless empty), 0
+    /// without events: an index lookup, cheap at any database size.
+    pub fn oldest(&self, node: Option<&str>) -> anyhow::Result<i64> {
+        let conn = self.conn.lock();
+        let oldest: Option<i64> = match node.filter(|n| !n.is_empty()) {
+            Some(n) => conn.query_row("SELECT MIN(unixnano) FROM connections WHERE node = ?1", [n], |r| {
+                r.get(0)
+            })?,
+            None => conn.query_row("SELECT MIN(unixnano) FROM connections", [], |r| r.get(0))?,
+        };
+        Ok(oldest.unwrap_or(0))
+    }
+
     /// Deletes the events matching `f`; returns how many.
     pub fn delete_events(&self, f: &Filter) -> anyhow::Result<usize> {
         let (w, args) = Self::where_clause(f, None);
@@ -1109,6 +1122,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(db.summary(&local).unwrap()["newest"], 40);
+        assert_eq!(db.oldest(None).unwrap(), 10);
+        assert_eq!(db.oldest(Some("")).unwrap(), 10);
+        assert_eq!(
+            db.oldest(Some("unix:/local")).unwrap(),
+            db.summary(&local).unwrap()["oldest"]
+        );
+        assert_eq!(db.oldest(Some("unix:/nope")).unwrap(), 0);
         let mut csv = Vec::new();
         let n = db
             .export_csv(

@@ -135,9 +135,9 @@ Kirigami.ScrollablePage {
         })
     }
 
+    /// An index lookup (no count of the events): cheap on the GUI thread.
     function readOldest() {
-        const s = Api.call("events.summary", { node: page.nodeFilter })
-        page.oldest = s ? Number(s.oldest) || 0 : 0
+        page.oldest = Number(Api.call("events.oldest", { node: page.nodeFilter })) || 0
     }
 
     /// "10:02" today, else the date.

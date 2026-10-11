@@ -1322,6 +1322,12 @@ impl Core {
                 let f: Filter = serde_json::from_value(args).map_err(err)?;
                 self.db().summary(&f).map_err(err)
             }
+            "events.oldest" => {
+                // {node?}: unixnano of the oldest stored event (an index
+                // lookup, called from the GUI thread)
+                let node = args.get("node").and_then(Value::as_str);
+                self.db().oldest(node).map(|t| json!(t)).map_err(err)
+            }
             "events.delete" => {
                 // {events query params}: deletes the matching events
                 let f: Filter = serde_json::from_value(args).map_err(err)?;

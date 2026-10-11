@@ -90,7 +90,8 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `task.start` | `{node, name, data}` | `{task}`; results arrive as `task` events |
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
 | `events.clear` / `alerts.clear` | | |
-| `events.summary` | `events` query params | `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events) |
+| `events.summary` | `events` query params | `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events); counts them, so it is for one-off actions |
+| `events.oldest` | `{node?}` | `unixnano` of the oldest stored event (of `node`), 0 without events: an index lookup, cheap enough for each refresh |
 | `events.delete` | `events` query params | `{deleted}`; deletes the matching events (all of them, not only a page) |
 | `events.export` | `{path, source?, ...query params}` | async; `{rows, path}`. Writes every matching row of `source` (`events`, the default, or an aggregate) as CSV, without `limit`: a header, then the rows (times are local, `YYYY-MM-DD HH:MM:SS`). `addresses` add a `network` column, `users` of local nodes a `user` column |
 | `state.get` | | what the pages remember: an object, `{}` at first |
