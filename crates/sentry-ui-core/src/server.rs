@@ -269,6 +269,35 @@ fn clear_socket_path(path: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Listens on every address `host_port` resolves to (like upstream's
+/// grpc; e.g. both 127.0.0.1 and ::1 for localhost), not just the first.
+/// An address another program holds fails it (AddrInUse); one that can't
+/// be used here (e.g. IPv6 turned off) is skipped while another binds.
+async fn bind_host(host_port: &str) -> anyhow::Result<Vec<tokio::net::TcpListener>> {
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for a in tokio::net::lookup_host(host_port).await? {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+        }
+    }
+    let mut listeners = Vec::new();
+    let mut error = None;
+    for a in addrs {
+        match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => listeners.push(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(std::io::Error::new(e.kind(), format!("{a}: {e}")).into())
+            }
+            Err(e) => error = Some(std::io::Error::new(e.kind(), format!("{a}: {e}"))),
+        }
+    }
+    match error {
+        Some(e) if listeners.is_empty() => Err(e.into()),
+        _ if listeners.is_empty() => anyhow::bail!("{host_port}: no address found"),
+        _ => Ok(listeners),
+    }
+}
+
 /// Serves the UI service until `shutdown` resolves.
 pub async fn serve(
     core: Arc<Core>,
@@ -322,10 +351,13 @@ pub async fn serve(
                 .await?;
         }
         Listen::Host(host_port) => {
-            let listener = tokio::net::TcpListener::bind(host_port.as_str()).await?;
+            let mut incoming = tokio_stream::StreamMap::new();
+            for (i, l) in bind_host(&host_port).await?.into_iter().enumerate() {
+                incoming.insert(i, tokio_stream::wrappers::TcpListenerStream::new(l));
+            }
             let _listening = Listening::new(&core, &addr, None);
             router
-                .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), shutdown)
+                .serve_with_incoming_shutdown(incoming.map(|(_, conn)| conn), shutdown)
                 .await?;
         }
     }
@@ -335,6 +367,37 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn host_names_listen_on_every_address() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let host = format!("localhost:{port}");
+        let resolved: Vec<_> = tokio::net::lookup_host(host.as_str()).await.unwrap().collect();
+        let listeners = bind_host(&host).await.unwrap();
+        assert!(!listeners.is_empty());
+        for l in &listeners {
+            let a = l.local_addr().unwrap();
+            assert!(resolved.contains(&a), "{a} {resolved:?}");
+        }
+        // every IPv4 address resolved is listened on
+        for a in resolved.iter().filter(|a| a.is_ipv4()) {
+            assert!(listeners.iter().any(|l| l.local_addr().unwrap() == *a), "{a}");
+        }
+        drop(listeners);
+        // another program holding one of them: busy
+        let _other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let e = bind_host(&host).await.unwrap_err();
+        assert!(
+            e.chain().any(|c| c
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)),
+            "{e}"
+        );
+    }
 
     #[test]
     fn addresses() {

@@ -293,7 +293,8 @@ core answers with the default action and the choices last sent to
 
 `server.address` is `unix:///path` (also `unix:/path`), `unix-abstract:name`
 (also upstream's `unix:@name`), `IP:port`, `[IPv6]:port`, `:port` or
-`host:port` (resolved when the server starts). The server error says
+`host:port` (resolved when the server starts; it listens on every address
+resolved, e.g. 127.0.0.1 and ::1 for localhost). The server error says
 whether another program holds the address (`busy`). `--socket` overrides it for
 one run without being saved (`Core::set_address_override`). A unix socket
 is created with mode 0600, and only root and the GUI's user may connect to
