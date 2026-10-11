@@ -34,7 +34,7 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 #[derive(Default)]
 pub struct BackendRust {
@@ -74,15 +74,6 @@ impl qobject::Backend {
                     .map_err(|e| e.to_string()),
                 None => Ok(json!(crate::integration::autostart_enabled())),
             },
-            "query" => {
-                let source = args
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let params = args.get("params").cloned().unwrap_or(Value::Null);
-                super::core().query(&source, &params).map(Value::Array)
-            }
             _ => super::core().call(&method, args),
         };
         let out = match res {
@@ -93,18 +84,26 @@ impl qobject::Backend {
         QString::from(out.to_string().as_str())
     }
 
-    fn refresh_status(self: Pin<&mut Self>) {
-        let s = super::core().call("status", Value::Null).unwrap_or(Value::Null);
-        let s = QString::from(s.to_string().as_str());
+    fn update_status(self: Pin<&mut Self>, s: &str) {
+        let s = QString::from(s);
         if s != self.status {
             self.set_status(s);
         }
     }
 }
 
+/// The core's status as JSON text. It counts the stored events (SQLite):
+/// not on the GUI thread, except once at startup.
+fn status_text(core: &sentry_ui_core::Core) -> String {
+    core.call("status", Value::Null).unwrap_or(Value::Null).to_string()
+}
+
+/// Events forwarded to QML together (with one status update).
+const MAX_BATCH: usize = 256;
+
 impl cxx_qt::Initialize for qobject::Backend {
     fn initialize(mut self: Pin<&mut Self>) {
-        self.as_mut().refresh_status();
+        self.as_mut().update_status(&status_text(super::core()));
         let qt = self.qt_thread();
         let core = super::core().clone();
         let mut rx = core.bus.subscribe();
@@ -115,22 +114,39 @@ impl cxx_qt::Initialize for qobject::Backend {
                     .bus_event(QString::from("ui"), QString::from(r#"{"action":"quit"}"#));
             });
         }
-        core.runtime().spawn(async move {
+        super::core().runtime().spawn(async move {
             loop {
                 let ev = match rx.recv().await {
                     Ok(ev) => ev,
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 };
-                let refresh = STATUS_TOPICS.contains(&ev.topic.as_str());
-                let queued = qt.queue(move |mut this| {
-                    if refresh {
-                        this.as_mut().refresh_status();
+                // What is queued already goes with it, after one status
+                // update (computed here, off the GUI thread).
+                let mut batch = vec![ev];
+                while batch.len() < MAX_BATCH {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
                     }
-                    this.as_mut().bus_event(
-                        QString::from(ev.topic.as_str()),
-                        QString::from(ev.payload.to_string().as_str()),
-                    );
+                }
+                let status = if batch.iter().any(|e| STATUS_TOPICS.contains(&e.topic.as_str())) {
+                    let core = core.clone();
+                    tokio::task::spawn_blocking(move || status_text(&core)).await.ok()
+                } else {
+                    None
+                };
+                let queued = qt.queue(move |mut this| {
+                    if let Some(s) = status {
+                        this.as_mut().update_status(&s);
+                    }
+                    for ev in batch {
+                        this.as_mut().bus_event(
+                            QString::from(ev.topic.as_str()),
+                            QString::from(ev.payload.to_string().as_str()),
+                        );
+                    }
                 });
                 if queued.is_err() {
                     break;

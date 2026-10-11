@@ -1256,3 +1256,54 @@ async fn refused_interception_change_is_reverted() {
     assert_eq!(interception(), true);
     core.stop();
 }
+
+/// `query`: memory sources answer at once, database ones in a job, so that
+/// the GUI thread never waits for SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_queries_run_as_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("q.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    let (mut client, _tx, _stream) = local_daemon(sock).await;
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+    client
+        .ping(pb::PingRequest {
+            id: 1,
+            stats: Some(pb::Statistics {
+                events: vec![event("a.com", "allow"), event("b.com", "deny"), event("a.com", "allow")],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    let nodes = core.call("query", json!({"source": "nodes"})).unwrap();
+    assert_eq!(nodes.as_array().unwrap().len(), 1, "{nodes}");
+    assert!(sentry_ui_core::api::is_memory_source("rules"));
+    assert!(!sentry_ui_core::api::is_memory_source("events"));
+
+    let mut rx = core.bus.subscribe();
+    let r = core
+        .call("query", json!({"source": "hosts", "params": {"action": "allow"}}))
+        .unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["result"].as_array().unwrap().len(), 1, "{res}");
+    assert_eq!(res["result"][0]["what"], "a.com");
+    assert_eq!(res["result"][0]["hits"], 2);
+
+    let r = core
+        .call("query", json!({"source": "events", "params": {"limit": 2}}))
+        .unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
+    assert_eq!(res["result"].as_array().unwrap().len(), 2, "{res}");
+
+    let r = core.call("query", json!({"source": "nope"})).unwrap();
+    let res = job_result(&mut rx, r["pending"].as_u64().expect("a job")).await;
+    assert_eq!(res["ok"], false);
+    assert!(core.call("query", json!({})).is_err());
+    core.stop();
+}

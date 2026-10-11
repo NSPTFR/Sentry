@@ -328,7 +328,8 @@ Kirigami.Page {
     /// it listens, or why it can't. (The previous server stopping reports
     /// "not listening" without an error.)
     function checkRestart(listening) {
-        const st = Api.call("status") || {}
+        // refreshed before the event is delivered
+        const st = Api.status
         const addr = page.restartingOn
         if (st.address !== addr) {
             return

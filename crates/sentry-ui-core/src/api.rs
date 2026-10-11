@@ -61,6 +61,12 @@ type CallResult = Result<Value, String>;
 /// the error changes (it retries meanwhile).
 pub const TOPIC_SERVER_ERROR: &str = "server-error";
 
+/// Query sources read from memory (cheap). The others read the database,
+/// which can take long: the GUI must not query them on its thread.
+pub fn is_memory_source(source: &str) -> bool {
+    matches!(source, "nodes" | "rules" | "firewall")
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -498,6 +504,21 @@ impl Core {
         // the expiry timer of a temporary rule answering a prompt).
         let _rt = self.rt.enter();
         match method {
+            // Rows of a memory source at once; a database source is read
+            // on a blocking thread (async job).
+            "query" => {
+                let source = arg_str(&args, "source")?.to_string();
+                let params = args.get("params").cloned().unwrap_or(Value::Null);
+                if is_memory_source(&source) {
+                    return self.query(&source, &params).map(Value::Array);
+                }
+                let me = self.me.upgrade().ok_or("shutting down")?;
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || me.query(&source, &params).map(Value::Array))
+                        .await
+                        .map_err(err)?
+                }))
+            }
             "status" => {
                 let s = self.server_state();
                 let nodes = self.nodes.list();

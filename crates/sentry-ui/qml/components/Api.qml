@@ -51,8 +51,16 @@ QtObject {
         }
     }
 
+    /// Rows of a memory source (nodes, rules, firewall), synchronously.
+    /// Database sources (events, alerts, statistics) are read in the
+    /// background: use a SentryListModel, or request("query", {source, params}, onDone).
     function query(source, params) {
-        return api.call("query", { source: source, params: params || {} }) || []
+        const r = api.call("query", { source: source, params: params || {} })
+        if (r && r.pending !== undefined) {
+            console.warn("Api.query(\"" + source + "\") reads the database: use request(\"query\", ...)")
+            return []
+        }
+        return r || []
     }
 
     readonly property Connections _backend: Connections {

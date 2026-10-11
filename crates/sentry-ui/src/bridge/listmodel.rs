@@ -1,6 +1,12 @@
 //! `SentryListModel`: a list model over a core query. Each row is exposed
 //! as a JS object through the `row` role. The model refreshes itself when
 //! the core publishes changes relevant to its source.
+//!
+//! Database sources (events, alerts, statistics) are queried on a blocking
+//! thread, never on the GUI thread: their rows arrive later (`modelReset`),
+//! and `loading` is true until the first ones of the current source are in
+//! (the rows of other params stay until then). Memory sources (nodes,
+//! rules, firewall) are read at once.
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -34,8 +40,12 @@ pub mod qobject {
         #[qproperty(bool, live, cxx_name = "live")]
         #[qproperty(i32, count)]
         #[qproperty(QString, error)]
+        /// No rows of the current source yet (database sources, until
+        /// their first result): e.g. no "empty" placeholder meanwhile.
+        #[qproperty(bool, loading)]
         type SentryListModel = super::ListModelRust;
 
+        /// Reloads the rows (database sources: in the background).
         #[qinvokable]
         fn refresh(self: Pin<&mut SentryListModel>);
 
@@ -70,15 +80,32 @@ pub mod qobject {
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use parking_lot::Mutex;
+use sentry_ui_core::api::is_memory_source;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
 const ROLE_ROW: i32 = 0x0101;
 /// Coalesce bursts of events into one refresh.
 const REFRESH_DELAY: Duration = Duration::from_millis(300);
+/// Statistics (a GROUP BY over every stored event) refresh live at most
+/// this often: hit counts don't need each daemon ping.
+const AGGREGATE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// A query: its source and params (JSON text).
+type Key = (String, String);
+type QueryResult = Result<Vec<Value>, String>;
+
+/// What the model shows: compared with new results (off the GUI thread for
+/// database sources) so that an unchanged result doesn't reset the views.
+#[derive(Default)]
+struct Shown {
+    key: Key,
+    result: Option<QueryResult>,
+}
 
 pub struct ListModelRust {
     source: QString,
@@ -86,8 +113,20 @@ pub struct ListModelRust {
     live: bool,
     count: i32,
     error: QString,
+    loading: bool,
     rows: Vec<QVariant>,
+    shown: Arc<Mutex<Shown>>,
+    /// A debounced live refresh is pending.
     scheduled: Arc<AtomicBool>,
+    /// A refresh for a source or params change is queued (one for both
+    /// when QML sets them at creation).
+    change_queued: bool,
+    /// A database query is running; `again`: refresh once more after it.
+    running: bool,
+    again: bool,
+    /// When the last database query started, and how long it took.
+    last_start: Option<Instant>,
+    last_took: Duration,
 }
 
 impl Default for ListModelRust {
@@ -98,8 +137,15 @@ impl Default for ListModelRust {
             live: true,
             count: 0,
             error: QString::default(),
+            loading: false,
             rows: Vec::new(),
+            shown: Arc::default(),
             scheduled: Arc::new(AtomicBool::new(false)),
+            change_queued: false,
+            running: false,
+            again: false,
+            last_start: None,
+            last_took: Duration::ZERO,
         }
     }
 }
@@ -115,30 +161,131 @@ fn topics_for(source: &str) -> &'static [&'static str] {
     }
 }
 
+/// The shortest time between two live refreshes of a database source:
+/// statistics are throttled, and a slow query (a big database) waits at
+/// least twice its duration, so that SQLite stays mostly free for the
+/// daemons' events.
+fn live_interval(source: &str, last_took: Duration) -> Duration {
+    let base = match source {
+        "events" | "alerts" => Duration::ZERO,
+        _ => AGGREGATE_INTERVAL,
+    };
+    base.max(last_took * 2)
+}
+
 impl qobject::SentryListModel {
+    fn key(&self) -> Key {
+        (self.source.to_string(), self.params.to_string())
+    }
+
     pub fn refresh(mut self: Pin<&mut Self>) {
-        let source = self.source.to_string();
-        if source.is_empty() {
+        let key = self.key();
+        if key.0.is_empty() {
+            // Nothing to show (a running query's result is dropped).
+            self.apply(key, Ok(Vec::new()), false);
             return;
         }
-        let params: Value = serde_json::from_str(&self.params.to_string()).unwrap_or(Value::Null);
-        let (rows, error) = match super::core().query(&source, &params) {
-            Ok(rows) => (rows.iter().map(super::to_qvariant).collect(), String::new()),
-            Err(e) => (Vec::new(), e),
+        let params: Value = serde_json::from_str(&key.1).unwrap_or(Value::Null);
+        if is_memory_source(&key.0) {
+            let res = super::core().query(&key.0, &params);
+            self.apply(key, res, false);
+            return;
+        }
+        if self.running {
+            self.as_mut().rust_mut().again = true;
+            return;
+        }
+        {
+            let mut r = self.as_mut().rust_mut();
+            r.running = true;
+            r.last_start = Some(Instant::now());
+        }
+        let qt = self.qt_thread();
+        let shown = self.shown.clone();
+        super::core().runtime().spawn_blocking(move || {
+            let start = Instant::now();
+            let res = super::core().query(&key.0, &params);
+            let took = start.elapsed();
+            let unchanged = {
+                let s = shown.lock();
+                s.key == key && s.result.as_ref() == Some(&res)
+            };
+            let _ = qt.queue(move |this| this.finish(key, res, unchanged, took));
+        });
+    }
+
+    /// A database query ended: shows its rows if they are still wanted.
+    fn finish(mut self: Pin<&mut Self>, key: Key, res: QueryResult, unchanged: bool, took: Duration) {
+        {
+            let mut r = self.as_mut().rust_mut();
+            r.running = false;
+            r.last_took = took;
+        }
+        if key == self.key() {
+            if unchanged {
+                if self.loading {
+                    self.as_mut().set_loading(false);
+                }
+            } else {
+                self.as_mut().apply(key, res, true);
+            }
+        }
+        if self.again {
+            self.as_mut().rust_mut().again = false;
+            self.refresh();
+        }
+    }
+
+    /// Shows `res`, the result of query `key`. Unless `changed` (already
+    /// compared), an identical result keeps the rows (no model reset).
+    fn apply(mut self: Pin<&mut Self>, key: Key, res: QueryResult, changed: bool) {
+        let same = !changed && {
+            let s = self.shown.lock();
+            s.key == key && s.result.as_ref() == Some(&res)
         };
-        unsafe {
-            self.as_mut().begin_reset_model();
-            self.as_mut().rust_mut().rows = rows;
-            self.as_mut().end_reset_model();
+        if !same {
+            let (rows, error) = match &res {
+                Ok(rows) => (rows.iter().map(super::to_qvariant).collect(), String::new()),
+                Err(e) => (Vec::new(), e.clone()),
+            };
+            unsafe {
+                self.as_mut().begin_reset_model();
+                self.as_mut().rust_mut().rows = rows;
+                self.as_mut().end_reset_model();
+            }
+            *self.shown.lock() = Shown { key, result: Some(res) };
+            let n = self.rows.len() as i32;
+            if n != self.count {
+                self.as_mut().set_count(n);
+            }
+            let error = QString::from(error.as_str());
+            if error != self.error {
+                self.as_mut().set_error(error);
+            }
         }
-        let n = self.rows.len() as i32;
-        if n != self.count {
-            self.as_mut().set_count(n);
+        if self.loading {
+            self.as_mut().set_loading(false);
         }
-        let error = QString::from(error.as_str());
-        if error != self.error {
-            self.as_mut().set_error(error);
+    }
+
+    /// The source (`new_source`) or the params changed.
+    fn changed(mut self: Pin<&mut Self>, new_source: bool) {
+        let source = self.source.to_string();
+        if source.is_empty() || is_memory_source(&source) {
+            self.refresh();
+            return;
         }
+        if new_source && !self.loading {
+            self.as_mut().set_loading(true);
+        }
+        if self.change_queued {
+            return;
+        }
+        self.as_mut().rust_mut().change_queued = true;
+        let _ = self.qt_thread().queue(|mut this| {
+            this.as_mut().rust_mut().change_queued = false;
+            this.refresh();
+        });
     }
 
     pub fn get(&self, index: i32) -> QVariant {
@@ -170,20 +317,30 @@ impl qobject::SentryListModel {
         if self.scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
+        let source = self.source.to_string();
+        let mut delay = REFRESH_DELAY;
+        if let (false, Some(start)) = (is_memory_source(&source), self.last_start) {
+            delay = delay.max(live_interval(&source, self.last_took).saturating_sub(start.elapsed()));
+        }
         let qt = self.qt_thread();
         let flag = self.scheduled.clone();
         super::core().runtime().spawn(async move {
-            tokio::time::sleep(REFRESH_DELAY).await;
+            tokio::time::sleep(delay).await;
             flag.store(false, Ordering::Release);
-            let _ = qt.queue(|this| this.refresh());
+            // frozen meanwhile (paused, scrolled away): no refresh
+            let _ = qt.queue(|this| {
+                if this.live {
+                    this.refresh();
+                }
+            });
         });
     }
 }
 
 impl cxx_qt::Initialize for qobject::SentryListModel {
     fn initialize(mut self: Pin<&mut Self>) {
-        self.as_mut().on_source_changed(|m| m.refresh()).release();
-        self.as_mut().on_params_changed(|m| m.refresh()).release();
+        self.as_mut().on_source_changed(|m| m.changed(true)).release();
+        self.as_mut().on_params_changed(|m| m.changed(false)).release();
         let qt = self.qt_thread();
         let mut rx = super::core().bus.subscribe();
         super::core().runtime().spawn(async move {
@@ -203,5 +360,19 @@ impl cxx_qt::Initialize for qobject::SentryListModel {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statistics_refresh_live_less_often() {
+        let ms = Duration::from_millis;
+        assert_eq!(live_interval("events", ms(20)), ms(40));
+        assert_eq!(live_interval("alerts", Duration::ZERO), Duration::ZERO);
+        assert_eq!(live_interval("hosts", ms(40)), AGGREGATE_INTERVAL);
+        assert_eq!(live_interval("apps", ms(2000)), ms(4000));
     }
 }

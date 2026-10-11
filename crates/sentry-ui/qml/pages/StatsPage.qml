@@ -277,7 +277,19 @@ Kirigami.ScrollablePage {
             node: page.nodeFilter,
             limit: page.limit
         })
-        live: page.refreshSecs === 0
+        live: page.shown && page.refreshSecs === 0
+    }
+
+    /// On screen: not refreshed while the window is hidden in the tray or
+    /// minimized (like upstream).
+    readonly property bool shown: {
+        const w = applicationWindow()
+        return page.visible && w !== null && w.visible && w.visibility !== Window.Minimized
+    }
+    onShownChanged: {
+        if (page.shown && !statsModel.loading) {
+            statsModel.refresh()
+        }
     }
 
     readonly property int refreshSecs: {
@@ -289,7 +301,7 @@ Kirigami.ScrollablePage {
     Timer {
         interval: Math.max(1, page.refreshSecs) * 1000
         repeat: true
-        running: page.refreshSecs > 0
+        running: page.refreshSecs > 0 && page.shown
         onTriggered: statsModel.refresh()
     }
 
@@ -608,7 +620,7 @@ Kirigami.ScrollablePage {
             parent: statsView
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
-            visible: statsView.count === 0 && statsModel.error.length === 0
+            visible: statsView.count === 0 && statsModel.error.length === 0 && !statsModel.loading
             icon.name: page.filtered ? "edit-none" : "office-chart-bar"
             text: page.filtered ? qsTr("No matching entries") : qsTr("No statistics yet")
             explanation: page.filtered ? qsTr("Nothing matches the current filters.")

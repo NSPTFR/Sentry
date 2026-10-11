@@ -33,13 +33,16 @@ QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
 `Api.call(method, args)` returns the result, or `undefined` after emitting
 `Api.failed(message)`. Commands that talk to daemons complete later:
 `Api.request(method, args, (ok, resultOrError) => ...)` works for both kinds.
-`Api.query(source, params)` returns rows (plain JS objects).
+`Api.query(source, params)` returns the rows of a memory source (`nodes`,
+`rules`, `firewall`) at once; database sources are never read on the GUI
+thread: use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 
 | Method | Arguments | Result |
 | --- | --- | --- |
 | `app.info` | | `{version, args: {socket, settings, background, selftest, screenshots}, warnings: [{title, body}], trayAvailable}` (`warnings`: problems found at startup, e.g. an unreadable settings file moved to `settings.json.bak`; `trayAvailable`: Sentry's icon is in a system tray, `null` while the tray starts, then followed by `ui {action: "tray"}` events) |
+| `query` | `{source, params}` | rows (see Query sources). Memory sources (`nodes`, `rules`, `firewall`) answer at once; database sources run as an async job on a blocking thread |
 | `app.activationToken` | `{token}` | sets the XDG activation token the next window activation uses (Wayland), see `ui` events |
-| `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
+| `status` | | `{address, listening, error, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
 | `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
 | `prompt.current` | | the prompt to show or `null` (see Prompt) |
@@ -106,8 +109,20 @@ ListView { model: events; delegate: ItemDelegate { required property var row; te
 ```
 
 It refreshes itself (debounced) when the core reports changes relevant to its
-source. Set `live: false` to freeze it, and call `refresh()` to reload by hand.
-`count` and `error` are properties; `get(i)` returns row `i`.
+source. Set `live: false` to freeze it (a refresh already scheduled is then
+dropped), and call `refresh()` to reload by hand. `count`, `error` and
+`loading` are properties; `get(i)` returns row `i`.
+
+Database sources (`events`, `alerts` and the statistics) are queried on a
+blocking thread: their rows arrive later, with `modelReset`. `loading` is true
+until the first rows of the current source are in (hide "empty" placeholders
+meanwhile); after a `params` change the previous rows stay until the new ones
+arrive. Setting `source` and `params` together queries once, a refresh asked
+while a query runs is done once after it, and a result identical to the rows
+shown doesn't reset the model. Live refreshes of statistics come at most every
+3 s, and a slow query waits twice its duration before the next live one.
+Memory sources (`nodes`, `rules`, `firewall`) are read at once. An empty
+`source` empties the model.
 
 ### Events (`Api.event(topic, payload)`)
 
@@ -216,6 +231,7 @@ answer. The events database file is created 0600, in directories created
   - `Api`, `Format` (shared helpers: `bytes, duration, basename, destination, actionColor, actionIcon, actions, durations, durationText, indexOfValue`)
   - `SentryListModel`
 - Pages are `Kirigami.ScrollablePage`/`Kirigami.Page` files in `qml/pages`. `Main.qml` creates them with `root.showPage(file, props)` and `root.pushPage(file, props)`; call those through `applicationWindow()`.
+- Pages that refresh live stop while not shown: check `page.visible`, the window's `visible` and that it is not minimized (e.g. `EventsPage.shown`).
 - Dialogs are `Kirigami.Dialog`/`Kirigami.PromptDialog` files in `qml/dialogs`, instantiated by the page that uses them.
 - **Self-test contract:** `Main.qml --selftest` shows every page. It shows RulesPage, NodesPage and FirewallPage again with `selftest: true`, and those pages must then open each of their dialogs (e.g. in `Component.onCompleted`) so they get loaded too. It also pushes `ProcessDetailsPage {node, pid}` and `NetstatPage {node}`, and calls `PromptWindow.showPrompt(PromptWindow.samplePrompt())`. Finally it shows the Server, Database and Behavior (as without a system tray) categories of SettingsPage (`initialCategory`) and the About page, and brings the minimized window to the front. Any QML warning fails the run.
 - Use `qsTr()` for every user-visible string. Counts go through `%n`: `qsTr("%n rule(s)", "", n)` reads "1 rule" / "2 rules" (cpp/app.cpp installs an English plural translator for `(s)`; a catalogue for the user's language would take precedence). Format other numbers with `Number(n).toLocaleString(Qt.locale(), "f", decimals)`.

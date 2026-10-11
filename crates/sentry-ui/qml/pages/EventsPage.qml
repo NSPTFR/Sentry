@@ -56,6 +56,17 @@ Kirigami.ScrollablePage {
     readonly property bool browsing: restoring || !eventsView.atYBeginning || contextMenu.visible
         || detailsDialog.visible || ruleDialog.visible || clearDialog.visible
     readonly property bool frozen: paused || browsing
+    /// On screen: not refreshed while the window is hidden in the tray or
+    /// minimized (like upstream).
+    readonly property bool shown: {
+        const w = applicationWindow()
+        return page.visible && w !== null && w.visible && w.visibility !== Window.Minimized
+    }
+    onShownChanged: {
+        if (page.shown && !eventsModel.loading) {
+            page.refreshIfLive()
+        }
+    }
     readonly property bool filtered: searchText.length > 0 || actionFilter.length > 0
         || nodeFilter.length > 0 || filterColumn.length > 0
 
@@ -452,7 +463,7 @@ Kirigami.ScrollablePage {
     SentryListModel {
         id: eventsModel
         source: "events"
-        live: !page.frozen && page.refreshSecs === 0
+        live: page.shown && !page.frozen && page.refreshSecs === 0
         params: JSON.stringify({
             text: page.searchText,
             action: page.actionFilter,
@@ -530,7 +541,7 @@ Kirigami.ScrollablePage {
     Timer {
         interval: Math.max(1, page.refreshSecs) * 1000
         repeat: true
-        running: page.refreshSecs > 0 && !page.frozen
+        running: page.refreshSecs > 0 && !page.frozen && page.shown
         onTriggered: eventsModel.refresh()
     }
 
@@ -871,7 +882,7 @@ Kirigami.ScrollablePage {
             parent: eventsView
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
-            visible: eventsView.count === 0 && eventsModel.error.length === 0
+            visible: eventsView.count === 0 && eventsModel.error.length === 0 && !eventsModel.loading
             // the server can't listen: daemons can't connect
             readonly property bool down: !page.filtered && Api.serverError.length > 0
             icon.name: down ? "dialog-error" : page.filtered ? "edit-none" : (page.onlineNodes.length > 0 ? "view-list-details" : "network-disconnect")

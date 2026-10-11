@@ -632,7 +632,7 @@ Kirigami.ScrollablePage {
         Kirigami.PlaceholderMessage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
-            visible: list.count === 0
+            visible: list.count === 0 && !alertsModel.loading
             icon.name: page.filtered ? "edit-find" : "data-information"
             text: page.filtered ? qsTr("No matching alerts") : qsTr("No alerts")
             explanation: page.searchText.length > 0
