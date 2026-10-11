@@ -110,6 +110,57 @@ Kirigami.ApplicationWindow {
         showHeaderWhenCollapsed: true
         actions: root.pages.map(p => pageAction.createObject(drawer, { page: p }))
 
+        // Connection status (a window footer is offset by Kirigami when the
+        // sidebar is pinned, so it lives here).
+        topContent: ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            visible: !drawer.collapsed
+
+            RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    source: Api.listening ? (Api.onlineNodes > 0 ? "network-connect" : "network-disconnect") : "dialog-error"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                }
+                QQC2.Label {
+                    text: Api.listening
+                        ? qsTr("%n node(s) connected", "", Api.onlineNodes)
+                        : qsTr("Not listening")
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+            QQC2.Label {
+                visible: !Api.listening && (Api.status.error || "").length > 0
+                text: Api.status.error || ""
+                wrapMode: Text.Wrap
+                color: Kirigami.Theme.negativeTextColor
+                font: Kirigami.Theme.smallFont
+                Layout.fillWidth: true
+            }
+            QQC2.Label {
+                visible: (Api.status.pendingPrompts || 0) > 0
+                text: qsTr("%n question(s) waiting", "", Api.status.pendingPrompts || 0)
+                color: Kirigami.Theme.neutralTextColor
+                font: Kirigami.Theme.smallFont
+            }
+            QQC2.Label {
+                text: qsTr("%1 connections · %2 dropped").arg(Api.status.connections || 0).arg(Api.status.dropped || 0)
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+            Kirigami.Separator {
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+            }
+        }
+
         Component {
             id: pageAction
             Kirigami.Action {
@@ -122,38 +173,6 @@ Kirigami.ApplicationWindow {
             }
         }
     }
-
-    footer: QQC2.ToolBar {
-        RowLayout {
-            anchors.fill: parent
-            spacing: Kirigami.Units.largeSpacing
-
-            Kirigami.Icon {
-                source: Api.listening ? (Api.onlineNodes > 0 ? "network-connect" : "network-disconnect") : "dialog-error"
-                implicitWidth: Kirigami.Units.iconSizes.small
-                implicitHeight: implicitWidth
-            }
-            QQC2.Label {
-                text: Api.listening
-                    ? qsTr("%1 · %n node(s) connected", "", Api.onlineNodes).arg(Api.status.address || "")
-                    : (Api.status.error || qsTr("Not listening"))
-                elide: Text.ElideRight
-                Layout.fillWidth: true
-            }
-            QQC2.Label {
-                text: qsTr("Connections: %1 · Dropped: %2 · Rules: %3")
-                    .arg(Api.status.connections || 0).arg(Api.status.dropped || 0).arg(Api.status.rules || 0)
-                color: Kirigami.Theme.disabledTextColor
-            }
-            QQC2.Label {
-                visible: (Api.status.pendingPrompts || 0) > 0
-                text: qsTr("%n pending question(s)", "", Api.status.pendingPrompts || 0)
-                color: Kirigami.Theme.neutralTextColor
-            }
-        }
-    }
-
-    pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.ToolBar
 
     PromptWindow {
         id: promptWindow
@@ -192,6 +211,12 @@ Kirigami.ApplicationWindow {
         }
         function onFailed(message) {
             root.showPassiveNotification(message, "long")
+        }
+    }
+
+    onActiveChanged: {
+        if (active) {
+            Api.call("app.attentionSeen")
         }
     }
 

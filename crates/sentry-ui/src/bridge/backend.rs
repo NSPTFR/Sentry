@@ -52,6 +52,17 @@ impl qobject::Backend {
                 "version": env!("CARGO_PKG_VERSION"),
                 "args": crate::ARGS.get(),
             })),
+            "app.attentionSeen" => {
+                crate::integration::ATTENTION.store(false, std::sync::atomic::Ordering::Relaxed);
+                super::core().bus.publish("ui", json!({"action": "seen"}));
+                Ok(Value::Null)
+            }
+            "app.autostart" => match args.get("enable").and_then(Value::as_bool) {
+                Some(enable) => crate::integration::set_autostart(enable)
+                    .map(|_| json!(enable))
+                    .map_err(|e| e.to_string()),
+                None => Ok(json!(crate::integration::autostart_enabled())),
+            },
             "query" => {
                 let source = args
                     .get("source")

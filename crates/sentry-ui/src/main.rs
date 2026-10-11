@@ -2,6 +2,7 @@
 //! OpenSnitch daemons.
 
 mod bridge;
+mod integration;
 
 use clap::Parser;
 use sentry_ui_core::{settings, Core, Settings};
@@ -37,6 +38,10 @@ extern "C" {
 
 fn main() {
     let args = Args::parse();
+    if !args.selftest && integration::activate_running_instance() {
+        eprintln!("sentry-ui is already running: showing its window");
+        return;
+    }
     let path = args.settings.clone().unwrap_or_else(settings::default_path);
     let mut s = match Settings::load(&path) {
         Ok(s) => s,
@@ -57,6 +62,11 @@ fn main() {
     let core = Core::new(s, path, rt.handle().clone()).expect("core");
     core.start();
     bridge::set_core(core.clone());
+    integration::handle_signals(core.clone());
+    if !args.selftest {
+        integration::start(core.clone());
+        integration::listen_for_instances(core.clone());
+    }
     let _ = ARGS.set(args);
 
     // Qt keeps pointers to argv for the lifetime of the application.
