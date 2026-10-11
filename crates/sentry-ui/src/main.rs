@@ -35,6 +35,44 @@ pub static ARGS: OnceLock<Args> = OnceLock::new();
 /// Problems found while starting (`{title, body}`), shown once the window
 /// and the tray exist (bus events published before would be lost).
 pub static STARTUP_WARNINGS: OnceLock<Vec<serde_json::Value>> = OnceLock::new();
+/// Where the window keeps its size, maximized state and last page.
+pub static STATE_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The window state file: `sentry-uistaterc` in `$XDG_STATE_HOME` (like
+/// KDE applications), or next to the `--settings` file (another profile,
+/// tests).
+fn state_file(settings: Option<&std::path::Path>) -> std::path::PathBuf {
+    const NAME: &str = "sentry-uistaterc";
+    if let Some(path) = settings {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        return path.parent().map_or_else(|| NAME.into(), |d| d.join(NAME));
+    }
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or_else(|| {
+            format!(
+                "{}/.local/state",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())
+            )
+        });
+    std::path::PathBuf::from(base).join(NAME)
+}
+
+/// `path` as a `file://` URL (for QML), percent-encoding what a URL
+/// can't hold as is.
+pub fn file_url(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
 
 /// Loads the settings. A file that can't be read is moved aside (so the
 /// next save doesn't overwrite it) and the defaults are used, with a
@@ -126,6 +164,11 @@ fn main() {
     let mut warnings = Vec::new();
     let s = load_settings(&path, &mut warnings);
     let _ = STARTUP_WARNINGS.set(warnings);
+    let state = state_file(args.settings.as_deref());
+    if let Some(dir) = state.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = STATE_FILE.set(state);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -159,6 +202,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_state_file() {
+        assert_eq!(
+            state_file(Some(std::path::Path::new("/tmp/a b/s.json"))),
+            std::path::PathBuf::from("/tmp/a b/sentry-uistaterc")
+        );
+        assert!(state_file(Some(std::path::Path::new("s.json"))).is_absolute());
+        assert!(state_file(None).ends_with("sentry-uistaterc"));
+        assert_eq!(
+            file_url(std::path::Path::new("/tmp/a b/#1é")),
+            "file:///tmp/a%20b/%231%C3%A9"
+        );
+    }
 
     #[test]
     fn qt_options_are_left_to_qt() {

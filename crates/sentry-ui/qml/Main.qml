@@ -1,3 +1,4 @@
+import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
@@ -203,6 +204,41 @@ Kirigami.ApplicationWindow {
             root._wasMaximized = true
         } else if (root.visibility === Window.Windowed || root.visibility === Window.FullScreen) {
             root._wasMaximized = false
+        } else {
+            return
+        }
+        if (!root.selftest) {
+            windowState.maximized = root._wasMaximized
+        }
+    }
+
+    // The window's size, maximized state and page are restored at the next
+    // start (like upstream's statistics window), from appInfo.stateUrl.
+    Settings {
+        id: windowState
+        location: root.appInfo.stateUrl || ""
+        category: "MainWindow"
+        property int width: 0
+        property int height: 0
+        property bool maximized: false
+        property string page: ""
+    }
+    onWidthChanged: geometryTimer.restart()
+    onHeightChanged: geometryTimer.restart()
+    onCurrentPageChanged: {
+        if (!root.selftest && root.pages.some(p => p.file === root.currentPage)) {
+            windowState.page = root.currentPage
+        }
+    }
+    // The size of the normal window only, once a maximize is settled.
+    Timer {
+        id: geometryTimer
+        interval: 500
+        onTriggered: {
+            if (!root.selftest && root.visibility === Window.Windowed) {
+                windowState.width = root.width
+                windowState.height = root.height
+            }
         }
     }
 
@@ -219,7 +255,7 @@ Kirigami.ApplicationWindow {
     /// others and activates it, or the question waiting on top of it.
     function bringToFront(token) {
         root._useActivationToken(token)
-        if (root.visibility === Window.Minimized) {
+        if (root.visibility === Window.Minimized || (!root.visible && root._wasMaximized)) {
             if (root._wasMaximized) {
                 root.showMaximized()
             } else {
@@ -603,10 +639,20 @@ Kirigami.ApplicationWindow {
     }
 
     Component.onCompleted: {
-        showPage("EventsPage")
+        const page = root.selftest ? "" : windowState.page
+        showPage(root.pages.some(p => p.file === page) ? page : "EventsPage")
+        if (!root.selftest && windowState.width > 0 && windowState.height > 0) {
+            root.width = Math.max(root.minimumWidth, windowState.width)
+            root.height = Math.max(root.minimumHeight, windowState.height)
+        }
+        root._wasMaximized = !root.selftest && windowState.maximized
         const hidden = root.startedInBackground || (settings.ui && settings.ui.startHidden)
         if (!hidden || root.selftest) {
-            root.show()
+            if (root._wasMaximized) {
+                root.showMaximized()
+            } else {
+                root.show()
+            }
         } else {
             trayCheck.start()
         }

@@ -53,6 +53,7 @@ impl qobject::Backend {
                 "args": crate::ARGS.get(),
                 "warnings": crate::STARTUP_WARNINGS.get().cloned().unwrap_or_default(),
                 "trayAvailable": crate::integration::tray_available(),
+                "stateUrl": crate::STATE_FILE.get().map(|p| crate::file_url(p)),
             })),
             "app.activationToken" => match args.get("token").and_then(Value::as_str) {
                 // Qt's Wayland integration uses (and clears) it at the next
