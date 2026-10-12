@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.nsptfr.sentry-ui</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Sentry</name>
+  <summary>Interactive application firewall for KDE Plasma</summary>
+  <developer id="io.github.nsptfr">
+    <name>nsptfr</name>
+  </developer>
+  <description>
+    <p>
+      Sentry asks you what to do whenever an application tries to connect to the network,
+      and remembers your decisions as rules. It works with the Sentry daemon and with
+      OpenSnitch daemons.
+    </p>
+    <ul>
+      <li>Per-application, per-host, per-port and per-user rules</li>
+      <li>Live view of connections, with statistics by host, application, port and user</li>
+      <li>Management of several machines from one window</li>
+      <li>System firewall (nftables) configuration</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.nsptfr.sentry-ui.desktop</launchable>
+  <url type="homepage">https://github.com/nsptfr/sentry</url>
+  <url type="bugtracker">https://github.com/nsptfr/sentry/issues</url>
+  <url type="vcs-browser">https://github.com/nsptfr/sentry</url>
+  <categories>
+    <category>System</category>
+    <category>Security</category>
+  </categories>
+  <provides>
+    <binary>sentry-ui</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.9.0" date="2026-10-11"/>
+  </releases>
+</component>

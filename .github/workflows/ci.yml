@@ -18,9 +18,66 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all
+      # default-members: sentry-ui needs Qt and is tested in the gui job
+      - run: cargo test
       - name: End-to-end NFQUEUE test (network namespace)
         run: |
           cargo build
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+      - name: End-to-end daemon <-> GUI protocol test (network namespace)
+        run: |
+          cargo build -p sentryd -p sentry-ui-core --examples
+          sudo unshare --net --fork scripts/e2e-gui.sh target/debug
+
+  gui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui
+      - name: Cache Qt 6 + Kirigami
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/qt6
+          key: qt6-kirigami-${{ hashFiles('scripts/setup-qt6-env.sh') }}
+      - name: Provision Qt 6 + Kirigami
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/qt6 && sudo chown "$USER" /opt/qt6
+          scripts/setup-qt6-env.sh /opt/qt6
+      - name: Build
+        run: |
+          source /opt/qt6/env.sh
+          cargo build -p sentry-ui
+          cargo build -p sentry-ui-core --example demo_daemon
+          cargo clippy -p sentry-ui --all-targets -- -D warnings
+          cargo test -p sentry-ui
+      - name: Validate the desktop file and AppStream metadata
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq desktop-file-utils appstream
+          desktop-file-validate data/desktop/*.desktop
+          appstreamcli validate --no-net data/desktop/*.metainfo.xml
+      - name: Self-test against the demo daemon
+        run: |
+          source /opt/qt6/env.sh
+          T=$(mktemp -d); mkdir -p screenshots
+          ./target/debug/examples/demo_daemon "unix://$T/osui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
+          QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+            ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots" \
+            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+          # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's style
+          XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+            ./target/debug/sentry-ui --selftest --screenshots "$T" \
+            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+          kill $DEMO
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-screenshots
+          path: screenshots/

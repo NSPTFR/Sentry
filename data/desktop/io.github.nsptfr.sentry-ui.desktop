@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sentry
+GenericName=Application Firewall
+Comment=Decide which applications may connect to the network
+Exec=sentry-ui
+Icon=io.github.nsptfr.sentry-ui
+Categories=Qt;KDE;System;Security;
+Keywords=firewall;network;security;opensnitch;
+StartupNotify=true
+StartupWMClass=sentry-ui
+SingleMainWindow=true

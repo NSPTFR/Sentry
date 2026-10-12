@@ -26,7 +26,7 @@ keep working.
 | Event loggers | syslog, remote and remote_syslog (TCP/UDP), in CSV, JSON, RFC5424 or RFC3164 format. |
 | Socket kill / conntrack flush | `SOCK_DESTROY` for `reject` verdicts and conntrack flush (`FlushConnsOnStart`). |
 
-### Not ported
+### Not ported (daemon)
 
 - **eBPF and audit process monitors**: only the `proc` method exists. If the
   config asks for `ebpf` or `audit`, Sentry warns and falls back to `proc`.
@@ -49,6 +49,63 @@ keep working.
   errors.
 - **pid-monitor:** the task ends with an error when the process exits.
 
+## The GUI: `sentry-ui`
+
+Sentry also has its own GUI, designed for KDE Plasma and built on Qt 6 and
+Kirigami. It works with Sentry and OpenSnitch daemons alike, because it
+implements the server side of the same protocol.
+
+- **Connection prompt:** asks what to do with new connections. It offers the
+  same targets as OpenSnitch: executable, command line, host, `*.domain`,
+  IP/network, port, user and PID. Advanced conditions, durations and a
+  countdown with a default answer complete it.
+- **Events:** a live view of connections, with statistics by host,
+  application, address, port, user and protocol, each opening the matching
+  events.
+- **Rules:** manage rules on every node; create, edit, duplicate,
+  enable/disable, apply to other nodes, import and export in OpenSnitch's
+  format.
+- **Nodes:** per-daemon status, configuration, interception pause/resume,
+  live system monitor, sockets view and process details.
+- **System firewall:** the nftables configuration of each node (policies,
+  chains, rules).
+- **Desktop integration:** Plasma system tray (StatusNotifierItem), desktop
+  notifications, autostart, single instance, and the Plasma style when
+  running on KDE.
+
+```sh
+source /opt/qt6/env.sh                 # see scripts/setup-qt6-env.sh if your distribution lacks Qt 6.8+/Kirigami 6
+cargo build --release -p sentry-ui
+./target/release/sentry-ui             # listens on unix:///tmp/osui.sock by default
+```
+
+On Plasma, the GUI uses the Plasma style when `qqc2-desktop-style` (KF6) is
+installed, and Kirigami's own style otherwise. The `/opt/qt6` prefix made by
+`scripts/setup-qt6-env.sh` doesn't see your distribution's copy, so a build
+run from it always uses Kirigami's style.
+
+To install the GUI with its launcher entry, icon and AppStream metadata (build
+it against your distribution's Qt: a binary built in the `/opt/qt6`
+environment only runs with that environment loaded):
+
+```sh
+sudo install -Dm755 target/release/sentry-ui /usr/local/bin/sentry-ui
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.desktop /usr/local/share/applications/io.github.nsptfr.sentry-ui.desktop
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml /usr/local/share/metainfo/io.github.nsptfr.sentry-ui.metainfo.xml
+sudo install -Dm644 data/desktop/io.github.nsptfr.sentry-ui.svg /usr/local/share/icons/hicolor/scalable/apps/io.github.nsptfr.sentry-ui.svg
+```
+
+The desktop file gives the window its icon in the task manager and lets you
+configure Sentry's notifications in System Settings. "Start automatically"
+(in the tray menu or the settings) then starts the installed `sentry-ui` at
+login.
+
+Only root (the daemons) and your user can connect to the GUI's unix socket.
+`--socket ADDRESS` listens elsewhere for one run, without changing the
+settings. The GUI keeps its settings in `~/.config/sentry-ui/settings.json`. Its
+architecture and internal API are described in
+[`docs/gui-architecture.md`](docs/gui-architecture.md).
+
 ## Layout
 
 ```
@@ -57,6 +114,7 @@ crates/sentry-proto         generated tonic/prost bindings (protoc is vendored)
 crates/sentryd              the daemon (library + `sentryd` binary)
   src/netfilter             NFQUEUE over raw nfnetlink
   src/netlink               sock_diag lookups, SOCK_DESTROY, conntrack flush
+  src/netstat.rs            /proc/net parser (fallback of the socket lookups)
   src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
   src/procmon               /proc inspection, inode -> pid lookup, process cache
   src/conman.rs             connection = packet + process
@@ -64,9 +122,17 @@ crates/sentryd              the daemon (library + `sentryd` binary)
   src/firewall              nftables / iptables management, system-fw.json
   src/ui                    gRPC client to the GUI: ping, ask, alerts, notifications
   src/tasks                 GUI-driven monitor tasks
-  src/statistics.rs, loggers.rs, config.rs, log.rs
+  src/statistics.rs, loggers.rs, config.rs, core.rs, log.rs
+crates/sentry-ui-core       GUI core without Qt: gRPC server for daemons, prompts, rules, storage
+crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
+  src/main.rs               entry point: arguments, settings, single instance, core start
+  qml/                      pages, dialogs and components (Kirigami)
+  src/bridge                QML <-> core bridge: Api backend, list models
+  src/integration.rs        tray icon, desktop notifications, autostart, single instance, signals
+  cpp/app.cpp               the Qt application (called from main.rs): QApplication, style, QML engine
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
+scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
 ```
 
 ## Building
@@ -90,7 +156,8 @@ sudo cp data/init/sentryd.service /etc/systemd/system/
 sudo systemctl enable --now sentryd
 ```
 
-Then start the OpenSnitch GUI (`opensnitch-ui`). By default it listens on
+Then start the GUI: `sentry-ui` (see [The GUI](#the-gui-sentry-ui)), or the
+OpenSnitch GUI `opensnitch-ui`. By default both listen on
 `unix:///tmp/osui.sock`, which is the address in `default-config.json`.
 
 Requirements: Linux with `CONFIG_NETFILTER_NETLINK_QUEUE`, `CONFIG_INET_DIAG`
@@ -113,9 +180,11 @@ Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 
 `default-config.json` uses the same schema as OpenSnitch. Notable keys:
 
-- `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` or `host:port`.
+- `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` (also `unix:@name`) or `host:port`.
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
+  As with OpenSnitch, TLS also applies to unix sockets; the GUI's
+  certificate must then be valid for `localhost`.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
 - `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
   which leaves the system firewall alone. In that case you must queue traffic
@@ -134,6 +203,8 @@ cargo test                       # unit tests + gRPC client integration test (no
 cargo build
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+cargo build -p sentryd -p sentry-ui-core --examples
+sudo unshare --net --fork scripts/e2e-gui.sh target/debug   # real daemon + GUI core
 ```
 
 The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI

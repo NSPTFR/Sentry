@@ -1,0 +1,30 @@
+[package]
+name = "sentry-ui"
+description = "Sentry GUI: KDE Plasma (Qt 6 / Kirigami) interface for Sentry and OpenSnitch daemons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sentry-ui"
+path = "src/main.rs"
+
+[dependencies]
+sentry-ui-core = { path = "../sentry-ui-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+cxx = "1"
+cxx-qt = "0.10"
+cxx-qt-lib = { version = "0.10", features = ["qt_full"] }
+libc = "0.2"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+ksni = "0.3"
+# desktop notifications (org.freedesktop.Notifications), with activation tokens
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+cxx-qt-build = "0.10"

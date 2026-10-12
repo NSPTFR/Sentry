@@ -1,0 +1,31 @@
+[package]
+name = "sentry-ui-core"
+description = "Qt-independent core of the Sentry GUI: gRPC server for daemons, state, storage and rule building"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sentry-proto = { path = "../sentry-proto" }
+anyhow = "1"
+deunicode = "1"
+flate2 = "1"
+ipnet = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+parking_lot = "0.12"
+prost = "0.13"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.12", features = ["gzip", "tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }

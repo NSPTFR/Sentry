@@ -1,5 +1,5 @@
 //! Builds the gRPC channel to the GUI: `unix:///path`, `unix-abstract:name`
-//! or `host:port`, optionally over TLS.
+//! (also upstream's `unix:@name`) or `host:port`, optionally over TLS.
 
 use crate::config::ServerAuth;
 use hyper_util::rt::TokioIo;
@@ -19,6 +19,9 @@ pub enum Address {
 
 pub fn parse_address(addr: &str) -> Address {
     if let Some(p) = addr.strip_prefix("unix-abstract:") {
+        Address::Abstract(p.to_string())
+    } else if let Some(p) = addr.strip_prefix("unix:@") {
+        // Go (upstream's daemon) dials a leading '@' as an abstract socket
         Address::Abstract(p.to_string())
     } else if let Some(p) = addr.strip_prefix("unix://") {
         Address::Unix(p.to_string())
@@ -68,7 +71,17 @@ pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel
             Ok(ep.connect().await?)
         }
         addr => {
-            let ep = Endpoint::from_static("http://[::]:50051").connect_timeout(Duration::from_secs(3));
+            // TLS applies to local sockets too (as OpenSnitch): the server
+            // certificate must be valid for "localhost".
+            let mut ep = Endpoint::from_static(if tls.is_some() {
+                "https://localhost"
+            } else {
+                "http://[::]:50051"
+            })
+            .connect_timeout(Duration::from_secs(3));
+            if let Some(tls) = tls {
+                ep = ep.tls_config(tls)?;
+            }
             let ch = ep
                 .connect_with_connector(tower::service_fn(move |_: Uri| {
                     let addr = match &addr {
@@ -112,6 +125,7 @@ mod tests {
             Address::Unix("/tmp/osui.sock".into())
         );
         assert_eq!(parse_address("unix-abstract:osui"), Address::Abstract("osui".into()));
+        assert_eq!(parse_address("unix:@osui"), Address::Abstract("osui".into()));
         assert_eq!(parse_address("127.0.0.1:50051"), Address::Tcp("127.0.0.1:50051".into()));
     }
 }

@@ -61,6 +61,9 @@ pub struct Client {
     shutdown: tokio::sync::watch::Sender<bool>,
     config_watcher: Mutex<Option<notify::RecommendedWatcher>>,
     polling: AtomicBool,
+    /// The configuration file the GUI holds (newlines removed, as sent in
+    /// Subscribe): a reload of the same text does not subscribe again.
+    last_config: Mutex<String>,
 }
 
 impl Client {
@@ -110,6 +113,7 @@ impl Client {
             shutdown,
             config_watcher: Mutex::new(None),
             polling: AtomicBool::new(false),
+            last_config: Mutex::new(String::new()),
         });
         rt.spawn(alerts::dispatcher(c.clone(), alerts_rx));
         c.load_disk_configuration(false);
@@ -350,12 +354,14 @@ impl Client {
                 None
             }
         };
+        let config = raw.replace('\n', "");
+        *self.last_config.lock() = config.clone();
         pb::ClientConfig {
             id: 0,
             name: crate::core::hostname(),
             version: crate::core::kernel_version(),
             is_firewall_running: firewall::is_running(),
-            config: raw.replace('\n', ""),
+            config,
             log_level: crate::log::get_log_level().max(0) as u32,
             rules: self.rules.get_all().iter().map(|r| r.serialize()).collect(),
             system_firewall: sysfw,
@@ -366,10 +372,17 @@ impl Client {
 
     fn load_disk_configuration(&self, reload: bool) {
         match Config::load(&self.config_file) {
-            Ok((cfg, _)) => {
+            Ok((cfg, raw)) => {
                 if let Err(e) = self.apply_configuration(reload, cfg) {
                     crate::error!("[client] error loading config file: {}", e);
                     self.send_warning_alert(&e);
+                }
+                // The GUI edits its copy of the file: keep it current, but
+                // only when the text changed (not for the GUI's own changes,
+                // nor for the second event of a save, e.g. its chmod), as an
+                // OpenSnitch GUI re-adds the node on every Subscribe.
+                if reload && self.note_config_sent(&raw) {
+                    self.resubscribe();
                 }
             }
             Err(e) => crate::warning!(
@@ -381,6 +394,18 @@ impl Client {
         if !reload {
             self.watch_config_file();
         }
+    }
+
+    /// Records `raw` as the configuration the GUI holds; false if it
+    /// already held this text.
+    fn note_config_sent(&self, raw: &str) -> bool {
+        let text = raw.replace('\n', "");
+        let mut last = self.last_config.lock();
+        if *last == text {
+            return false;
+        }
+        *last = text;
+        true
     }
 
     fn watch_config_file(&self) {
@@ -410,7 +435,7 @@ impl Client {
     }
 
     /// Applies a new configuration, reloading only what changed.
-    pub fn apply_configuration(&self, reload: bool, mut new: Config) -> Result<(), String> {
+    pub fn apply_configuration(&self, reload: bool, new: Config) -> Result<(), String> {
         // May run on watcher threads: tasks need the runtime in scope.
         let _rt = self.rt.enter();
         let old = self.config.read().clone();
@@ -466,12 +491,15 @@ impl Client {
             }
         }
 
-        let reload_proc = old.proc_monitor_method.is_empty() || new.proc_monitor_method != old.proc_monitor_method;
+        // The configuration keeps the method as written (this daemon only
+        // has "proc"), so an unchanged method is not a reload. An
+        // unsupported one is a warning, not an error: the rest of the
+        // configuration is applied and saved.
+        let reload_proc = !reload || new.proc_monitor_method != old.proc_monitor_method;
         if reload_proc {
             if let Err(e) = procmon::set_monitor_method(&new.proc_monitor_method) {
                 crate::warning!("{}", e);
-                new.proc_monitor_method = procmon::METHOD_PROC.into();
-                err = Some(e);
+                self.send_warning_alert(&e);
             }
         }
 
