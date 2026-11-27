@@ -3,8 +3,6 @@
 
 use sentry_proto::protocol as pb;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::io::Write;
-use std::path::Path;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -147,22 +145,8 @@ impl SystemConfig {
 
 /// Atomically replaces `path` with `content` (mode 0600).
 pub fn write(path: &str, content: &str) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let dst = Path::new(path);
-    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("system-fw.json");
-    let tmp = dst.with_file_name(format!(".{name}.tmp"));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(content.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("writing firewall configuration to disk: {}", e)
-    })
+    crate::core::write_atomic(path, content.as_bytes())
+        .map_err(|e| anyhow::anyhow!("writing firewall configuration to disk: {}", e))
 }
 
 impl From<&ExprValues> for pb::StatementValues {

@@ -784,11 +784,13 @@ fn mac(v: &str) -> Result<String, String> {
         .join(":"))
 }
 
-/// Interface name, optionally ending in `*` (wildcard), quoted.
+/// Interface name, optionally ending in `*` (wildcard), quoted. At most 15
+/// characters, the wildcard included: the kernel's names are that long, and
+/// nft refuses the whole script for a longer one.
 fn iface(v: &str) -> Result<String, String> {
     let name = v.strip_suffix('*').unwrap_or(v);
     let ok =
-        !name.is_empty() && v.len() <= 16 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:@+".contains(c));
+        !name.is_empty() && v.len() <= 15 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:@+".contains(c));
     if !ok {
         return Err(format!("invalid network interface: {v}"));
     }
@@ -943,6 +945,11 @@ mod tests {
         assert!(tr("", "iifname", &[]).is_err());
         assert!(tr("", "iifname", &[("eth0\" accept", "")]).is_err());
         assert!(tr("", "iifname", &[("averyveryverylongname", "")]).is_err());
+        // 15 characters at most, the wildcard included (as nft)
+        assert!(tr("", "iifname", &[("abcdefghijklmno", "")]).is_ok());
+        assert!(tr("", "iifname", &[("abcdefghijklmn*", "")]).is_ok());
+        assert!(tr("", "iifname", &[("abcdefghijklmnop", "")]).is_err());
+        assert!(tr("", "iifname", &[("abcdefghijklmno*", "")]).is_err());
     }
 
     #[test]

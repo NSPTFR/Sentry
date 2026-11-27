@@ -102,6 +102,24 @@ impl Client {
             }
         };
         crate::info!("Start receiving notifications");
+        // Applied one at a time, in the order the GUI sent them: "change
+        // this rule" then "delete it", or two configurations in a row, must
+        // not end up the other way around.
+        let (queue, mut queued) = mpsc::channel::<pb::Notification>(64);
+        {
+            let (me, tx) = (self.clone(), tx.clone());
+            tokio::spawn(async move {
+                while let Some(ntf) = queued.recv().await {
+                    let id = ntf.id;
+                    // (a task of its own: a panic costs one notification)
+                    let handled = tokio::spawn(me.clone().handle_notification(ntf, tx.clone())).await;
+                    if let Err(e) = handled {
+                        crate::error!("[notification] {} not handled: {}", id, e);
+                        send(&tx, id, Some(format!("internal error: {e}"))).await;
+                    }
+                }
+            });
+        }
         let mut shutdown = self.shutdown.subscribe();
         loop {
             let msg = tokio::select! {
@@ -128,9 +146,11 @@ impl Client {
                         crate::debug!("Server ordered to close notifications");
                         break;
                     }
-                    let me = self.clone();
-                    let tx = tx.clone();
-                    tokio::spawn(async move { me.handle_notification(ntf, tx).await });
+                    // (a full queue holds the stream back, not the shutdown)
+                    tokio::select! {
+                        sent = queue.send(ntf) => if sent.is_err() { break },
+                        _ = shutdown.changed() => break,
+                    }
                 }
             }
         }
@@ -253,6 +273,8 @@ impl Client {
         }
     }
 
+    /// Starts a task. What it outputs afterwards is forwarded on its own,
+    /// without holding back the notifications that follow.
     async fn task_start(&self, ntf: pb::Notification, tx: Replies) {
         let id = ntf.id;
         let started = tasks::parse_notification(&ntf.data)
@@ -266,14 +288,16 @@ impl Client {
                 return;
             }
         };
-        while let Some(out) = outputs.recv().await {
-            let r = match out {
-                tasks::TaskOutput::Data(d) => reply(id, d, None),
-                tasks::TaskOutput::Error(e) => reply(id, String::new(), Some(e)),
-            };
-            if tx.send(r).await.is_err() {
-                break;
+        tokio::spawn(async move {
+            while let Some(out) = outputs.recv().await {
+                let r = match out {
+                    tasks::TaskOutput::Data(d) => reply(id, d, None),
+                    tasks::TaskOutput::Error(e) => reply(id, String::new(), Some(e)),
+                };
+                if tx.send(r).await.is_err() {
+                    break;
+                }
             }
-        }
+        });
     }
 }

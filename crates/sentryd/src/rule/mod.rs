@@ -22,6 +22,19 @@ pub const ONCE: &str = "once";
 pub const RESTART: &str = "until restart";
 pub const ALWAYS: &str = "always";
 
+/// Rules are stored as `<name>.json` in the rules directory: a name must be
+/// a plain file name, whoever it comes from (the GUI, a rule file).
+pub fn check_name(name: &str) -> Result<(), String> {
+    let plain = !name.is_empty() && name != "." && name != ".." && name.len() <= 250 && !name.contains(['/', '\0']);
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid rule name {name:?}: it cannot be empty, hold a '/' or be longer than 250 bytes"
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Rule {
     #[serde(default)]
@@ -90,7 +103,7 @@ impl Rule {
                 .map(|o| Operator::new(&o.r#type, o.sensitive, &o.operand, &o.data))
                 .collect();
         }
-        Ok(Rule::create(
+        let mut rule = Rule::create(
             &reply.name,
             &reply.description,
             reply.enabled,
@@ -99,7 +112,19 @@ impl Rule {
             &reply.action,
             &reply.duration,
             operator,
-        ))
+        );
+        // A rule the GUI changes, enables or disables comes back with the
+        // creation date it was sent with: it is not a new rule. (A temporary
+        // one starts again when it changes, and its date is the time it
+        // counts from: the GUI works out what is left of it from there.)
+        let created =
+            chrono::DateTime::from_timestamp(reply.created, 0).filter(|_| reply.created > 0 && !rule.is_temporary());
+        if let Some(created) = created {
+            rule.created = created
+                .with_timezone(&chrono::Local)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        }
+        Ok(rule)
     }
 
     pub fn serialize(&self) -> pb::Rule {
@@ -153,5 +178,65 @@ impl std::fmt::Display for Rule {
             self.action,
             self.duration
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_plain_file_names() {
+        for ok in ["allow-curl", "000 allow localhost", "a.b", ".hidden", "ünï"] {
+            assert!(check_name(ok).is_ok(), "{ok}");
+        }
+        let long = "x".repeat(251);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escaped",
+            "/etc/cron.d/x",
+            "a/b",
+            "a\0b",
+            long.as_str(),
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Changing, enabling or disabling a rule from the GUI keeps its
+    /// creation date.
+    #[test]
+    fn creation_date_survives_the_gui() {
+        let mut r = Rule::create(
+            "r",
+            "",
+            true,
+            false,
+            false,
+            ALLOW,
+            ALWAYS,
+            Operator::new("simple", false, "dest.port", "1"),
+        );
+        r.created = "2020-01-02T03:04:05+00:00".into();
+        let sent = r.serialize();
+        assert_eq!(sent.created, 1577934245);
+        let back = Rule::deserialize(&sent).unwrap();
+        assert_eq!(back.serialize().created, sent.created);
+        // a rule without a date (new, from the GUI) is created now
+        let new = Rule::deserialize(&pb::Rule {
+            created: 0,
+            ..sent.clone()
+        })
+        .unwrap();
+        assert!(new.serialize().created > 1_700_000_000);
+        // so is a temporary rule: its time starts again
+        let temporary = Rule::deserialize(&pb::Rule {
+            duration: "5m".into(),
+            ..sent
+        })
+        .unwrap();
+        assert!(temporary.serialize().created > 1_700_000_000);
     }
 }

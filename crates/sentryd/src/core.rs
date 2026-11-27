@@ -13,6 +13,59 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Replaces `path` with `content` in one step (mode 0600): written to a
+/// temporary file beside it, flushed to disk, then renamed over it. A crash
+/// or a full disk leaves the previous file, never a truncated one. A
+/// symbolic link is followed: the file it points to is the one replaced.
+pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.as_ref();
+    let dst = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = dst
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
+    let mut tmp = std::ffi::OsString::from(".");
+    tmp.push(name);
+    tmp.push(".tmp");
+    let tmp = dst.with_file_name(tmp);
+    let staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp);
+    let replaced = match staged {
+        Ok(mut f) => match f.write_all(content).and_then(|()| f.sync_all()) {
+            Ok(()) => std::fs::rename(&tmp, &dst),
+            Err(e) => {
+                // (a full disk...) the file is kept as it was
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        },
+        Err(e) => Err(e),
+    };
+    if let Err(e) = replaced {
+        let _ = std::fs::remove_file(&tmp);
+        // Where a file cannot be replaced (mounted alone into a container,
+        // or in a directory that cannot be written), it is written in place.
+        let in_place = matches!(
+            e.raw_os_error(),
+            Some(libc::EBUSY | libc::EXDEV | libc::EROFS | libc::EACCES | libc::EPERM)
+        ) && dst.is_file();
+        if !in_place {
+            return Err(e);
+        }
+        std::fs::write(&dst, content)?;
+    }
+    // the new name is on disk once its directory is
+    if let Some(dir) = dst.parent().and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
@@ -209,6 +262,35 @@ pub fn kernel_release() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        write_atomic(&file, b"one").unwrap();
+        write_atomic(&file, b"two").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // a link keeps pointing to the file, which gets the content
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_atomic(&link, b"three").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), b"three");
+        // nothing else is left behind
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.json", "link.json"]);
+        // an error leaves the previous content
+        assert!(write_atomic(dir.path().join("missing/b.json"), b"x").is_err());
+        assert!(write_atomic(dir.path(), b"x").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"three");
+    }
 
     #[test]
     fn go_durations() {

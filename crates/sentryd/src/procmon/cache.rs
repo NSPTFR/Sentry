@@ -1,18 +1,20 @@
-//! Cache of known processes, keyed by pid and validated against the process
-//! start time so that recycled pids are never confused.
+//! Cache of known processes, keyed by pid. An entry is served only while
+//! /proc shows the same start time (a recycled pid has another one) and the
+//! same image (an `exec` keeps the pid and its start time), checked at every
+//! lookup.
 
 use super::Process;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const MAX_ENTRIES: usize = 4096;
-const VALIDATE_AFTER: Duration = Duration::from_secs(5);
 
 struct Item {
     proc: Arc<Process>,
+    /// Last lookup, to evict the least recently used entries.
     checked: Instant,
 }
 
@@ -48,28 +50,28 @@ fn maybe_checksum(p: &Process) {
     }
 }
 
-pub fn get(pid: i64) -> Option<Arc<Process>> {
-    {
-        let c = CACHE.read();
-        let item = c.get(&pid)?;
-        if item.checked.elapsed() < VALIDATE_AFTER {
-            maybe_checksum(&item.proc);
-            return Some(item.proc.clone());
-        }
-    }
-    // Re-validate: same start time means same process.
-    let alive = super::read_stat(pid).map(|(_, st)| st);
+/// The cached process of `pid` if it is still the one /proc shows.
+fn valid(pid: i64) -> Option<Arc<Process>> {
+    let cached = CACHE.read().get(&pid)?.proc.clone();
+    // /proc is read without holding the lock
+    let same =
+        super::identity(pid).is_some_and(|(start, image)| start == cached.start_time && cached.image.still(&image));
     let mut c = CACHE.write();
-    let item = c.get_mut(&pid)?;
-    if alive == Some(item.proc.start_time) {
+    // (the entry may have been replaced meanwhile: only `cached` was checked)
+    let item = c.get_mut(&pid).filter(|i| Arc::ptr_eq(&i.proc, &cached))?;
+    if same {
         item.checked = Instant::now();
-        let p = item.proc.clone();
-        drop(c);
-        maybe_checksum(&p);
-        return Some(p);
+        return Some(cached);
     }
     c.remove(&pid);
     None
+}
+
+pub fn get(pid: i64) -> Option<Arc<Process>> {
+    let p = valid(pid)?;
+    // (hashing a binary takes a while: not under the cache lock)
+    maybe_checksum(&p);
+    Some(p)
 }
 
 pub fn add(p: Arc<Process>) {
@@ -97,7 +99,7 @@ pub fn add(p: Arc<Process>) {
 
 /// Path of a cached process, used when building process trees.
 pub fn lookup_path(pid: i64) -> Option<String> {
-    CACHE.read().get(&pid).map(|i| i.proc.path.clone())
+    valid(pid).map(|p| p.path.clone())
 }
 
 pub fn len() -> usize {

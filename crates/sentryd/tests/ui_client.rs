@@ -238,6 +238,59 @@ async fn client_talks_to_gui() {
         .filter(|r| r.id >= 11)
         .all(|r| r.code == pb::NotificationReplyCode::Ok as i32));
 
+    // Notifications are applied in the order they were sent: a burst of
+    // changes to one rule ends with the last one, a rule deleted then added
+    // again exists, and the replies come back in the same order.
+    let ordered = |description: &str| pb::Rule {
+        name: "ordered".into(),
+        description: description.into(),
+        enabled: true,
+        action: "deny".into(),
+        duration: "always".into(),
+        operator: Some(pb::Operator {
+            r#type: "simple".into(),
+            operand: "dest.port".into(),
+            data: "24".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let burst: Vec<u64> = (100..130).collect();
+    for id in &burst {
+        let (action, rule) = match id % 3 {
+            1 => (pb::Action::DeleteRule, ordered("")),
+            _ => (pb::Action::ChangeRule, ordered(&id.to_string())),
+        };
+        tx.send(Ok(pb::Notification {
+            id: *id,
+            r#type: action as i32,
+            rules: vec![rule],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    }
+    wait_for("the burst's replies", || {
+        ui.state.lock().unwrap().replies.iter().any(|r| r.id == 129)
+    })
+    .await;
+    let answered: Vec<u64> = ui
+        .state
+        .lock()
+        .unwrap()
+        .replies
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| burst.contains(id))
+        .collect();
+    assert_eq!(answered, burst);
+    assert_eq!(
+        rules.get("ordered").map(|r| r.description.clone()).as_deref(),
+        Some("129")
+    );
+    let saved = std::fs::read_to_string(rules_dir.join("ordered.json")).unwrap();
+    assert!(saved.contains("\"129\""), "{saved}");
+
     // CHANGE_CONFIG is applied and persisted.
     tx.send(Ok(pb::Notification {
         id: 13,

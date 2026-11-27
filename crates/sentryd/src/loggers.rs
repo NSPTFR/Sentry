@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 use parking_lot::RwLock;
 use sentry_proto::protocol as pb;
 use std::io::Write;
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
@@ -31,24 +31,55 @@ pub struct Event {
     pub rule: String,
 }
 
+/// An event is one line: the control characters of a value (a process
+/// chooses its arguments and its path, a new line would start a forged
+/// event) are written the way they are typed.
+fn one_line(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(char::is_control) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
+/// A CSV field: quoted when it holds a separator or a quote (RFC 4180), so
+/// that a value cannot shift the columns that follow it.
+fn csv_field(s: &str) -> String {
+    let s = one_line(s);
+    if s.contains([',', '"']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.into_owned()
+    }
+}
+
 fn csv(e: &Event) -> String {
     let c = &e.conn;
-    format!(
-        "{},{},{},{},{},{},{},{},{},[{}],{},{},{}",
-        c.src_ip,
-        c.src_port,
-        c.dst_ip,
-        c.dst_host,
-        c.dst_port,
-        c.protocol,
-        c.process_id,
-        c.user_id,
-        c.process_path,
-        c.process_args.join(" "),
-        c.process_cwd,
-        e.action,
-        e.rule
-    )
+    [
+        csv_field(&c.src_ip),
+        c.src_port.to_string(),
+        csv_field(&c.dst_ip),
+        csv_field(&c.dst_host),
+        c.dst_port.to_string(),
+        csv_field(&c.protocol),
+        c.process_id.to_string(),
+        c.user_id.to_string(),
+        csv_field(&c.process_path),
+        csv_field(&format!("[{}]", c.process_args.join(" "))),
+        csv_field(&c.process_cwd),
+        csv_field(&e.action),
+        csv_field(&e.rule),
+    ]
+    .join(",")
 }
 
 fn conn_json(c: &pb::Connection) -> serde_json::Value {
@@ -81,7 +112,10 @@ fn json(e: &Event) -> String {
 }
 
 fn sd_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace(']', "\\]")
+    one_line(s)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(']', "\\]")
 }
 
 fn structured(e: &Event) -> String {
@@ -167,9 +201,25 @@ impl Writer {
                 Conn::Unix(s)
             }
             _ if self.cfg.protocol == "udp" => {
-                let s = UdpSocket::bind("0.0.0.0:0")?;
-                s.connect(&self.cfg.server)?;
-                Conn::Udp(s)
+                // A socket of the server's family: an IPv4 one cannot reach
+                // an IPv6 server.
+                let mut last = std::io::Error::other("invalid server address");
+                let mut socket = None;
+                for addr in self.cfg.server.to_socket_addrs()? {
+                    let local: SocketAddr = if addr.is_ipv6() {
+                        (Ipv6Addr::UNSPECIFIED, 0).into()
+                    } else {
+                        (Ipv4Addr::UNSPECIFIED, 0).into()
+                    };
+                    match UdpSocket::bind(local).and_then(|s| s.connect(addr).map(|()| s)) {
+                        Ok(s) => {
+                            socket = Some(s);
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                }
+                Conn::Udp(socket.ok_or(last)?)
             }
             _ => {
                 let addr = self
@@ -330,9 +380,66 @@ mod tests {
         assert!(rfc3164("msg", "tag").contains("tag["));
     }
 
+    /// Splits a CSV line the way a reader does (RFC 4180).
+    fn csv_fields(line: &str) -> Vec<String> {
+        let (mut fields, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cur.push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => fields.push(std::mem::take(&mut cur)),
+                c => cur.push(c),
+            }
+        }
+        fields.push(cur);
+        fields
+    }
+
+    /// What a process puts in its arguments or its path cannot add a
+    /// column or a line to the log.
+    #[test]
+    fn values_stay_in_their_field() {
+        let mut e = ev();
+        e.conn.process_path = "/tmp/a,b".into();
+        e.conn.process_args = vec!["sh".into(), "-c".into(), "x\n1.2.3.4,80,forged \"y\"".into()];
+        e.conn.process_cwd = "/tmp/c]\r\u{1b}[2J".into();
+        e.rule = "allow, always".into();
+        let line = csv(&e);
+        assert!(!line.contains(char::is_control), "{line:?}");
+        let fields = csv_fields(&line);
+        assert_eq!(fields.len(), 13, "{line}");
+        assert_eq!(fields[8], "/tmp/a,b");
+        assert_eq!(fields[9], "[sh -c x\\n1.2.3.4,80,forged \"y\"]");
+        assert_eq!(fields[10], "/tmp/c]\\r\\u{1b}[2J");
+        assert_eq!(fields[11..], ["allow", "allow, always"]);
+        // plain values are written as before
+        assert_eq!(csv_fields(&csv(&ev()))[9], "[curl x\"y]");
+        for syslog in [rfc5424(&e, "host", "tag"), rfc3164(&structured(&e), "tag")] {
+            let msg = syslog.strip_suffix('\n').expect("one message per line");
+            assert!(!msg.contains(char::is_control), "{msg:?}");
+            assert!(msg.contains(r#"CWD="/tmp/c\]\\r\\u{1b}[2J""#), "{msg}");
+            assert!(msg.contains(r#"forged \"y\"" CWD="#), "{msg}");
+        }
+    }
+
     #[test]
     fn remote_udp_logger() {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_logger("127.0.0.1:0");
+    }
+
+    #[test]
+    fn remote_udp_logger_ipv6() {
+        if UdpSocket::bind("[::1]:0").is_ok() {
+            udp_logger("[::1]:0");
+        }
+    }
+
+    fn udp_logger(listen: &str) {
+        let server = UdpSocket::bind(listen).unwrap();
         server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mgr = LoggerManager::new();
         mgr.load(&[LoggerConfig {

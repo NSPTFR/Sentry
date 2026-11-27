@@ -45,13 +45,20 @@ pub fn host_or(ip: &IpAddr, or: &str) -> String {
     h
 }
 
-/// If `pkt` is a DNS response (UDP source port 53), records its answers and
-/// returns true.
+/// Whether `pkt` comes from the DNS port over UDP, which is what the DNS
+/// interception rule queues on the way in.
+pub fn from_dns_port(pkt: &ParsedPacket) -> bool {
+    pkt.proto == packet::IPPROTO_UDP && pkt.src_port == 53
+}
+
+/// If `pkt` is a DNS response (UDP source port 53, QR bit set), records its
+/// answers and returns true. Anything else from that port (a query sent
+/// from port 53, another protocol) is not a response.
 pub fn track_answers(raw: &[u8], pkt: &ParsedPacket) -> bool {
-    if pkt.proto != packet::IPPROTO_UDP || pkt.src_port != 53 {
+    if !from_dns_port(pkt) {
         return false;
     }
-    let Some(msg) = Message::parse(pkt.payload(raw)) else {
+    let Some(msg) = Message::parse(pkt.payload(raw)).filter(|m| m.response) else {
         return false;
     };
     for ans in msg.answers {
@@ -88,6 +95,8 @@ pub struct Answer {
 
 #[derive(Debug, Default)]
 pub struct Message {
+    /// The QR bit: a response, not a query.
+    pub response: bool,
     pub questions: Vec<String>,
     pub answers: Vec<Answer>,
 }
@@ -100,7 +109,10 @@ impl Message {
         let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
         let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
         let mut off = 12;
-        let mut msg = Message::default();
+        let mut msg = Message {
+            response: buf[2] & 0x80 != 0,
+            ..Default::default()
+        };
         for _ in 0..qd {
             let (name, next) = read_name(buf, off)?;
             off = next + 4;
@@ -215,6 +227,24 @@ mod tests {
         let ip: IpAddr = "93.184.216.34".parse().unwrap();
         assert_eq!(host_or(&ip, ""), "www.example.org");
         assert_eq!(host_or(&"9.9.9.9".parse().unwrap(), "x"), "x");
+    }
+
+    /// Only responses are tracked: a query (or anything else) sent from
+    /// port 53 must not put names on addresses.
+    #[test]
+    fn queries_are_not_tracked() {
+        let mut query = response();
+        query[2] &= 0x7f; // QR = 0, same records
+        assert!(!Message::parse(&query).unwrap().response);
+        let raw = udp4([8, 8, 4, 4], 53, [10, 0, 0, 2], 5555, &query);
+        let pkt = crate::packet::parse(&raw).unwrap();
+        assert!(from_dns_port(&pkt));
+        assert!(!track_answers(&raw, &pkt));
+        // a response from another port is not one either
+        let raw = udp4([8, 8, 4, 4], 5353, [10, 0, 0, 2], 5555, &response());
+        let pkt = crate::packet::parse(&raw).unwrap();
+        assert!(!from_dns_port(&pkt));
+        assert!(!track_answers(&raw, &pkt));
     }
 
     #[test]
