@@ -31,6 +31,22 @@ jobs:
         run: |
           cargo build -p sentryd -p sentry-ui-core --examples
           sudo unshare --net --fork scripts/e2e-gui.sh target/debug
+      - name: Installation script (the daemon, not started)
+        run: |
+          scripts/install.sh --no-gui --no-start --bin-dir target/debug
+          test -x /usr/local/bin/sentryd
+          test -f /etc/opensnitchd/rules/000-allow-localhost.json
+          # a second run leaves the configuration and the rules as they are
+          echo '{"DefaultAction":"deny"}' | sudo tee /etc/opensnitchd/default-config.json > /dev/null
+          sudo rm /etc/opensnitchd/rules/000-allow-localhost.json
+          scripts/install.sh --no-gui --no-start --bin-dir target/debug
+          grep -q '"deny"' /etc/opensnitchd/default-config.json
+          test ! -e /etc/opensnitchd/rules/000-allow-localhost.json
+          # removing keeps the configuration
+          scripts/install.sh uninstall
+          test ! -e /usr/local/bin/sentryd
+          test ! -e /etc/systemd/system/sentryd.service
+          test -f /etc/opensnitchd/default-config.json
 
   gui:
     runs-on: ubuntu-latest

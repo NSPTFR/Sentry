@@ -86,7 +86,8 @@ run from it always uses Kirigami's style.
 
 To install the GUI with its launcher entry, icon and AppStream metadata (build
 it against your distribution's Qt: a binary built in the `/opt/qt6`
-environment only runs with that environment loaded):
+environment only runs with that environment loaded), run
+`scripts/install.sh --no-daemon` (see [Installing](#installing)), or by hand:
 
 ```sh
 sudo install -Dm755 target/release/sentry-ui /usr/local/bin/sentry-ui
@@ -133,6 +134,7 @@ crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
 scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
+scripts/install.sh          builds and installs the daemon and the GUI, or removes them
 ```
 
 ## Building
@@ -146,6 +148,22 @@ You need Rust 1.80 or newer. `protoc` comes vendored through `protoc-bin-vendore
 so no system packages are required to build.
 
 ## Installing
+
+```sh
+scripts/install.sh              # builds the daemon and the GUI, then installs them (calls sudo)
+scripts/install.sh --no-gui     # the daemon alone: no Qt needed
+scripts/install.sh uninstall    # removes them; the configuration and the rules stay
+```
+
+Run it as yourself. The programs go to `/usr/local`, the configuration to
+`/etc/opensnitchd`, and the `sentryd` service is enabled and started. The
+script never replaces a configuration file that is already there, gives the
+default rules only to a machine without a rules directory, and leaves
+`sentryd` stopped while the OpenSnitch daemon is running or enabled (the two
+cannot share the packet queue). `scripts/install.sh --help` lists the options.
+
+The same by hand, for the daemon (these `cp` replace an existing
+configuration):
 
 ```sh
 sudo install -m 755 target/release/sentryd /usr/local/bin/
