@@ -351,7 +351,11 @@ Kirigami.ApplicationWindow {
                 id: questionsButton
                 visible: (Api.status.pendingPrompts || 0) > 0
                 flat: true
-                text: qsTr("%n question(s) waiting", "", Api.status.pendingPrompts || 0)
+                // Shown by the content item. Not the button's `text`: the
+                // Plasma style draws that itself, in the background, and it
+                // would be there twice, one copy over the other.
+                readonly property string title: qsTr("%n question(s) waiting", "", Api.status.pendingPrompts || 0)
+                Accessible.name: title
                 font: Kirigami.Theme.smallFont
                 Layout.fillWidth: true
                 Layout.leftMargin: -leftPadding
@@ -366,7 +370,7 @@ Kirigami.ApplicationWindow {
                         Layout.preferredHeight: Kirigami.Units.iconSizes.small
                     }
                     PlainLabel {
-                        text: questionsButton.text
+                        text: questionsButton.title
                         font: questionsButton.font
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true

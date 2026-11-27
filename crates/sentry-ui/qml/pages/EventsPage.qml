@@ -590,6 +590,11 @@ Kirigami.ScrollablePage {
     /// A column title; a click sorts the list by it (again: reversed).
     component ColumnHeading: QQC2.ToolButton {
         id: heading
+        /// The title of the column, shown by the content item. Not the
+        /// button's `text`: the Plasma style draws that itself, in the
+        /// background, and the title would be there twice, one copy over
+        /// the other.
+        property string title
         /// Sort key of the events query.
         property string sortKey
         readonly property bool sorted: page.sortKey === sortKey
@@ -598,10 +603,10 @@ Kirigami.ScrollablePage {
         rightPadding: Kirigami.Units.smallSpacing
         font.weight: Font.DemiBold
         Accessible.name: sorted
-            ? (page.sortDesc ? qsTr("%1, sorted in descending order").arg(text) : qsTr("%1, sorted in ascending order").arg(text))
-            : text
-        Accessible.description: qsTr("Sort by %1").arg(text)
-        QQC2.ToolTip.text: qsTr("Sort by %1").arg(text)
+            ? (page.sortDesc ? qsTr("%1, sorted in descending order").arg(title) : qsTr("%1, sorted in ascending order").arg(title))
+            : title
+        Accessible.description: qsTr("Sort by %1").arg(title)
+        QQC2.ToolTip.text: qsTr("Sort by %1").arg(title)
         QQC2.ToolTip.visible: hovered
         QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
         onClicked: page.sortBy(sortKey)
@@ -610,7 +615,7 @@ Kirigami.ScrollablePage {
             PlainLabel {
                 Layout.fillWidth: true
                 Layout.maximumWidth: Math.ceil(implicitWidth)
-                text: heading.text
+                text: heading.title
                 font: heading.font
                 elide: Text.ElideRight
                 opacity: heading.sorted ? 1 : 0.8
@@ -1123,60 +1128,60 @@ Kirigami.ScrollablePage {
                     Layout.preferredWidth: page.iconColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Time")
+                    title: qsTr("Time")
                     sortKey: "time"
                     Layout.preferredWidth: page.timeColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Process")
+                    title: qsTr("Process")
                     sortKey: "process"
                     Layout.preferredWidth: page.processColumn - Layout.leftMargin
                     Layout.leftMargin: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing
                 }
                 ColumnHeading {
                     visible: page.showArgs
-                    text: qsTr("Command Line")
+                    title: qsTr("Command Line")
                     sortKey: "process_args"
                     Layout.preferredWidth: page.argsColumn
                 }
                 ColumnHeading {
                     visible: page.showUid
-                    text: qsTr("User")
+                    title: qsTr("User")
                     sortKey: "uid"
                     Layout.preferredWidth: page.idColumn
                 }
                 ColumnHeading {
                     visible: page.showPid
-                    text: qsTr("PID")
+                    title: qsTr("PID")
                     sortKey: "pid"
                     Layout.preferredWidth: page.idColumn
                 }
                 ColumnHeading {
                     visible: page.showSource
-                    text: qsTr("Source")
+                    title: qsTr("Source")
                     sortKey: "src_ip"
                     Layout.preferredWidth: page.sourceColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Destination")
+                    title: qsTr("Destination")
                     sortKey: "destination"
                     Layout.preferredWidth: page.destinationColumn
                 }
                 ColumnHeading {
                     visible: page.showProtocol
-                    text: qsTr("Protocol")
+                    title: qsTr("Protocol")
                     sortKey: "protocol"
                     Layout.preferredWidth: page.protocolColumn
                 }
                 ColumnHeading {
                     visible: page.showRule
-                    text: qsTr("Rule")
+                    title: qsTr("Rule")
                     sortKey: "rule"
                     Layout.preferredWidth: page.ruleColumn
                 }
                 ColumnHeading {
                     visible: page.showNode
-                    text: qsTr("Node")
+                    title: qsTr("Node")
                     sortKey: "node"
                     Layout.preferredWidth: page.nodeColumn
                 }

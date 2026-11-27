@@ -759,7 +759,10 @@ Kirigami.ScrollablePage {
                         id: headerButton
                         required property var modelData
                         readonly property bool sorted: page.sortColumn === modelData.column
-                        text: modelData.text
+                        // The content item shows the title; the button has
+                        // no `text`: the Plasma style draws that itself, in
+                        // the background, and the title would be there twice.
+                        Accessible.name: modelData.text
                         font.bold: sorted
                         leftPadding: 0
                         rightPadding: 0
@@ -770,7 +773,7 @@ Kirigami.ScrollablePage {
                         contentItem: RowLayout {
                             spacing: Kirigami.Units.smallSpacing
                             PlainLabel {
-                                text: headerButton.text
+                                text: headerButton.modelData.text
                                 font: headerButton.font
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true

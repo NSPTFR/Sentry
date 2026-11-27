@@ -105,6 +105,59 @@ fn labels_state_their_text_format() {
     );
 }
 
+/// The Plasma style (qqc2-desktop-style, not installed in CI) draws the text
+/// of a button itself, in its background. A button that shows its text in a
+/// content item of its own would show it twice there, one copy over the
+/// other: such a button has no `text` (its content item takes the title
+/// from another property), unless it replaces the background too. `display:
+/// IconOnly` is not enough: a tool button without icon gets its text drawn
+/// all the same.
+#[test]
+fn buttons_with_their_own_content_have_no_text() {
+    // (the controls whose background draws the text in that style)
+    const BUTTONS: &[&str] = &["QQC2.Button", "QQC2.ToolButton", "QQC2.DelayButton", "QQC2.TabButton"];
+    let mut twice = Vec::new();
+    let mut seen = 0;
+    for (file, text) in sources() {
+        let lines: Vec<&str> = text.lines().map(code).collect();
+        for (n, line) in lines.iter().enumerate() {
+            if !element(line).is_some_and(|e| BUTTONS.contains(&e)) {
+                continue;
+            }
+            // the button's own properties: up to its closing brace
+            let (mut depth, mut content, mut background, mut has_text) = (0i32, false, false, false);
+            for inner in &lines[n..] {
+                if depth == 1 {
+                    content |= inner.starts_with("contentItem:");
+                    background |= inner.starts_with("background:");
+                    has_text |= inner.starts_with("text:");
+                }
+                depth += inner.matches('{').count() as i32 - inner.matches('}').count() as i32;
+                if depth <= 0 {
+                    break;
+                }
+            }
+            if content {
+                seen += 1;
+                if has_text && !background {
+                    twice.push(format!("{file}:{}: {line}", n + 1));
+                }
+            }
+        }
+    }
+    // (the column titles of the events and sockets pages at least)
+    assert!(
+        seen >= 2,
+        "{seen} such buttons found: the check no longer reads the sources"
+    );
+    assert!(
+        twice.is_empty(),
+        "buttons whose text the Plasma style would draw under their content item \
+         (give the title to the content item through another property than `text`):\n{}",
+        twice.join("\n")
+    );
+}
+
 /// A passive notification is rich text for Kirigami: every one goes through
 /// the window's notify(), which shows its text as it is.
 #[test]

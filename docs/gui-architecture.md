@@ -358,6 +358,14 @@ a size limit: daemons can send many (kernel events, task errors).
   format and escape their values. Behind that, the QML engine has no
   network access (`cpp/app.cpp`): a remote image or font is never fetched.
   `src/qml_sources.rs` checks these rules on every QML file in `cargo test`.
+- **Buttons with a content item of their own** (the column titles of the
+  events and sockets pages, "questions waiting" in the sidebar) have no
+  `text`: the Plasma style (`org.kde.desktop`) draws a button's text itself,
+  in its background, so the text would be there twice, one copy over the
+  other. The content item takes it from another property, and
+  `Accessible.name` says it. The same check file enforces this; CI does not
+  have that style, so run the self-test with `XDG_CURRENT_DESKTOP=KDE` and
+  look at the screenshots after a change to such a control.
 - **Autostart:** `~/.config/autostart/io.github.nsptfr.sentry-ui.desktop`
   starts `sentry-ui` (or the quoted path of this executable when PATH finds
   another one) without `--background`: "Start hidden in the tray" decides.
