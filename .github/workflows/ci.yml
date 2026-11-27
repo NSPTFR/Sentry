@@ -25,6 +25,8 @@ jobs:
           cargo build
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+          sudo which nft >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq nftables; }
+          sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables
       - name: End-to-end daemon <-> GUI protocol test (network namespace)
         run: |
           cargo build -p sentryd -p sentry-ui-core --examples
