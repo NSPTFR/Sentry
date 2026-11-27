@@ -17,6 +17,9 @@ Kirigami.Page {
     /// The category shown first: prompts, notifications, server, database
     /// or behavior.
     property string initialCategory: ""
+    /// Answers come when the page may be gone: they check this first.
+    property var _life: ({ alive: true })
+    Component.onDestruction: _life.alive = false
 
     /// Settings as last applied, the edited copy and the defaults.
     property var saved: ({})
@@ -328,7 +331,7 @@ Kirigami.Page {
             page.restartingOn = page.addressOverride.length > 0 ? page.addressOverride : s.server.address
             restartTimeout.restart()
         } else {
-            applicationWindow().showPassiveNotification(qsTr("Settings applied"))
+            applicationWindow().notify(qsTr("Settings applied"))
         }
         return true
     }
@@ -345,10 +348,10 @@ Kirigami.Page {
         }
         if (listening && st.listening) {
             page.restartingOn = ""
-            applicationWindow().showPassiveNotification(qsTr("Settings applied: server restarted on %1").arg(addr))
+            applicationWindow().notify(qsTr("Settings applied: server restarted on %1").arg(addr))
         } else if (!listening && (st.error || "").length > 0) {
             page.restartingOn = ""
-            applicationWindow().showPassiveNotification(qsTr("The server could not restart: %1").arg(st.error), "long")
+            applicationWindow().notify(qsTr("The server could not restart: %1").arg(st.error), "long")
         }
     }
 
@@ -403,7 +406,7 @@ Kirigami.Page {
         onTriggered: {
             if (page.restartingOn.length > 0) {
                 page.restartingOn = ""
-                applicationWindow().showPassiveNotification(Api.listening
+                applicationWindow().notify(Api.listening
                     ? qsTr("Settings applied: server listening on %1").arg(Api.status.address)
                     : qsTr("Settings applied, but the server is not listening"))
             }
@@ -510,7 +513,7 @@ Kirigami.Page {
                             implicitHeight: Kirigami.Units.iconSizes.smallMedium
                             selected: cat.highlighted
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             visible: !page.compact
                             Layout.fillWidth: true
                             text: cat.text
@@ -582,7 +585,7 @@ Kirigami.Page {
                             }
                             Accessible.name: qsTr("Countdown in seconds")
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("seconds")
                         }
                     }
@@ -677,7 +680,7 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     visible: page.notificationError.length > 0
                     type: Kirigami.MessageType.Error
-                    text: page.notificationError
+                    text: Format.plain(page.notificationError)
                 }
                 Kirigami.FormLayout {
                     Layout.fillWidth: true
@@ -778,17 +781,16 @@ Kirigami.Page {
                                 Layout.fillWidth: true
                                 spacing: Kirigami.Units.smallSpacing
 
-                                QQC2.Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     text: (page.check.missedPrompt || {}).title || ""
                                     font.weight: Font.DemiBold
                                     elide: Text.ElideRight
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     text: (page.check.missedPrompt || {}).body || ""
                                     wrapMode: Text.Wrap
-                                    textFormat: Text.PlainText
                                 }
                             }
                         }
@@ -814,21 +816,21 @@ Kirigami.Page {
                     type: Kirigami.MessageType.Error
                     // the advice fits the error: another program holds the
                     // address, and --socket makes the address field moot
-                    text: (Api.serverBusy
+                    text: Format.plain((Api.serverBusy
                         ? (page.addressOverride.length > 0
                             ? qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or start Sentry without --socket.")
                             : qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: quit the program using this address (e.g. another firewall GUI), or choose another address."))
                         : (page.addressOverride.length > 0
                             ? qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: check the server settings below, or start Sentry without --socket.")
                             : qsTr("%1\nDaemons cannot connect. Sentry tries again every few seconds: check the server settings below.")))
-                        .arg(Api.serverError)
+                        .arg(Api.serverError))
                 }
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
                     visible: page.addressOverride.length > 0
                     type: Kirigami.MessageType.Information
-                    text: qsTr("Sentry listens on %1, given on the command line (--socket), until it is started without it. The address below is saved for those starts.")
-                        .arg(page.addressOverride)
+                    text: Format.plain(qsTr("Sentry listens on %1, given on the command line (--socket), until it is started without it. The address below is saved for those starts.")
+                        .arg(page.addressOverride))
                 }
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
@@ -866,7 +868,7 @@ Kirigami.Page {
                             implicitWidth: Kirigami.Units.iconSizes.small
                             implicitHeight: Kirigami.Units.iconSizes.small
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             id: statusLabel
                             Layout.fillWidth: true
                             Layout.maximumWidth: Math.ceil(implicitWidth)
@@ -884,7 +886,7 @@ Kirigami.Page {
                                 id: statusHover
                             }
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             visible: Api.listening && page.restartingOn.length === 0
                             text: qsTr("· %n node(s)", "", Api.onlineNodes)
                             opacity: 0.7
@@ -990,7 +992,7 @@ Kirigami.Page {
                             onValueModified: page.set("server.nodeTimeoutSecs", value)
                             Accessible.name: qsTr("Node timeout in seconds")
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("seconds without news")
                         }
                     }
@@ -1006,7 +1008,7 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     visible: (Api.status.dbError || "").length > 0
                     type: Kirigami.MessageType.Error
-                    text: qsTr("%1\nEvents are kept in memory until it can be opened.").arg(Api.status.dbError || "")
+                    text: Format.plain(qsTr("%1\nEvents are kept in memory until it can be opened.").arg(Api.status.dbError || ""))
                     actions: [
                         Kirigami.Action {
                             text: qsTr("Try Again")
@@ -1095,7 +1097,7 @@ Kirigami.Page {
                             }
                             Accessible.name: qsTr("Days of events to keep")
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("days")
                         }
                     }
@@ -1123,7 +1125,7 @@ Kirigami.Page {
                             }
                             Accessible.name: qsTr("Maximum number of events")
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("events")
                         }
                     }
@@ -1140,7 +1142,7 @@ Kirigami.Page {
                         Kirigami.FormData.label: qsTr("Events:")
                         spacing: Kirigami.Units.largeSpacing
 
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("%n event(s) stored", "", Api.status.storedEvents || 0)
                         }
                         QQC2.Button {
@@ -1228,7 +1230,7 @@ Kirigami.Page {
                             }
                             Accessible.name: qsTr("Refresh interval in seconds")
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("seconds")
                         }
                     }
@@ -1265,7 +1267,7 @@ Kirigami.Page {
     }
 
     /// Explanation under a field.
-    component Hint: QQC2.Label {
+    component Hint: PlainLabel {
         Layout.fillWidth: true
         Layout.maximumWidth: page.fieldWidth
         font: Kirigami.Theme.smallFont
@@ -1275,7 +1277,7 @@ Kirigami.Page {
     }
 
     /// The core's error (or warning) about a field.
-    component FieldMessage: QQC2.Label {
+    component FieldMessage: PlainLabel {
         property string field
         readonly property string error: page.errorOf(field)
         readonly property string warning: page.warningOf(field)
@@ -1309,7 +1311,7 @@ Kirigami.Page {
         implicitContentWidthPolicy: QQC2.ComboBox.WidestText
         Layout.minimumWidth: Kirigami.Units.gridUnit * 8
         currentIndex: found
-        displayText: found < 0 && fieldValue !== undefined ? qsTr("Invalid: %1").arg(fieldValue) : currentText
+        displayText: Format.plain(found < 0 && fieldValue !== undefined ? qsTr("Invalid: %1").arg(fieldValue) : currentText)
         onActivated: page.set(field, currentValue)
     }
 
@@ -1385,8 +1387,13 @@ Kirigami.Page {
     Kirigami.PromptDialog {
         id: clearEventsDialog
 
+        /// The events are being deleted: in the background (emptying a
+        /// large database takes a while), and asked once.
+        property bool busy: false
+
         title: qsTr("Delete All Events?")
-        subtitle: qsTr("Every connection event stored in the database is deleted. Statistics start again from zero. This cannot be undone.")
+        subtitle: busy ? qsTr("Deleting the events…")
+            : qsTr("Every connection event stored in the database is deleted. Statistics start again from zero. This cannot be undone.")
         preferredWidth: Kirigami.Units.gridUnit * 24
         dialogType: Kirigami.PromptDialog.Warning
         standardButtons: Kirigami.Dialog.Cancel
@@ -1394,11 +1401,22 @@ Kirigami.Page {
             Kirigami.Action {
                 text: qsTr("Delete All")
                 icon.name: "edit-clear-history"
+                enabled: !clearEventsDialog.busy
                 onTriggered: {
-                    if (Api.call("events.clear") !== undefined) {
-                        applicationWindow().showPassiveNotification(qsTr("All events deleted"))
-                    }
-                    clearEventsDialog.close()
+                    // the page may be gone when it ends: the confirmation
+                    // is still wanted
+                    const win = applicationWindow()
+                    const life = page._life
+                    clearEventsDialog.busy = true
+                    Api.request("events.clear", {}, ok => {
+                        if (ok) {
+                            win.notify(qsTr("All events deleted"))
+                        }
+                        if (life.alive) {
+                            clearEventsDialog.busy = false
+                            clearEventsDialog.close()
+                        }
+                    })
                 }
             }
         ]

@@ -312,7 +312,7 @@ impl Prompts {
 
     fn build(&self, node: &str, conn: &pb::Connection, ans: &Answer) -> pb::Rule {
         let existing = self.nodes.get(node).map(|n| n.rules).unwrap_or_default();
-        rulebuilder::build(conn, ans, &existing)
+        rulebuilder::build_answer(conn, ans, &existing)
     }
 
     /// Records the rule on the node (the daemon adds it too) and notifies

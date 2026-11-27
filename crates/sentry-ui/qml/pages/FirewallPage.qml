@@ -136,7 +136,7 @@ Kirigami.ScrollablePage {
                     delaySearch: true
                     onAccepted: page.filterText = text.trim()
                 }
-                QQC2.Label {
+                PlainLabel {
                     visible: page.multiNode
                     leftPadding: Kirigami.Units.largeSpacing
                     text: qsTr("Node:")
@@ -147,7 +147,7 @@ Kirigami.ScrollablePage {
                     textRole: "text"
                     valueRole: "value"
                     // "" is "All nodes"
-                    model: [{ value: "", text: qsTr("All nodes") }].concat(page.nodes.map(n => ({ value: n.addr, text: page.nodeLabel(n.addr) })))
+                    model: [{ value: "", text: qsTr("All nodes") }].concat(page.nodes.map(n => ({ value: n.addr, text: Format.plain(page.nodeLabel(n.addr)) })))
                     currentIndex: page.allNodes ? 0 : page.nodes.findIndex(n => n.addr === page.node) + 1
                     onActivated: {
                         if (currentValue === "") {
@@ -169,7 +169,7 @@ Kirigami.ScrollablePage {
             position: Kirigami.InlineMessage.Position.Header
             visible: page.allNodes && page.excluded.length > 0
             type: Kirigami.MessageType.Information
-            text: qsTr("Changes made here do not apply to: %1.").arg(page.excluded.join(", "))
+            text: Format.plain(qsTr("Changes made here do not apply to: %1.").arg(page.excluded.join(", ")))
         }
 
         Kirigami.InlineMessage {
@@ -217,9 +217,9 @@ Kirigami.ScrollablePage {
             visible: page.errorText.length > 0
             type: Kirigami.MessageType.Error
             showCloseButton: true
-            text: Object.keys(page.errorUuids).length > 0
+            text: Format.plain(Object.keys(page.errorUuids).length > 0
                 ? qsTr("The daemon reported errors for the highlighted rules: %1").arg(page.errorText)
-                : qsTr("The daemon reported an error: %1").arg(page.errorText)
+                : qsTr("The daemon reported an error: %1").arg(page.errorText))
             onVisibleChanged: {
                 // closed with its button (which breaks the binding)
                 if (!visible && page.visible && page.errorText.length > 0) {
@@ -747,7 +747,7 @@ Kirigami.ScrollablePage {
     }
 
     function notify(text) {
-        applicationWindow().showPassiveNotification(text)
+        applicationWindow().notify(text)
     }
 
     // ---- changes ---------------------------------------------------------------------
@@ -769,6 +769,18 @@ Kirigami.ScrollablePage {
             .join("\n").replace(/\),\s*/g, ")\n").replace(/[,\s]+$/, "")
     }
 
+    /// Shows the node as the core has it now, when a request is answered.
+    /// The core takes a configuration as the node's once the daemon accepted
+    /// it: the model hears of it on its own, maybe after the answer, and of
+    /// a refused change there is nothing to hear, so what the page showed
+    /// ahead of the answer (the switch of a rule) must go back.
+    function resync() {
+        if (!page.allNodes) {
+            fwModel.refresh()
+        }
+        page.reload()
+    }
+
     /// Sends the node's whole configuration `cfg`; `done(ok, error)`.
     function commit(cfg, success, done) {
         const node = page.node
@@ -780,6 +792,7 @@ Kirigami.ScrollablePage {
             }
             page.busy--
             if (node === page.node) {
+                page.resync()
                 if (ok) {
                     page.errorText = ""
                     page.errorUuids = {}
@@ -815,13 +828,17 @@ Kirigami.ScrollablePage {
 
     function stale() {
         page.notify(qsTr("This rule changed meanwhile: try again."))
-        fwModel.refresh()
+        page.resync()
     }
 
     function setRuleEnabled(row, enabled) {
         const i = page.indexOfKey(row.key)
         if (i >= 0) {
+            // shown at once, ahead of the daemon's answer; without its
+            // signature the row is set again from the node's rule by the
+            // next reload (see resync())
             view.setProperty(i, "ruleEnabled", enabled)
+            view.setProperty(i, "sig", "")
         }
         page.changeRule(row, r => {
             r.Enabled = enabled
@@ -913,10 +930,11 @@ Kirigami.ScrollablePage {
     /// replacing the edited one, then the whole configuration is sent.
     function saveRule(req) {
         if (req.node === "") {
-            page.confirmAll(qsTr("Add the Rule to All Nodes?"),
-                qsTr("The rule will be added first in the chain %1 of %n node(s), with the same identifier.", "", page.scope.length)
+            const nodes = page.scopeNodes()
+            page.confirmAll(nodes, qsTr("Add the Rule to All Nodes?"),
+                qsTr("The rule will be added first in the chain %1 of %n node(s), with the same identifier:", "", nodes.length)
                     .arg(req.chain ? req.chain.Name : ""),
-                qsTr("Add"), () => page.addToAll(req), () => ruleDialog.finish(req.token, false, "", "cancelled"))
+                qsTr("Add"), () => page.addToAll(req, nodes), () => ruleDialog.finish(req.token, false, "", "cancelled"))
             return
         }
         const cfg = page.config(req.node)
@@ -965,8 +983,9 @@ Kirigami.ScrollablePage {
     /// same identity of every node (same UUID, like upstream); nodes having
     /// it already are skipped. After a partial failure the editor keeps the
     /// rule's UUID: adding it again replaces it where it differs, and
-    /// retries the nodes that failed (`_allRetry`).
-    function addToAll(req) {
+    /// retries the nodes that failed (`_allRetry`). `nodes`: see
+    /// confirmAll().
+    function addToAll(req, nodes) {
         const errors = []
         const failed = []
         let pending = 0
@@ -1002,11 +1021,16 @@ Kirigami.ScrollablePage {
                     : qsTr("The rule could not be added:") + "\n" + errors.join("\n"), "local")
             }
         }
-        for (const x of page.scope) {
-            const cfg = page.config(x.addr)
+        for (const addr of nodes) {
+            const gone = page.leftScope(addr)
+            if (gone) {
+                errors.push(gone)
+                continue
+            }
+            const cfg = page.config(addr)
             const chain = cfg && req.chain ? page.sameChain(cfg, req.chain) : null
             if (!chain) {
-                errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(qsTr("firewall table/chain not properly configured.")))
+                errors.push(qsTr("%1: %2").arg(page.nodeLabel(addr)).arg(qsTr("firewall table/chain not properly configured.")))
                 continue
             }
             const copy = JSON.parse(JSON.stringify(req.rule))
@@ -1014,7 +1038,7 @@ Kirigami.ScrollablePage {
             // chain, as the editor lets the chain change after a failure.
             const at = page.ruleAt(cfg, { uuid: uuid })
             const i = at && at.chain === chain ? at.index : -1
-            if (i >= 0 && retry.indexOf(x.addr) < 0 && page.ruleContent(chain.Rules[i]) === page.ruleContent(req.rule)) {
+            if (i >= 0 && retry.indexOf(addr) < 0 && page.ruleContent(chain.Rules[i]) === page.ruleContent(req.rule)) {
                 skipped++
                 continue
             } else if (i >= 0) {
@@ -1033,14 +1057,14 @@ Kirigami.ScrollablePage {
             pending++
             sent++
             page.busy++
-            Api.request("firewall.save", { node: x.addr, firewall: cfg }, (ok, res) => {
+            Api.request("firewall.save", { node: addr, firewall: cfg }, (ok, res) => {
                 page.busy--
                 pending--
                 if (ok) {
                     applied++
                 } else {
-                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
-                    failed.push(x.addr)
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(addr)).arg(String(res)))
+                    failed.push(addr)
                 }
                 finished()
                 return true
@@ -1050,10 +1074,26 @@ Kirigami.ScrollablePage {
         finished()
     }
 
+    /// "All nodes": the addresses of the nodes changed, as they are now.
+    function scopeNodes() {
+        return page.scope.map(x => x.addr)
+    }
+
+    /// Why a node named by a question of "All nodes" is not changed after
+    /// all, "" when it is still one of the nodes changed.
+    function leftScope(addr) {
+        return page.scope.some(x => x.addr === addr) ? ""
+            : qsTr("%1: not changed, it is no longer available.").arg(page.nodeLabel(addr))
+    }
+
     /// Asks before a change of every node: `proceed()`, or `cancelled()`.
-    function confirmAll(title, text, actionText, proceed, cancelled) {
-        allDialog.title = title
-        allDialog.subtitle = text
+    /// `nodes` (scopeNodes()) are the nodes the question is about; it names
+    /// them, and `proceed` must change these and no other. The scope follows
+    /// every firewall event and every node coming or going: read again once
+    /// the user has answered, it holds nodes the question never mentioned.
+    function confirmAll(nodes, title, text, actionText, proceed, cancelled) {
+        allDialog.title = Format.plain(title)
+        allDialog.subtitle = Format.plain(text + "\n\n" + nodes.map(a => page.nodeLabel(a)).join("\n"))
         allDialog.actionText = actionText
         allDialog.proceed = proceed
         allDialog.cancelled = cancelled || null
@@ -1121,7 +1161,7 @@ Kirigami.ScrollablePage {
             })
         }
         if (errors.length > 0) {
-            applicationWindow().showPassiveNotification(qsTr("Error adding rule %1 to %2").arg(rule.UUID || rule.Description)
+            applicationWindow().notify(qsTr("Error adding rule %1 to %2").arg(rule.UUID || rule.Description)
                 .arg(errors.join("; ")), "long")
         }
         finished()
@@ -1129,10 +1169,11 @@ Kirigami.ScrollablePage {
 
     function setFirewallEnabled(enable) {
         if (page.allNodes) {
-            page.confirmAll(enable ? qsTr("Enable the Firewall of All Nodes?") : qsTr("Disable the Firewall of All Nodes?"),
-                enable ? qsTr("The system firewall of %n node(s) will be enabled.", "", page.scope.length)
-                    : qsTr("The system firewall of %n node(s) will be disabled; deny policies are set to allow first.", "", page.scope.length),
-                enable ? qsTr("Enable") : qsTr("Disable"), () => page.setEnabledAll(enable))
+            const nodes = page.scopeNodes()
+            page.confirmAll(nodes, enable ? qsTr("Enable the Firewall of All Nodes?") : qsTr("Disable the Firewall of All Nodes?"),
+                enable ? qsTr("The system firewall of %n node(s) will be enabled:", "", nodes.length)
+                    : qsTr("The system firewall of %n node(s) will be disabled; deny policies are set to allow first:", "", nodes.length),
+                enable ? qsTr("Enable") : qsTr("Disable"), () => page.setEnabledAll(enable, nodes))
             return
         }
         const node = page.node
@@ -1144,6 +1185,9 @@ Kirigami.ScrollablePage {
                 return
             }
             page.busy--
+            if (node === page.node) {
+                page.resync()
+            }
             page.pendingEnabled = null
             if (node !== page.node) {
                 return
@@ -1159,38 +1203,51 @@ Kirigami.ScrollablePage {
         })
     }
 
-    /// "All nodes": firewall.setEnabled on each node.
-    function setEnabledAll(enable) {
+    /// "All nodes": firewall.setEnabled on each of `nodes` (see
+    /// confirmAll()).
+    function setEnabledAll(enable, nodes) {
         const errors = []
-        let pending = page.scope.length
-        if (pending === 0) {
-            return
+        let pending = 0
+        // answers can come at once (errors)
+        let looping = true
+        const finished = () => {
+            if (pending > 0 || looping) {
+                return
+            }
+            page.pendingEnabled = null
+            page.errorUuids = {}
+            page.errorText = errors.join("\n")
+            if (errors.length === 0 && nodes.length > 0) {
+                page.notify(enable ? qsTr("Firewall enabled on all nodes") : qsTr("Firewall disabled on all nodes"))
+            }
         }
         page.pendingEnabled = enable
-        for (const x of page.scope) {
+        for (const addr of nodes) {
+            const gone = page.leftScope(addr)
+            if (gone) {
+                errors.push(gone)
+                continue
+            }
+            pending++
             page.busy++
-            Api.request("firewall.setEnabled", { node: x.addr, enable: enable }, (ok, res) => {
+            Api.request("firewall.setEnabled", { node: addr, enable: enable }, (ok, res) => {
                 page.busy--
                 pending--
                 if (!ok) {
-                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(addr)).arg(String(res)))
                 }
-                if (pending === 0) {
-                    page.pendingEnabled = null
-                    page.errorUuids = {}
-                    page.errorText = errors.join("\n")
-                    if (errors.length === 0) {
-                        page.notify(enable ? qsTr("Firewall enabled on all nodes") : qsTr("Firewall disabled on all nodes"))
-                    }
-                }
+                finished()
                 return true
             }, page)
         }
+        looping = false
+        finished()
     }
 
     /// "All nodes": the policy profile applied to each node's own
     /// configuration (not one configuration sent to all, upstream's bug).
-    function setPolicyAll(dir, policy) {
+    /// `nodes`: see confirmAll().
+    function setPolicyAll(dir, policy, nodes) {
         const inbound = dir === "in"
         const drop = inbound ? page.profileDropInput : page.profileDropOutput
         const wanted = policy === "drop" ? drop : (inbound ? page.profileAcceptInput : page.profileAcceptOutput)
@@ -1219,23 +1276,28 @@ Kirigami.ScrollablePage {
         } else {
             page.pendingOut = policy
         }
-        for (const x of page.scope) {
-            const cfg = page.config(x.addr)
+        for (const addr of nodes) {
+            const gone = page.leftScope(addr)
+            if (gone) {
+                errors.push(gone)
+                continue
+            }
+            const cfg = page.config(addr)
             if (cfg && policy === "accept") {
                 page.deleteProfile(cfg, drop)
             }
             if (!cfg || !page.applyProfile(cfg, wanted)) {
-                errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(qsTr("Policy not applied: the node has no %1 chain (%2, %3).")
+                errors.push(qsTr("%1: %2").arg(page.nodeLabel(addr)).arg(qsTr("Policy not applied: the node has no %1 chain (%2, %3).")
                     .arg(inbound ? qsTr("inbound") : qsTr("outbound")).arg(wanted.Type).arg(wanted.Hook)))
                 continue
             }
             pending++
             page.busy++
-            Api.request("firewall.save", { node: x.addr, firewall: cfg }, (ok, res) => {
+            Api.request("firewall.save", { node: addr, firewall: cfg }, (ok, res) => {
                 page.busy--
                 pending--
                 if (!ok) {
-                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(x.addr)).arg(String(res)))
+                    errors.push(qsTr("%1: %2").arg(page.nodeLabel(addr)).arg(String(res)))
                 }
                 finished()
                 return true
@@ -1282,12 +1344,13 @@ Kirigami.ScrollablePage {
     function requestPolicy(dir, policy) {
         if (page.allNodes) {
             const allow = policy === "accept"
-            page.confirmAll(dir === "in" ? (allow ? qsTr("Allow Inbound Connections on All Nodes?") : qsTr("Deny Inbound Connections on All Nodes?"))
+            const nodes = page.scopeNodes()
+            page.confirmAll(nodes, dir === "in" ? (allow ? qsTr("Allow Inbound Connections on All Nodes?") : qsTr("Deny Inbound Connections on All Nodes?"))
                     : (allow ? qsTr("Allow Outbound Connections on All Nodes?") : qsTr("Deny Outbound Connections on All Nodes?")),
                 dir === "out" && !allow
-                    ? qsTr("The outbound policy of %n node(s) will be deny. Only connections allowed by firewall rules (and established ones) will leave them; if a daemon stops, the outbound traffic of its host stays blocked.", "", page.scope.length)
-                    : qsTr("The policy will change on %n node(s).", "", page.scope.length),
-                allow ? qsTr("Allow") : qsTr("Deny"), () => page.setPolicyAll(dir, policy))
+                    ? qsTr("The outbound policy of %n node(s) will be deny. Only connections allowed by firewall rules (and established ones) will leave them; if a daemon stops, the outbound traffic of its host stays blocked. Nodes:", "", nodes.length)
+                    : qsTr("The policy will change on %n node(s):", "", nodes.length),
+                allow ? qsTr("Allow") : qsTr("Deny"), () => page.setPolicyAll(dir, policy, nodes))
         } else if (dir === "out" && policy === "drop") {
             outboundDialog.open()
         } else {
@@ -1320,10 +1383,6 @@ Kirigami.ScrollablePage {
                     }
                 }
             })
-            // the core has the new configuration already
-            if (life.alive) {
-                nodesModel.refresh()
-            }
         }
         if (page.fw) {
             Api.request("firewall.setEnabled", { node: node, enable: true }, () => change())
@@ -1472,13 +1531,13 @@ Kirigami.ScrollablePage {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 0
-                            Kirigami.Heading {
+                            PlainHeading {
                                 Layout.fillWidth: true
                                 level: 2
                                 text: qsTr("System Firewall")
                                 elide: Text.ElideRight
                             }
-                            QQC2.Label {
+                            PlainLabel {
                                 Layout.fillWidth: true
                                 text: {
                                     if (page.allNodes) {
@@ -1542,7 +1601,7 @@ Kirigami.ScrollablePage {
                         }
                     }
 
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         visible: page.outPolicy === "drop"
                         text: page.allNodes ? qsTr("Outbound connections are denied: if a daemon stops, the outbound network traffic of its host stays blocked.")
@@ -1565,9 +1624,9 @@ Kirigami.ScrollablePage {
             required property string section
             readonly property var chain: page.chainOf(section)
             width: ListView.view.width
-            text: chain ? qsTr("%1: %2").arg(page.hookText(chain.Hook)).arg(chain.Name) : section
+            text: Format.plain(chain ? qsTr("%1: %2").arg(page.hookText(chain.Hook)).arg(chain.Name) : section)
 
-            QQC2.Label {
+            PlainLabel {
                 text: sectionHeader.chain
                     ? qsTr("%1 %2 · %3 · policy %4").arg(sectionHeader.chain.Family).arg(sectionHeader.chain.Table)
                         .arg(sectionHeader.chain.Type).arg(sectionHeader.chain.Policy || qsTr("none"))
@@ -1577,7 +1636,7 @@ Kirigami.ScrollablePage {
             }
             QQC2.ToolButton {
                 icon.name: "list-add"
-                text: qsTr("Add a rule to %1").arg(sectionHeader.chain ? sectionHeader.chain.Name : "")
+                text: Format.plain(qsTr("Add a rule to %1").arg(sectionHeader.chain ? sectionHeader.chain.Name : ""))
                 display: QQC2.AbstractButton.IconOnly
                 enabled: !page.readOnly
                 focusPolicy: Qt.NoFocus
@@ -1664,7 +1723,7 @@ Kirigami.ScrollablePage {
                 onPressAndHold: m => page.openMenu(d.index, d, m.x, m.y)
             }
 
-            QQC2.Label {
+            PlainLabel {
                 id: emptyLabel
                 anchors {
                     left: parent.left
@@ -1719,14 +1778,14 @@ Kirigami.ScrollablePage {
                             source: "dialog-error"
                             implicitWidth: Kirigami.Units.iconSizes.small
                             implicitHeight: Kirigami.Units.iconSizes.small
-                            QQC2.ToolTip.text: page.errorText
+                            QQC2.ToolTip.text: Format.plain(page.errorText)
                             QQC2.ToolTip.visible: errorHover.hovered
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                             HoverHandler {
                                 id: errorHover
                             }
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             text: d.description.length > 0 ? d.description : qsTr("No description")
                             font.weight: Font.DemiBold
@@ -1735,14 +1794,14 @@ Kirigami.ScrollablePage {
                             elide: Text.ElideRight
                         }
                         // disabled rules stay readable: marked, not faded
-                        QQC2.Label {
+                        PlainLabel {
                             visible: !d.ruleEnabled
                             text: qsTr("Disabled")
                             font.italic: true
                             opacity: 0.7
                         }
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         text: d.expressions.length > 0 ? d.expressions : qsTr("Every packet")
                         opacity: 0.7
@@ -1761,7 +1820,7 @@ Kirigami.ScrollablePage {
                     HoverHandler {
                         id: targetHover
                     }
-                    QQC2.ToolTip.text: (d.target + " " + d.targetParameters).trim()
+                    QQC2.ToolTip.text: Format.plain((d.target + " " + d.targetParameters).trim())
                     QQC2.ToolTip.visible: targetHover.hovered && d.targetParameters.length > 0
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
 
@@ -1775,13 +1834,13 @@ Kirigami.ScrollablePage {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 0
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             text: page.targetText(d.target)
                             color: page.targetColor(d.target)
                             elide: Text.ElideRight
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             visible: d.targetParameters.length > 0
                             text: d.targetParameters
@@ -1863,14 +1922,14 @@ Kirigami.ScrollablePage {
                 : page.fw === null ? qsTr("No firewall configuration")
                 : searching ? qsTr("No matching rules")
                 : qsTr("No firewall rules")
-            explanation: down ? Api.serverError : page.nodes.length === 0
+            explanation: Format.plain(down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("The system firewall of nodes can be configured here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
                 : page.allNodes ? (page.scope.length > 0
                     ? qsTr("The firewall switch, the policies and new rules apply to every online node using nftables (%n node(s)). Choose a node to see and edit its rules.", "", page.scope.length)
                     : qsTr("No node is online with an nftables firewall configuration in the current format."))
                 : page.fw === null ? qsTr("This node did not send a system firewall configuration.")
                 : searching ? qsTr("No rule of this node matches “%1”.").arg(page.filterText)
-                : qsTr("Rules added to the system firewall chains appear here.")
+                : qsTr("Rules added to the system firewall chains appear here."))
             helpfulAction: down ? applicationWindow().serverSettingsAction
                 : searching ? clearSearchAction
                 : page.hasConfig && !page.readOnly ? newRuleAction : null
@@ -1903,7 +1962,7 @@ Kirigami.ScrollablePage {
         RowLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.largeSpacing
-            QQC2.Label {
+            PlainLabel {
                 Layout.fillWidth: true
                 text: box.title
                 font.weight: Font.DemiBold
@@ -1929,7 +1988,7 @@ Kirigami.ScrollablePage {
                 Accessible.name: box.title
             }
         }
-        QQC2.Label {
+        PlainLabel {
             Layout.fillWidth: true
             text: box.policy.length === 0 ? box.missing : box.policy === "mixed" ? qsTr("The nodes have different policies.") : box.explanation
             color: box.policy.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
@@ -1981,7 +2040,7 @@ Kirigami.ScrollablePage {
                 model: ["accept", "drop", "reject", "return"]
                 delegate: QQC2.MenuItem {
                     required property string modelData
-                    text: page.targetText(modelData)
+                    text: Format.plain(page.targetText(modelData))
                     checkable: true
                     checked: ruleMenu.row !== null && page.lower(ruleMenu.row.target) === modelData
                     onTriggered: page.setTarget(ruleMenu.row, modelData)
@@ -2004,6 +2063,10 @@ Kirigami.ScrollablePage {
             enabled: page.otherNodes.length > 0
             onTriggered: {
                 applyDialog.row = ruleMenu.row
+                // asked anew: the node chosen last time, if it is still there
+                if (!applyDialog.targetAvailable) {
+                    applyDialog.target = ""
+                }
                 applyDialog.open()
             }
         }
@@ -2027,9 +2090,9 @@ Kirigami.ScrollablePage {
         property var row: null
 
         title: qsTr("Delete Firewall Rule?")
-        subtitle: row && row.description
+        subtitle: Format.plain(row && row.description
             ? qsTr("“%1” will be removed from the system firewall of %2.").arg(row.description).arg(page.nodeLabel(page.node))
-            : qsTr("You are about to delete this rule from the system firewall of %1.").arg(page.nodeLabel(page.node))
+            : qsTr("You are about to delete this rule from the system firewall of %1.").arg(page.nodeLabel(page.node)))
         preferredWidth: Kirigami.Units.gridUnit * 24
         maximumWidth: Kirigami.Units.gridUnit * 24
         dialogType: Kirigami.PromptDialog.Warning
@@ -2054,10 +2117,27 @@ Kirigami.ScrollablePage {
         id: applyDialog
 
         property var row: null
-        readonly property var choices: [{ value: "", text: qsTr("All other nodes") }].concat(page.otherNodes.map(n => ({
-            value: n.addr,
-            text: page.nodeLabel(n.addr)
-        })))
+        /// The node chosen ("": all the other nodes). The combo box cannot
+        /// hold it: every change of the nodes (one connects, another is
+        /// renamed) gives it a new list, and a new list selects its first
+        /// item, "All other nodes". The rule then went to every node
+        /// instead of the one chosen.
+        property string target: ""
+        /// The target can take the rule now (a node chosen may have left).
+        readonly property bool targetAvailable: applyDialog.target === "" ? page.otherNodes.length > 0
+            : page.otherNodes.some(n => n.addr === applyDialog.target)
+        readonly property var choices: {
+            const list = [{ value: "", text: qsTr("All other nodes") }].concat(page.otherNodes.map(n => ({
+                value: n.addr,
+                text: Format.plain(page.nodeLabel(n.addr))
+            })))
+            // The node chosen stays in the list when it leaves, with Apply
+            // disabled: never another target in its place.
+            if (applyDialog.target !== "" && !list.some(c => c.value === applyDialog.target)) {
+                list.push({ value: applyDialog.target, text: Format.plain(page.nodeLabel(applyDialog.target)) })
+            }
+            return list
+        }
 
         title: qsTr("Apply Rule to Other Nodes")
         preferredWidth: Kirigami.Units.gridUnit * 24
@@ -2067,8 +2147,14 @@ Kirigami.ScrollablePage {
             Kirigami.Action {
                 text: qsTr("Apply")
                 icon.name: "dialog-ok-apply"
+                enabled: applyDialog.targetAvailable
                 onTriggered: {
-                    const t = applyTarget.currentValue
+                    const t = applyDialog.target
+                    // what is applied is what the combo box shows
+                    if (!applyDialog.targetAvailable || applyTarget.currentValue !== t) {
+                        applyTarget.showTarget()
+                        return
+                    }
                     page.applyTo(applyDialog.row, t ? [t] : page.otherNodes.map(n => n.addr))
                     applyDialog.close()
                 }
@@ -2077,7 +2163,7 @@ Kirigami.ScrollablePage {
 
         ColumnLayout {
             spacing: Kirigami.Units.largeSpacing
-            QQC2.Label {
+            PlainLabel {
                 Layout.fillWidth: true
                 text: qsTr("The rule is added at the end of the same chain, with the same identifier. Nodes having it already are skipped.")
                 wrapMode: Text.Wrap
@@ -2089,6 +2175,21 @@ Kirigami.ScrollablePage {
                 textRole: "text"
                 valueRole: "value"
                 Accessible.name: qsTr("Nodes")
+                function showTarget() {
+                    currentIndex = indexOfValue(applyDialog.target)
+                }
+                onActivated: applyDialog.target = currentValue
+                // a new list selected its first item: back to the target
+                onModelChanged: showTarget()
+                Component.onCompleted: showTarget()
+            }
+            PlainLabel {
+                visible: !applyDialog.targetAvailable
+                Layout.fillWidth: true
+                text: applyDialog.target === "" ? qsTr("No other node is connected.")
+                    : qsTr("This node is no longer connected: wait for it, or choose another one.")
+                color: Kirigami.Theme.neutralTextColor
+                wrapMode: Text.Wrap
             }
         }
     }
@@ -2118,7 +2219,7 @@ Kirigami.ScrollablePage {
         id: migrateDialog
 
         title: qsTr("Switch to nftables?")
-        subtitle: qsTr("Configuring firewall rules from here needs nftables instead of iptables. Change the default firewall of %1 to nftables? Its other settings are kept, and its system firewall is enabled.").arg(page.nodeLabel(page.node))
+        subtitle: Format.plain(qsTr("Configuring firewall rules from here needs nftables instead of iptables. Change the default firewall of %1 to nftables? Its other settings are kept, and its system firewall is enabled.").arg(page.nodeLabel(page.node)))
         preferredWidth: Kirigami.Units.gridUnit * 24
         maximumWidth: Kirigami.Units.gridUnit * 24
         standardButtons: Kirigami.Dialog.Cancel
@@ -2167,6 +2268,16 @@ Kirigami.ScrollablePage {
             allDialog.cancelled = null
             if (cancelled) {
                 cancelled()
+            }
+        }
+        // "All nodes" is left when a single node remains: the question no
+        // longer stands
+        Connections {
+            target: page
+            function onAllNodesChanged() {
+                if (!page.allNodes && allDialog.opened) {
+                    allDialog.close()
+                }
             }
         }
     }

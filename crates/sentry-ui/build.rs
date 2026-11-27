@@ -23,6 +23,9 @@ const QML_FILES: &[&str] = &[
     "qml/components/RulesConditionRow.qml",
     "qml/components/FirewallStatements.qml",
     "qml/components/FirewallStatementRow.qml",
+    "qml/components/PlainLabel.qml",
+    "qml/components/PlainHeading.qml",
+    "qml/components/PlainSelectableLabel.qml",
     "qml/pages/AboutSentryPage.qml",
 ];
 
@@ -34,6 +37,8 @@ fn main() {
         .fold(QmlModule::new("org.sentry.ui"), |m, f| m.qml_file(f));
     CxxQtBuilder::new_qml_module(module)
         .qt_module("Widgets")
+        // QNetworkAccessManager: the engine's is replaced (cpp/app.cpp)
+        .qt_module("Network")
         .qt_module("Quick")
         .qt_module("QuickControls2")
         .files(["src/bridge/backend.rs", "src/bridge/listmodel.rs"])

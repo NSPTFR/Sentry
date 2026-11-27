@@ -53,6 +53,20 @@ async fn job_result(rx: &mut tokio::sync::broadcast::Receiver<sentry_ui_core::Ui
     }
 }
 
+/// Runs a job of `Core::call` to its end: its result, or its error.
+async fn run_job(core: &Core, method: &str, args: Value) -> Result<Value, String> {
+    let mut rx = core.bus.subscribe();
+    let token = core.call(method, args)?["pending"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{method} is not a job"));
+    let done = job_result(&mut rx, token).await;
+    if done["ok"] == true {
+        Ok(done["result"].clone())
+    } else {
+        Err(done["error"].as_str().unwrap_or_default().to_string())
+    }
+}
+
 fn event(host: &str, action: &str) -> pb::Event {
     pb::Event {
         time: "2026-10-11 10:00:00".into(),
@@ -141,8 +155,11 @@ async fn full_daemon_session() {
         .await
         .unwrap();
     assert_eq!(pong.into_inner().id, 77);
-    let events = core.query("events", &json!({})).unwrap();
-    assert_eq!(events.len(), 3);
+    // (stored behind the reply: a ping never waits for the database)
+    wait_for("events", || {
+        (core.query("events", &json!({})).unwrap().len() == 3).then_some(())
+    })
+    .await;
     let hosts = core.query("hosts", &json!({})).unwrap();
     assert_eq!(hosts[0]["what"], "a.com");
     let status = core.call("status", json!({})).unwrap();
@@ -449,7 +466,11 @@ async fn full_daemon_session() {
         })
         .await
         .unwrap();
-    assert_eq!(core.query("alerts", &json!({})).unwrap()[0]["body"], "eBPF error");
+    let stored = wait_for("the alert", || {
+        core.query("alerts", &json!({})).unwrap().into_iter().next()
+    })
+    .await;
+    assert_eq!(stored["body"], "eBPF error");
     core.stop();
 }
 
@@ -978,6 +999,89 @@ async fn server_retries_a_busy_address() {
     core.stop();
 }
 
+/// The descriptor, in this process, of the socket bound to `addr`.
+fn socket_fd(addr: std::net::SocketAddr) -> Option<i32> {
+    use std::os::fd::FromRawFd;
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .find(|fd| {
+            // SAFETY: the descriptor is only asked for its address (an
+            // error when it is not a socket) and is not closed here.
+            let socket = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(*fd) });
+            socket.local_addr().is_ok_and(|a| a == addr)
+        })
+}
+
+/// A listener that fails for good does not leave the GUI deaf (and saying
+/// it listens): the error is reported and the server starts again. Also
+/// with a daemon connected, which tonic waits for once it stopped
+/// accepting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_restarts_when_its_listener_breaks() {
+    let dir = tempfile::tempdir().unwrap();
+    // a free port
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut settings = Settings::default();
+    settings.server.address = addr.to_string();
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    core.start();
+    wait_for("listening", || core.server_state().listening.then_some(())).await;
+    let listener = socket_fd(addr).expect("the socket of the server");
+    let daemon = |name: &'static str| async move {
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = UiClient::new(channel);
+        let config = pb::ClientConfig {
+            name: name.into(),
+            ..Default::default()
+        };
+        client.subscribe(config).await.unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(pb::NotificationReply::default()).await.unwrap();
+        let stream = client.notifications(ReceiverStream::new(rx)).await.unwrap();
+        (client, tx, stream)
+    };
+    let connected = || {
+        core.nodes
+            .list()
+            .first()
+            .is_some_and(|n| core.nodes.is_connected(&n.addr))
+    };
+    let _first = daemon("first").await;
+    wait_for("notifier", || connected().then_some(())).await;
+    let mut bus = core.bus.subscribe();
+    // The socket no longer listens: accept() fails (EINVAL).
+    // SAFETY: shuts down a socket of this process; no memory is involved.
+    assert_eq!(unsafe { libc::shutdown(listener, libc::SHUT_RD) }, 0);
+    let ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .expect("a server error")
+            .unwrap();
+        if ev.topic == "server-error" {
+            break ev;
+        }
+    };
+    let error = ev.payload["error"].as_str().unwrap();
+    assert!(error.contains("accepting connections failed"), "{error}");
+    assert_eq!(ev.payload["busy"], false);
+    let state = core.server_state();
+    assert!(!state.listening && state.error == error, "{state:?}");
+    // started again, on a new socket
+    wait_secs("listening again", 10, || core.server_state().listening.then_some(())).await;
+    assert!(core.server_state().error.is_empty());
+    let _second = daemon("second").await;
+    assert_eq!(core.nodes.list()[0].name, "second");
+    core.stop();
+}
+
 /// --socket overrides the address without being saved, and only pausing
 /// every node is remembered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1104,9 +1208,25 @@ async fn server_address_validation() {
         core.call("settings.validate", serde_json::to_value(&s).unwrap())
             .unwrap()
     };
-    for ok in ["unix:@osui", "localhost:50051", "127.0.0.1:50051"] {
-        let r = validate(&|s| s.server.address = ok.into());
-        assert_eq!((&r["errors"], &r["warnings"]), (&json!({}), &json!({})), "{ok}");
+    let r = validate(&|s| s.server.address = "unix:@osui".into());
+    assert_eq!((&r["errors"], &r["warnings"]), (&json!({}), &json!({})));
+    // TCP on this computer only: any of its users can connect, unless
+    // daemons show a certificate.
+    for local in ["localhost:50051", "127.0.0.1:50051", "[::1]:50051"] {
+        for auth in ["simple", "tls-simple"] {
+            let r = validate(&|s| {
+                s.server.address = local.into();
+                s.server.auth_type = auth.into();
+            });
+            let w = r["warnings"]["server.authType"].as_str().unwrap_or_default();
+            assert!(w.contains("Any user of this computer"), "{local} {auth}: {r}");
+        }
+        assert_eq!(validate(&|s| s.server.address = local.into())["errors"], json!({}));
+        let r = validate(&|s| {
+            s.server.address = local.into();
+            s.server.auth_type = "tls-mutual".into();
+        });
+        assert!(r["warnings"]["server.authType"].is_null(), "{local}: {r}");
     }
     let long = format!("unix://{}/{}.sock", dir.path().display(), "x".repeat(120));
     let r = validate(&|s| s.server.address = long.clone());
@@ -1175,6 +1295,86 @@ async fn host_names_and_message_limit() {
         let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
             .await
             .unwrap()
+            .unwrap();
+        if ev.topic == "warning" {
+            break ev;
+        }
+    };
+    assert_eq!(ev.payload["title"], "Message too large");
+    wait_for("disconnected", || {
+        (!core.nodes.is_connected("unix:/local")).then_some(())
+    })
+    .await;
+    core.stop();
+}
+
+/// The size limit holds for compressed messages: what counts is what they
+/// inflate to, not their length on the wire. Compressed messages within
+/// the limit pass (sentryd compresses its alerts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_limit_of_compressed_messages() {
+    use tonic::codec::CompressionEncoding;
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("gzip.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    settings.server.max_message_mib = 4;
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
+    let mut bus = core.bus.subscribe();
+    core.start();
+    let mut client = connect(sock)
+        .await
+        .send_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Gzip)
+        .max_encoding_message_size(usize::MAX);
+    let config = |name: &str, size: usize| pb::ClientConfig {
+        name: name.into(),
+        config: " ".repeat(size),
+        ..Default::default()
+    };
+    // 256 MiB of spaces: some 250 KiB on the wire
+    // (without the reply, were it accepted: it holds the configuration)
+    let reply = client.subscribe(config("bomb", 256 << 20)).await;
+    let refused = reply.map(drop).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::OutOfRange, "{refused}");
+    assert!(core.nodes.get("unix:/local").is_none());
+    // within the limit
+    client.subscribe(config("host", 3 << 20)).await.unwrap();
+    let node = core.nodes.get("unix:/local").unwrap();
+    assert_eq!((node.name.as_str(), node.config_raw.len()), ("host", 3 << 20));
+    client
+        .post_alert(pb::Alert {
+            id: 5,
+            action: pb::alert::Action::ShowAlert as i32,
+            data: Some(pb::alert::Data::Text("compressed alert".into())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for("the alert", || {
+        let rows = core.query("alerts", &json!({})).unwrap();
+        rows.first().map(|r| assert_eq!(r["body"], "compressed alert"))
+    })
+    .await;
+
+    // On the notifications stream too: the daemon is told off and dropped.
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(pb::NotificationReply::default()).await.unwrap();
+    let _stream = client.notifications(ReceiverStream::new(rx)).await.unwrap();
+    wait_for("notifier", || core.nodes.is_connected("unix:/local").then_some(())).await;
+    let reply = |id, size: usize| pb::NotificationReply {
+        id,
+        data: "x".repeat(size),
+        ..Default::default()
+    };
+    tx.send(reply(1, 3 << 20)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.nodes.is_connected("unix:/local"));
+    tx.send(reply(2, 5 << 20)).await.unwrap();
+    let ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+            .await
+            .expect("a warning")
             .unwrap();
         if ev.topic == "warning" {
             break ev;
@@ -1315,6 +1515,10 @@ async fn database_queries_run_as_jobs() {
         })
         .await
         .unwrap();
+    wait_for("events", || {
+        (core.query("events", &json!({})).unwrap().len() == 3).then_some(())
+    })
+    .await;
 
     let nodes = core.call("query", json!({"source": "nodes"})).unwrap();
     assert_eq!(nodes.as_array().unwrap().len(), 1, "{nodes}");
@@ -1380,6 +1584,10 @@ async fn alerts_filter_and_export() {
             .await
             .unwrap();
     }
+    wait_for("alerts", || {
+        (core.query("alerts", &json!({})).unwrap().len() == 3).then_some(())
+    })
+    .await;
     let errors = core.query("alerts", &json!({"type": 0, "limit": 1})).unwrap();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0]["body"], "eBPF, not loaded");
@@ -1809,6 +2017,10 @@ async fn rules_search_lookup_and_sort() {
         })
         .await
         .unwrap();
+    wait_for("events", || {
+        (core.query("events", &json!({})).unwrap().len() == 3).then_some(())
+    })
+    .await;
     let rows = core.query("rules", &json!({"sort": "lastHit"})).unwrap();
     assert_eq!(names(&rows), vec!["a-curl", "c-port", "b-host \"quoted\\"]);
     // the time of the newest event (unixnano), not the daemon's clock
@@ -1948,6 +2160,57 @@ async fn rules_import_export_and_duplicates() {
     core.stop();
 }
 
+/// Rule names come from the nodes: an export writes each rule to a file
+/// of its node's folder and nowhere else, and tells which names it could
+/// not use instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_export_stays_in_the_node_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("elsewhere").join("settings.json");
+    std::fs::create_dir(victim.parent().unwrap()).unwrap();
+    std::fs::write(&victim, "precious").unwrap();
+    let rule = |name: &str| simple_rule(name, "dest.port", "443");
+    let long = "x".repeat(300);
+    let bad = [
+        "../../escaped.json",
+        "../escaped",
+        victim.to_str().unwrap(),
+        "sub/rule",
+        "",
+        long.as_str(),
+    ];
+    let good = ["ordinary", "..", "named.json", ".hidden"];
+    let rules = bad.iter().chain(&good).map(|name| rule(name)).collect();
+    let (core, _node, _seen) = rules_daemon(dir.path(), rules).await;
+    let out = dir.path().join("backup").join("rules");
+    std::fs::create_dir_all(&out).unwrap();
+    let r = core.call("rules.export", json!({"dir": out})).unwrap();
+    assert_eq!((&r["exported"], &r["dir"]), (&json!(4), &json!(out)), "{r}");
+    let mut skipped: Vec<&str> = r["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    skipped.sort_unstable();
+    let mut expected = bad.to_vec();
+    expected.sort_unstable();
+    assert_eq!(skipped, expected);
+    // the files of the node's folder, and nothing else anywhere
+    let mut files: Vec<String> = std::fs::read_dir(out.join("unix-local"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort_unstable();
+    assert_eq!(files, ["...json", ".hidden.json", "named.json", "ordinary.json"]);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+    let entries = |p: &std::path::Path| std::fs::read_dir(p).unwrap().count();
+    assert_eq!(entries(&out), 1);
+    assert_eq!(entries(out.parent().unwrap()), 1);
+    assert!(!dir.path().join("escaped.json").exists() && !out.join("escaped.json").exists());
+    core.stop();
+}
+
 /// Temporary rules saved or enabled from the GUI leave the list when the
 /// daemon drops them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2015,13 +2278,12 @@ async fn events_export_delete_names_and_page_state() {
         .any(|o| o["operand"] == "process.command" && o["data"] == "sh -c a  b "));
 
     // summary and CSV export with the events query filters, without limit
-    let s = core.call("events.summary", json!({"node": node})).unwrap();
+    // (jobs, like everything that walks the events table)
+    let s = run_job(&core, "events.summary", json!({"node": node})).await.unwrap();
     assert_eq!(s["count"], 2);
     assert!(s["oldest"].as_i64().unwrap() < s["newest"].as_i64().unwrap());
-    assert_eq!(
-        core.call("events.summary", json!({"text": "uid=0 a.org"})).unwrap()["count"],
-        1
-    );
+    let one = run_job(&core, "events.summary", json!({"text": "uid=0 a.org"})).await;
+    assert_eq!(one.unwrap()["count"], 1);
     assert!(core.call("events.summary", json!({"limit": "x"})).is_err());
     // the oldest event alone (statistics header): no count, in a job
     let mut jobs = core.bus.subscribe();
@@ -2078,12 +2340,24 @@ async fn events_export_delete_names_and_page_state() {
     assert_eq!(users.len(), 1);
     assert_eq!(users[0]["what"], "0");
 
-    // deleting what a filter shows
-    let r = core
-        .call("events.delete", json!({"column": "dst_host", "value": "a.org"}))
-        .unwrap();
-    assert_eq!(r["deleted"], 1);
-    assert_eq!(core.call("events.summary", json!({})).unwrap()["count"], 1);
+    // deleting what a filter shows, then everything: jobs too, and the
+    // views are told once each is done
+    let mut views = core.bus.subscribe();
+    let r = run_job(&core, "events.delete", json!({"column": "dst_host", "value": "a.org"})).await;
+    assert_eq!(r.unwrap(), json!({"deleted": 1}));
+    let left = run_job(&core, "events.summary", json!({})).await.unwrap();
+    assert_eq!(left["count"], 1);
+    assert!(core.call("events.delete", json!({"limit": "x"})).is_err());
+    assert_eq!(run_job(&core, "events.clear", json!({})).await, Ok(Value::Null));
+    assert_eq!(
+        run_job(&core, "events.summary", json!({})).await.unwrap(),
+        json!({"count": 0, "oldest": 0, "newest": 0})
+    );
+    let mut refreshes = 0;
+    while let Ok(ev) = views.try_recv() {
+        refreshes += usize::from(ev.topic == "events");
+    }
+    assert_eq!(refreshes, 2);
 
     // page state, kept beside the settings for the next run
     assert_eq!(core.call("state.get", json!({})).unwrap(), json!({}));
@@ -2101,6 +2375,137 @@ async fn events_export_delete_names_and_page_state() {
         again.call("state.get", json!({})).unwrap(),
         json!({"events": {"limit": 500}})
     );
+}
+
+/// Daemons are answered whatever the database is doing: an export whose
+/// file stalls (a reader that stops, a hung network folder) holds neither
+/// the database nor the two workers of the GUI's runtime, and what the
+/// daemons send meanwhile is stored.
+#[test]
+fn daemons_are_answered_during_a_stalled_export() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (server, daemon) = (runtime(), runtime());
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("osui.sock");
+    let mut settings = Settings::default();
+    settings.server.address = format!("unix://{}", sock.display());
+    let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), server.handle().clone()).unwrap();
+    core.start();
+    let fifo = dir.path().join("events.csv");
+    let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `c_path` is a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let stored = || core.call("status", json!({})).unwrap()["storedEvents"].clone();
+    let numbered = |n: i64| {
+        let mut e = event("a.org", "allow");
+        e.unixnano += n;
+        e.connection.as_mut().unwrap().process_args = vec!["x".repeat(200)];
+        e
+    };
+    daemon.block_on(async {
+        let mut client = connect(sock).await;
+        client.subscribe(pb::ClientConfig::default()).await.unwrap();
+        // far more than a pipe holds
+        let events = (0..2000).map(numbered).collect();
+        let stats = Some(pb::Statistics {
+            events,
+            ..Default::default()
+        });
+        client.ping(pb::PingRequest { id: 1, stats }).await.unwrap();
+        wait_for("events", || (stored() == 2000).then_some(())).await;
+
+        // The export's reader opens the file, then reads nothing until told.
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let reader = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut file = std::fs::File::open(fifo).unwrap();
+                let _ = resumed.recv();
+                std::io::copy(&mut file, &mut std::io::sink()).unwrap()
+            })
+        };
+        let mut bus = core.bus.subscribe();
+        let export = core.call("events.export", json!({"path": fifo})).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // More pings than workers, within the second daemons give a ping.
+        for id in 2..6 {
+            let stats = Some(pb::Statistics {
+                events: vec![numbered(1_000_000 + id)],
+                ..Default::default()
+            });
+            let mut ping = tonic::Request::new(pb::PingRequest { id: id as u64, stats });
+            ping.set_timeout(Duration::from_secs(1));
+            let pong = client.ping(ping).await;
+            assert!(pong.is_ok(), "ping {id} during the export: {:?}", pong.err());
+        }
+        let mut alert = tonic::Request::new(pb::Alert {
+            action: pb::alert::Action::SaveToDb as i32,
+            data: Some(pb::alert::Data::Text("during the export".into())),
+            ..Default::default()
+        });
+        alert.set_timeout(Duration::from_secs(1));
+        client.post_alert(alert).await.unwrap();
+        wait_for("events of the pings", || (stored() == 2004).then_some(())).await;
+        wait_for("the alert", || {
+            core.query("alerts", &json!({})).unwrap().into_iter().next()
+        })
+        .await;
+
+        // The export goes on where it was: the events it started with.
+        resume.send(()).unwrap();
+        let done = job_result(&mut bus, export["pending"].as_u64().unwrap()).await;
+        assert_eq!(done["result"]["rows"], 2000, "{done}");
+        assert!(reader.join().unwrap() > 2000 * 200);
+    });
+    core.stop();
+}
+
+/// The rule answering a prompt never takes the name of a rule of the node,
+/// were it the same rule (disabled, here): sentryd adds the answer under
+/// another name when its name is taken, and the GUI would list, change and
+/// delete another rule than the one in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_answer_gets_a_free_rule_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "allow-always-simple-usr-bin-curl";
+    let mut known = simple_rule(name, "process.path", "/usr/bin/curl");
+    known.enabled = false;
+    let (core, node, _seen) = rules_daemon(dir.path(), vec![known]).await;
+    let mut client = connect(dir.path().join("osui.sock")).await;
+    let ask = tokio::spawn(async move {
+        let conn = pb::Connection {
+            protocol: "tcp".into(),
+            process_path: "/usr/bin/curl".into(),
+            dst_ip: "1.1.1.1".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        client.ask_rule(conn).await.unwrap().into_inner()
+    });
+    let id = wait_for("prompt", || {
+        core.call("prompt.current", json!({}))
+            .ok()
+            .and_then(|p| p["id"].as_u64())
+    })
+    .await;
+    let answer = json!({"id": id, "action": "allow", "duration": "always", "target": "process_path"});
+    core.call("prompt.answer", answer).unwrap();
+    let rule = ask.await.unwrap();
+    assert_eq!(rule.name, format!("{name}-0"));
+    assert!(rule.enabled);
+    let rules = core.nodes.get(&node).unwrap().rules;
+    assert_eq!(
+        rules.iter().map(|(n, r)| (n.as_str(), r.enabled)).collect::<Vec<_>>(),
+        [(name, false), (rule.name.as_str(), true)]
+    );
+    core.stop();
 }
 
 /// The daemons' own counters (every connection, not only the stored
@@ -2163,6 +2568,15 @@ async fn node_changes_apply_once_accepted() {
     settings.ui.persist_interception = true;
     let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
     core.start();
+    // an enabled firewall that drops what comes in
+    let mut fw: Value = serde_json::from_str(include_str!("../../../data/system-fw.json")).unwrap();
+    for g in fw["SystemRules"].as_array_mut().unwrap() {
+        for c in g["Chains"].as_array_mut().into_iter().flatten() {
+            if c["Name"] == "filter_input" {
+                c["Policy"] = json!("drop");
+            }
+        }
+    }
     let mut client = connect(sock).await;
     client
         .subscribe(pb::ClientConfig {
@@ -2170,6 +2584,7 @@ async fn node_changes_apply_once_accepted() {
             config: r#"{"Server":{"Address":"unix:///tmp/osui.sock"},"LogLevel":2,"DefaultAction":"allow"}"#.into(),
             log_level: 2,
             is_firewall_running: true,
+            system_firewall: Some(sentry_ui_core::firewall::from_json(&fw).unwrap()),
             ..Default::default()
         })
         .await
@@ -2183,14 +2598,17 @@ async fn node_changes_apply_once_accepted() {
         .unwrap()
         .into_inner();
     wait_for("notifier", || core.nodes.is_connected(node).then_some(())).await;
-    // the daemon refuses everything until told otherwise
+    // the daemon refuses everything until told otherwise, then only to
+    // turn its firewall off
     let refuse = Arc::new(AtomicBool::new(true));
+    let refuse_fw_off = Arc::new(AtomicBool::new(true));
     let received = Arc::new(std::sync::Mutex::new(Vec::<pb::Notification>::new()));
     let daemon = {
-        let (refuse, received) = (refuse.clone(), received.clone());
+        let (refuse, refuse_fw_off, received) = (refuse.clone(), refuse_fw_off.clone(), received.clone());
         tokio::spawn(async move {
             while let Some(Ok(n)) = stream.next().await {
-                let no = refuse.load(Ordering::SeqCst);
+                let fw_off = n.sys_firewall.as_ref().is_some_and(|f| !f.enabled);
+                let no = refuse.load(Ordering::SeqCst) || (fw_off && refuse_fw_off.load(Ordering::SeqCst));
                 let reply = pb::NotificationReply {
                     id: n.id,
                     code: i32::from(no),
@@ -2218,9 +2636,39 @@ async fn node_changes_apply_once_accepted() {
         (&json!("allow"), &json!(2), &json!(true))
     );
     assert_eq!(settings()["ui"]["interceptionEnabled"], true);
+    let firewall = || core.call("firewall.get", json!({"node": node})).unwrap();
+    let shown = firewall();
+    assert_eq!(shown["Enabled"], true);
+    assert!(shown.to_string().contains("\"drop\""));
+    let mut edited = shown.clone();
+    edited["Version"] = json!(7);
+    let t = run("firewall.setEnabled", json!({"node": node, "enable": false}));
+    assert_eq!(job_result(&mut events, t).await["ok"], false);
+    let t = run("firewall.save", json!({"node": node, "firewall": edited}));
+    assert_eq!(job_result(&mut events, t).await["ok"], false);
+    assert_eq!(firewall(), shown);
+    assert_eq!(get()["firewallEnabled"], true);
+
+    // Turning the firewall off takes two steps: the daemon accepts the
+    // first (accept policies) and refuses the second. The node shows what
+    // its daemon has: still enabled, no longer dropping.
+    refuse.store(false, Ordering::SeqCst);
+    let t = run("firewall.setEnabled", json!({"node": node, "enable": false}));
+    let res = job_result(&mut events, t).await;
+    assert_eq!((&res["ok"], &res["error"]), (&json!(false), &json!("refused")));
+    let halfway = firewall();
+    assert_eq!(halfway["Enabled"], true);
+    assert!(!halfway.to_string().contains("\"drop\""));
 
     // accepted
-    refuse.store(false, Ordering::SeqCst);
+    refuse_fw_off.store(false, Ordering::SeqCst);
+    let t = run("firewall.setEnabled", json!({"node": node, "enable": false}));
+    assert_eq!(job_result(&mut events, t).await["ok"], true);
+    assert_eq!(firewall()["Enabled"], false);
+    assert_eq!(get()["firewallEnabled"], false);
+    let t = run("firewall.save", json!({"node": node, "firewall": edited}));
+    assert_eq!(job_result(&mut events, t).await["ok"], true);
+    assert_eq!(firewall(), edited);
     let t = run("node.setConfig", json!({"node": node, "config": config}));
     assert_eq!(job_result(&mut events, t).await["ok"], true);
     let t = run("node.interception", json!({"node": node, "enable": false}));

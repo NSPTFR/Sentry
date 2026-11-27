@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// How long to wait for a daemon to acknowledge a notification.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,6 +24,28 @@ const TASK_STOP_WAIT: Duration = Duration::from_secs(3);
 const SERVER_GRACE: Duration = Duration::from_millis(300);
 /// How often a server that could not listen tries again.
 const SERVER_RETRY: Duration = Duration::from_secs(5);
+/// How many messages of the daemons wait at most to be stored (see
+/// [`Stored`]). Beyond, the database has not kept up for minutes: they are
+/// dropped rather than kept in memory without end.
+const STORE_QUEUE: usize = 256;
+
+/// What the daemons send to be stored, and what to publish once it is.
+///
+/// One task stores them, in the order they came, on a blocking thread: the
+/// workers that answer the daemons never wait for the database, whatever
+/// keeps it busy (a purge, an export, a slow disk). A ping answered after
+/// a second makes the daemon take the GUI for gone.
+enum Stored {
+    /// The new events of a ping.
+    Events { node: String, events: Vec<pb::Event> },
+    /// An alert, its text, and the payload of its "alerts" event.
+    Alert {
+        node: String,
+        alert: Box<pb::Alert>,
+        body: String,
+        notice: Value,
+    },
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ServerState {
@@ -48,6 +70,8 @@ pub struct Core {
     server_stop: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     tokens: AtomicU64,
     seen_events: Mutex<std::collections::HashMap<String, std::collections::HashSet<i64>>>,
+    /// To the task that stores what the daemons send.
+    store: mpsc::Sender<Stored>,
     version_warned: std::sync::atomic::AtomicBool,
     /// Address given on the command line: used instead of the settings'
     /// one, and never saved.
@@ -99,6 +123,23 @@ fn create_export(path: &std::path::Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("unable to write {}: {e}", path.display()))
 }
 
+/// The file `rules.export` writes rule `name` to, in the folder of its
+/// node: `name.json`, like upstream (the name as is when it holds ".json").
+/// None when that is not the name of a file of that folder: rule names
+/// come from the nodes, and one like `../x` or `/home/me/.bashrc` must not
+/// choose where the GUI writes.
+fn rule_file_name(name: &str) -> Option<String> {
+    let file = if name.contains(".json") {
+        name.to_string()
+    } else {
+        format!("{name}.json")
+    };
+    // (with its ".json", it is never "." or "..")
+    let plain = !name.is_empty() && !file.contains(['/', '\0']);
+    // NAME_MAX: a longer name could not be created anyway
+    (plain && file.len() <= 255).then_some(file)
+}
+
 /// `alerts.export`: writes the alerts (every stored one without `ids`) to
 /// `path` as CSV, mode 0600 when the file is created.
 fn export_alerts(db: &Db, path: &std::path::Path, ids: Option<&[i64]>) -> Result<Value, String> {
@@ -133,7 +174,8 @@ impl Core {
         let nodes = Nodes::new(bus.clone());
         let asn = crate::asn::Lookup::new(crate::asn::default_dirs(settings_path.parent()));
         let ui_state = crate::uistate::UiState::new(&settings_path);
-        Ok(Arc::new_cyclic(|me| Core {
+        let (store, mut stored) = mpsc::channel(STORE_QUEUE);
+        let core = Arc::new_cyclic(|me| Core {
             me: me.clone(),
             prompts: Prompts::new(settings.clone(), bus.clone(), nodes.clone()),
             nodes,
@@ -146,12 +188,60 @@ impl Core {
             server_stop: Mutex::new(None),
             tokens: AtomicU64::new(1),
             seen_events: Mutex::new(Default::default()),
+            store,
             version_warned: Default::default(),
             address_override: RwLock::new(None),
             db_state: RwLock::new(db_state),
             asn,
             ui_state,
-        }))
+        });
+        // Ends with the core (its sender), which it does not keep alive.
+        let me = Arc::downgrade(&core);
+        core.rt.spawn(async move {
+            while let Some(what) = stored.recv().await {
+                let Some(core) = me.upgrade() else { break };
+                // (a panic in there loses that write, not the task)
+                let _ = tokio::task::spawn_blocking(move || core.store_now(what)).await;
+            }
+        });
+        Ok(core)
+    }
+
+    /// Queues `what` to be stored; never waits.
+    fn store(&self, what: Stored) {
+        if let Err(e) = self.store.try_send(what) {
+            match e.into_inner() {
+                Stored::Events { node, events } => {
+                    eprintln!(
+                        "the database is too slow: {} events of {node} are not stored",
+                        events.len()
+                    )
+                }
+                Stored::Alert { node, .. } => eprintln!("the database is too slow: an alert of {node} is not stored"),
+            }
+        }
+    }
+
+    /// Stores `what` in the database in use now (it changes with the
+    /// settings) and tells the views. On a blocking thread.
+    fn store_now(&self, what: Stored) {
+        match what {
+            Stored::Events { node, events } => match self.db().insert_events(&node, &events) {
+                Ok(n) => self.bus.publish(bus::TOPIC_EVENTS, json!({"node": node, "count": n})),
+                Err(e) => eprintln!("error storing events: {e}"),
+            },
+            Stored::Alert {
+                node,
+                alert,
+                body,
+                notice,
+            } => {
+                if let Err(e) = self.db().insert_alert(&node, &alert, &body) {
+                    eprintln!("error storing alert: {e}");
+                }
+                self.bus.publish(bus::TOPIC_ALERTS, notice);
+            }
+        }
     }
 
     /// Listens on `addr` instead of the configured address (e.g. from
@@ -200,6 +290,7 @@ impl Core {
         self.rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             let mut purge_at: u32 = 0;
+            let mut purge: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 tick.tick().await;
                 let Some(core) = me.upgrade() else { break };
@@ -209,10 +300,15 @@ impl Core {
                 };
                 core.nodes.expire(timeout.max(2));
                 purge_at += 1;
-                if purge_at.is_multiple_of(30) {
-                    if let Err(e) = core.db().purge(max_days, max_rows) {
-                        eprintln!("database purge error: {e}");
-                    }
+                // On a blocking thread (deleting many rows takes a while,
+                // and this worker answers daemons too), one at a time.
+                if purge_at.is_multiple_of(30) && purge.as_ref().is_none_or(|p| p.is_finished()) {
+                    let db = core.db();
+                    purge = Some(tokio::task::spawn_blocking(move || {
+                        if let Err(e) = db.purge(max_days, max_rows) {
+                            eprintln!("database purge error: {e}");
+                        }
+                    }));
                 }
             }
         });
@@ -254,7 +350,12 @@ impl Core {
                         return;
                     }
                 };
-                let Err(e) = res else { return };
+                // Nobody asked it to stop: whatever the server ended with,
+                // nothing listens any more. Reported and started again,
+                // like a server that could not start.
+                let e = res
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("the server stopped by itself"));
                 let msg = format!("unable to listen on {addr}: {e}");
                 let busy = e.chain().any(|c| {
                     c.downcast_ref::<std::io::Error>()
@@ -319,10 +420,10 @@ impl Core {
         if fresh.is_empty() {
             return;
         }
-        match self.db().insert_events(addr, &fresh) {
-            Ok(n) => self.bus.publish(bus::TOPIC_EVENTS, json!({"node": addr, "count": n})),
-            Err(e) => eprintln!("error storing events: {e}"),
-        }
+        self.store(Stored::Events {
+            node: addr.to_string(),
+            events: fresh,
+        });
     }
 
     /// Warns once when a daemon's major.minor differs from ours.
@@ -417,22 +518,22 @@ impl Core {
         if a.action == pb::alert::Action::None as i32 {
             return;
         }
-        if let Err(e) = self.db().insert_alert(addr, &a, &body) {
-            eprintln!("error storing alert: {e}");
-        }
         let title = match pb::alert::Type::try_from(a.r#type) {
             Ok(pb::alert::Type::Error) => "Error",
             Ok(pb::alert::Type::Warning) => "Warning",
             _ => "Info",
         };
-        self.bus.publish(
-            bus::TOPIC_ALERTS,
-            json!({
-                "node": addr, "type": a.r#type, "priority": a.priority, "what": a.what, "action": a.action,
-                "title": title, "body": body,
-                "show": a.action == pb::alert::Action::ShowAlert as i32,
-            }),
-        );
+        let notice = json!({
+            "node": addr, "type": a.r#type, "priority": a.priority, "what": a.what, "action": a.action,
+            "title": title, "body": body,
+            "show": a.action == pb::alert::Action::ShowAlert as i32,
+        });
+        self.store(Stored::Alert {
+            node: addr.to_string(),
+            alert: Box::new(a),
+            body,
+            notice,
+        });
     }
 
     // ---- queries for list views -------------------------------------------
@@ -640,13 +741,9 @@ impl Core {
         json!({"pending": token})
     }
 
-    /// Sends a notification to each node and collects their replies.
-    fn notify_nodes(&self, nodes: Vec<String>, ntf: pb::Notification) -> Value {
-        self.notify_nodes_with(nodes, ntf, |_| {})
-    }
-
-    /// [`Core::notify_nodes`], running `on_ok` for each node that accepted
-    /// the notification (e.g. to update what the core knows of it).
+    /// Sends a notification to each node and collects their replies,
+    /// running `on_ok` for each node that accepted it: what the core knows
+    /// of a node only changes once its daemon did.
     fn notify_nodes_with<F>(&self, nodes: Vec<String>, ntf: pb::Notification, on_ok: F) -> Value
     where
         F: Fn(&str) + Send + 'static,
@@ -1013,22 +1110,26 @@ impl Core {
                     steps.last().cloned().unwrap_or_else(|| fw.clone())
                 };
                 last.enabled = enable;
-                steps.push(last.clone());
-                self.nodes.update(&addr, |n| n.firewall = Some(last));
-                self.bus.publish(bus::TOPIC_FIREWALL, json!({"node": addr}));
-                self.bus.publish(bus::TOPIC_NODES, Value::Null);
+                steps.push(last);
+                // The node's firewall is the last configuration its daemon
+                // accepted: a refused (or unanswered) step leaves what the
+                // daemon has, also when an earlier step went through.
                 let n = self.nodes.clone();
+                let bus = self.bus.clone();
                 Ok(self.spawn_job(async move {
                     for fw in steps {
                         let ntf = pb::Notification {
                             r#type: pb::Action::ReloadFwRules as i32,
-                            sys_firewall: Some(fw),
+                            sys_firewall: Some(fw.clone()),
                             ..Default::default()
                         };
                         let r = n.request(&addr, ntf, REPLY_TIMEOUT).await.map_err(err)?;
                         if r.code == pb::NotificationReplyCode::Error as i32 {
                             return Err(r.data);
                         }
+                        n.update(&addr, |node| node.firewall = Some(fw));
+                        bus.publish(bus::TOPIC_FIREWALL, json!({"node": addr}));
+                        bus.publish(bus::TOPIC_NODES, Value::Null);
                     }
                     Ok(Value::Null)
                 }))
@@ -1036,19 +1137,19 @@ impl Core {
             "firewall.save" => {
                 let nodes = self.target_nodes(&args)?;
                 let fw = firewall::from_json(args.get("firewall").ok_or("missing argument \"firewall\"")?)?;
-                for a in &nodes {
-                    let fw = fw.clone();
-                    self.nodes.update(a, |n| n.firewall = Some(fw));
-                }
-                self.bus.publish(bus::TOPIC_FIREWALL, Value::Null);
-                Ok(self.notify_nodes(
-                    nodes,
-                    pb::Notification {
-                        r#type: pb::Action::ReloadFwRules as i32,
-                        sys_firewall: Some(fw),
-                        ..Default::default()
-                    },
-                ))
+                let ntf = pb::Notification {
+                    r#type: pb::Action::ReloadFwRules as i32,
+                    sys_firewall: Some(fw.clone()),
+                    ..Default::default()
+                };
+                // Recorded for the nodes whose daemon accepted it, like
+                // node.setConfig: a refused configuration is not the node's.
+                let n = self.nodes.clone();
+                let bus = self.bus.clone();
+                Ok(self.notify_nodes_with(nodes, ntf, move |addr| {
+                    n.update(addr, |node| node.firewall = Some(fw.clone()));
+                    bus.publish(bus::TOPIC_FIREWALL, json!({"node": addr}));
+                }))
             }
             "firewall.get" => {
                 let n = self.nodes.get(arg_str(&args, "node")?).ok_or("unknown node")?;
@@ -1201,7 +1302,9 @@ impl Core {
                     .collect::<String>()))
             }
             "rules.export" => {
-                // {dir, node?, names?}: one subdirectory per node, like upstream.
+                // {dir, node?, names?}: one subdirectory per node, like
+                // upstream. Returns {exported, dir, skipped}: `skipped` are
+                // the rules whose name cannot be a file name.
                 let dir = std::path::PathBuf::from(arg_str(&args, "dir")?);
                 let names: Option<Vec<String>> = args.get("names").and_then(|v| serde_json::from_value(v.clone()).ok());
                 let nodes = match args.get("node").and_then(Value::as_str) {
@@ -1215,6 +1318,7 @@ impl Core {
                         .collect(),
                 };
                 let mut count = 0;
+                let mut skipped = Vec::new();
                 for addr in nodes {
                     let Some(node) = self.nodes.get(&addr) else { continue };
                     let sub = dir.join(rulebuilder::slugify(&addr));
@@ -1226,16 +1330,15 @@ impl Core {
                         if names.as_ref().is_some_and(|ns| !ns.contains(&r.name)) {
                             continue;
                         }
-                        let file = if r.name.contains(".json") {
-                            r.name.clone()
-                        } else {
-                            format!("{}.json", r.name)
+                        let Some(file) = rule_file_name(&r.name) else {
+                            skipped.push(r.name.clone());
+                            continue;
                         };
                         std::fs::write(sub.join(file), rulebuilder::rule_to_export_json(r)).map_err(err)?;
                         count += 1;
                     }
                 }
-                Ok(json!({"exported": count, "dir": dir}))
+                Ok(json!({"exported": count, "dir": dir, "skipped": skipped}))
             }
             "rules.import" => {
                 // {dir, node? | all}: the rule files (*.json) of `dir`.
@@ -1309,18 +1412,31 @@ impl Core {
                         .map_err(err)?
                 }))
             }
-            "events.clear" => self
-                .db()
-                .clear("connections")
-                .map(|_| {
-                    self.bus.publish(bus::TOPIC_EVENTS, Value::Null);
-                    Value::Null
-                })
-                .map_err(err),
+            "events.clear" => {
+                // async, like every statement that walks the events table:
+                // on the caller's (GUI) thread it would freeze the window.
+                let db = self.db();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || {
+                        db.clear("connections").map_err(err)?;
+                        bus.publish(bus::TOPIC_EVENTS, Value::Null);
+                        Ok(Value::Null)
+                    })
+                    .await
+                    .map_err(err)?
+                }))
+            }
             "events.summary" => {
-                // {events query params}: {count, oldest, newest} of the matching events
+                // {events query params}: async; {count, oldest, newest} of
+                // the matching events
                 let f: Filter = serde_json::from_value(args).map_err(err)?;
-                self.db().summary(&f).map_err(err)
+                let db = self.db();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || db.summary(&f).map_err(err))
+                        .await
+                        .map_err(err)?
+                }))
             }
             "events.oldest" => {
                 // {node?}: async; unixnano of the oldest stored event. Read on
@@ -1335,11 +1451,20 @@ impl Core {
                 }))
             }
             "events.delete" => {
-                // {events query params}: deletes the matching events
+                // {events query params}: async; deletes the matching events
+                // (on a blocking thread: there may be many).
                 let f: Filter = serde_json::from_value(args).map_err(err)?;
-                let n = self.db().delete_events(&f).map_err(err)?;
-                self.bus.publish(bus::TOPIC_EVENTS, Value::Null);
-                Ok(json!({"deleted": n}))
+                let db = self.db();
+                let bus = self.bus.clone();
+                Ok(self.spawn_job(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let deleted = db.delete_events(&f).map_err(err)?;
+                        bus.publish(bus::TOPIC_EVENTS, Value::Null);
+                        Ok(json!({"deleted": deleted}))
+                    })
+                    .await
+                    .map_err(err)?
+                }))
             }
             "events.export" => {
                 // {path, source?, query params}: every matching row (no
@@ -1627,9 +1752,18 @@ fn validate_settings(s: &Settings) -> Value {
             error("server.authType", format!("unknown authentication type \"{other}\""));
         }
     }
-    // Other computers can connect: only Mutual TLS authenticates them.
-    if listen.as_ref().is_ok_and(|l| !crate::server::is_loopback(l)) && !mutual {
-        let text = if s.server.auth_type == "tls-simple" {
+    // Whoever reaches a TCP address can connect: only Mutual TLS
+    // authenticates daemons. That is other computers, and on a loopback
+    // address every user of this one (a unix socket only accepts root and
+    // this user), whose daemon would be taken for the local one.
+    let tcp = matches!(
+        listen,
+        Ok(crate::server::Listen::Tcp(_) | crate::server::Listen::Host(_))
+    );
+    if tcp && !mutual {
+        let text = if listen.as_ref().is_ok_and(crate::server::is_loopback) {
+            "Any user of this computer can connect as its daemon on this address. Use a unix socket, or Mutual TLS to authenticate daemons."
+        } else if s.server.auth_type == "tls-simple" {
             "Any computer that can reach this address can connect as a daemon. Use Mutual TLS to authenticate daemons."
         } else {
             "Any computer that can reach this address can connect as a daemon, unencrypted. Use Mutual TLS to authenticate daemons."

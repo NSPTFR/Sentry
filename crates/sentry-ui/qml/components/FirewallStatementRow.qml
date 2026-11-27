@@ -2,11 +2,13 @@ import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import org.sentry.ui
 
 // One statement of a system firewall rule, in FirewallRuleDialog: what it
 // matches (type), its option (protocol, family, key...), operator and value.
 // The encoding is FirewallStatements'. A statement the editor cannot
-// represent (`raw`) is shown read-only and kept as it is.
+// represent (`raw`) is shown read-only and kept as it is; one it can
+// represent is kept as it is too until it is edited (`original`).
 ColumnLayout {
     id: row
 
@@ -19,6 +21,13 @@ ColumnLayout {
     property string initOp: "=="
     property string initValue: ""
     property var raw: null
+    /// The statement as it was loaded, when the editor can represent it
+    /// (null for a new one). It is what is saved while the row shows what
+    /// it was loaded as: encoding is not neutral (a log prefix loses its
+    /// spaces, an unknown log level becomes "warn", states and interfaces
+    /// change places...), and a rule saved for another change, its
+    /// description for instance, must keep its statements.
+    property var original: null
     /// The type cannot change (e.g. "allow a service").
     property bool fixedType: false
     property bool removable: true
@@ -38,9 +47,21 @@ ColumnLayout {
     property bool touched: false
 
     readonly property var spec: row.catalogue.specOf(row.type)
-    readonly property var result: row.raw
-        ? { statement: row.raw, nft: row.catalogue.describe(row.raw) }
-        : row.catalogue.encode(row.type, row.opts, row.op, valueField.text)
+    /// Nothing differs from what `original` was loaded as (also after an
+    /// edit taken back).
+    readonly property bool asLoaded: row.original !== null && row.type === row.initType && row.opts === row.initOpts
+        && row.op === row.initOp && valueField.text === row.initValue
+    readonly property var result: {
+        if (row.raw) {
+            return { statement: row.raw, nft: row.catalogue.describe(row.raw) }
+        }
+        const encoded = row.catalogue.encode(row.type, row.opts, row.op, valueField.text)
+        if (row.asLoaded) {
+            // no error either: the node has this statement
+            return { statement: row.original, nft: row.catalogue.describe(row.original), service: encoded.service || "" }
+        }
+        return encoded
+    }
     /// The encoded Statement, or null when invalid.
     readonly property var statement: result.statement || null
     readonly property string error: result.error || ""
@@ -133,7 +154,7 @@ ColumnLayout {
             Accessible.name: qsTr("Statement")
         }
 
-        QQC2.Label {
+        PlainLabel {
             visible: row.fixedType
             text: row.spec ? qsTr("%1:").arg(row.spec.label) : ""
         }
@@ -207,7 +228,7 @@ ColumnLayout {
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
         }
 
-        QQC2.Label {
+        PlainLabel {
             visible: row.spec !== null && row.spec.novalue === true
             Layout.fillWidth: true
             Layout.preferredWidth: Kirigami.Units.gridUnit * 8
@@ -255,7 +276,7 @@ ColumnLayout {
             implicitWidth: Kirigami.Units.iconSizes.small
             implicitHeight: Kirigami.Units.iconSizes.small
         }
-        QQC2.Label {
+        PlainLabel {
             Layout.fillWidth: true
             Layout.preferredWidth: Kirigami.Units.gridUnit * 10
             text: qsTr("%1 (kept as it is: this editor cannot change it)").arg(row.nft)
@@ -273,7 +294,7 @@ ColumnLayout {
         }
     }
 
-    QQC2.Label {
+    PlainLabel {
         Layout.fillWidth: true
         Layout.preferredWidth: Kirigami.Units.gridUnit * 10
         Layout.leftMargin: row.raw === null && typeBox.visible ? typeBox.width + Kirigami.Units.smallSpacing : 0
@@ -284,7 +305,7 @@ ColumnLayout {
         font: Kirigami.Theme.smallFont
     }
 
-    QQC2.Label {
+    PlainLabel {
         Layout.fillWidth: true
         Layout.preferredWidth: Kirigami.Units.gridUnit * 10
         Layout.leftMargin: typeBox.visible ? typeBox.width + Kirigami.Units.smallSpacing : 0
@@ -301,7 +322,7 @@ ColumnLayout {
             model: row.menuSuggestions
             delegate: QQC2.MenuItem {
                 required property var modelData
-                text: modelData.text
+                text: Format.plain(modelData.text)
                 checkable: row.multi
                 checked: row.multi && valueField.text.replace(/\s+/g, "").split(",").includes(modelData.value)
                 onTriggered: row.pick(modelData)

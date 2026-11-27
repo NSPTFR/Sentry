@@ -79,7 +79,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `rules.delete` | `{node, name}` | async; DELETE_RULE |
 | `rules.duplicate` | `{node, names: [] \| name}` | async; `{names, name, errors}` (`name`: the first copy; `errors`: one line per rule that could not be copied: unknown, invalid or refused by the daemon); saves copies named `<base>-duplicated-N`, unique among the node's rules and the copies being sent (also by earlier calls still running). An error only when no copy was made |
 | `rules.exportText` | `{node, names: []}` | text for the clipboard (upstream JSON) |
-| `rules.export` | `{dir, node?, names?}` | `{exported}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700) |
+| `rules.export` | `{dir, node?, names?}` | `{exported, dir, skipped}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700). `skipped` lists the rules that are not exported because their name cannot be a file name (it holds a `/`, or is too long): a node does not choose where the GUI writes |
 | `rules.import` | `{dir, node? \| all}` | async; `{nodes, rules}`. The `*.json` files of `dir`, or of its only subfolder with some (the Export All layout; several: an error naming them). One CHANGE_RULE per node; when the daemon refuses some, each rule is sent again alone: the error names the refused ones, and only the accepted ones are listed |
 | `rules.fromEvent` | `{event: events row, ...answer}` | `{rule, summary, answer, targets, ipTargets}`: the rule answering that connection's prompt would create (see Prompt); missing choices take the prompt defaults. The row's `process_args` is used as stored (the arguments joined by spaces, as the daemons match `process.command`) |
 | `users.name` | `{uid}` | the user name on this host, or `null` |
@@ -88,16 +88,17 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `fs.isDir` | `{path}` | whether `path` is a directory on this host |
 | `now` | | the current time, in seconds since the Unix epoch (UTC) |
 | `firewall.get` | `{node}` | the node's system firewall as JSON (system-fw.json keys) or `null` |
-| `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration |
-| `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling) |
+| `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration. It becomes the node's (and a `firewall` event `{node}` is published) once its daemon accepted it: a refused configuration changes nothing |
+| `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling). Recorded step by step, as the daemon accepts each |
 | `firewall.services` | | `[{name, port, proto, text}]`: the services of this host's `/etc/services` (or `/usr/etc/services`), read once, as upstream's rule editor offers them (`text` like `ssh/22 (tcp)`), plus `wireguard/51820 (udp)`; `[]` when neither file can be read |
 | `firewall.interfaces` | `{node}` | the names of this host's network interfaces when the node's daemon runs here (a unix socket, or one of this host's addresses), else `[]` (suggestions for `iifname`/`oifname`) |
 | `task.start` | `{node, name, data}` | `{task}`; results arrive as `task` events |
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
-| `events.clear` / `alerts.clear` | | |
-| `events.summary` | `events` query params | `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events); counts them, so it is for one-off actions |
+| `events.clear` | | async (the table may be large); deletes every event |
+| `alerts.clear` | | |
+| `events.summary` | `events` query params | async; `{count, oldest, newest}` of the matching events (`unixnano`s, 0 without events); counts them, so it is for one-off actions |
 | `events.oldest` | `{node?}` | async; `unixnano` of the oldest stored event (of `node`), 0 without events (read on a blocking thread: with a node it can scan the table) |
-| `events.delete` | `events` query params | `{deleted}`; deletes the matching events (all of them, not only a page) |
+| `events.delete` | `events` query params | async; `{deleted}`; deletes the matching events (all of them, not only a page) |
 | `events.export` | `{path, source?, ...query params}` | async; `{rows, path}`. Writes every matching row of `source` (`events`, the default, or an aggregate) as CSV, without `limit`: a header, then the rows (times are local, `YYYY-MM-DD HH:MM:SS`). `addresses` add a `network` column, `users` of local nodes a `user` column. A new file is created 0600. Text that a spreadsheet would run as a formula (starting with `=`, `+`, `@`, a tab or CR, or with a `-` that is not a number and is followed by a non-letter or used with `(` or `|`) is prefixed with `'`. |
 | `state.get` | | what the pages remember: an object, `{}` at first |
 | `state.set` | `{key, value}` | remembers `value` under `key` (`null` forgets it), in `<settings name>.state.json` beside the settings file |
@@ -313,7 +314,8 @@ unix and abstract sockets (peer credentials). A path that exists and is not
 a socket is never deleted. TLS (`authType` `tls-simple` / `tls-mutual`)
 applies to every address, unix sockets included, as upstream (sentryd then
 expects a certificate valid for `localhost`). `maxMessageMiB` (4, 8, 16 or
-32; default 16) is the largest message accepted from daemons; HTTP/2
+32; default 16) is the largest message accepted from daemons, compressed
+(gzip) messages being measured once inflated; HTTP/2
 keepalive pings idle daemons every 5 s and drops them after 20 s without an
 answer. The events database file is created 0600, in directories created
 0700.
@@ -338,10 +340,24 @@ a size limit: daemons can send many (kernel events, task errors).
   token the server sends, so the window can come to the front on Wayland.
   An automatic answer sets the tray's attention state even when
   notifications are off.
-- **Single instance:** a second launch writes `show [TOKEN]` to
+- **Single instance:** the instance is the process holding a lock
+  (`flock`) on `sentry-ui.instance.lock`, beside the socket
   `$XDG_RUNTIME_DIR/sentry-ui.instance` (without XDG_RUNTIME_DIR, in
-  `/tmp/sentry-ui-UID`, which must be a private directory of ours), passing
-  on its `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`, and exits.
+  `/tmp/sentry-ui-UID`, which must be a private directory of ours). The
+  lock goes with the process, so a socket left by a crash is nobody's, and
+  two starts a moment apart cannot both run. A second launch writes
+  `show [TOKEN]` to the socket, passing on its `XDG_ACTIVATION_TOKEN` /
+  `DESKTOP_STARTUP_ID`, and exits; when the instance holds the lock but
+  does not take the request within 3 s, it exits with status 1 rather than
+  run beside it.
+- **Text from daemons and processes** (paths, command lines, hosts, rule
+  and node names, errors) is shown as it is, never as markup: labels are
+  `PlainLabel` / `PlainHeading` / `PlainSelectableLabel`, controls without
+  a text format take `Format.plain(text)`, and notifications go through
+  `Main.notify()`. The few labels that render markup on purpose state their
+  format and escape their values. Behind that, the QML engine has no
+  network access (`cpp/app.cpp`): a remote image or font is never fetched.
+  `src/qml_sources.rs` checks these rules on every QML file in `cargo test`.
 - **Autostart:** `~/.config/autostart/io.github.nsptfr.sentry-ui.desktop`
   starts `sentry-ui` (or the quoted path of this executable when PATH finds
   another one) without `--background`: "Start hidden in the tray" decides.

@@ -3,6 +3,8 @@
 
 mod bridge;
 mod integration;
+#[cfg(test)]
+mod qml_sources;
 
 use clap::Parser;
 use sentry_ui_core::{settings, Core, Settings};
@@ -18,6 +20,7 @@ pub struct Args {
     pub socket: Option<String>,
     /// Settings file (default: ~/.config/sentry-ui/settings.json).
     #[arg(long)]
+    #[serde(serialize_with = "lossy_path")]
     pub settings: Option<std::path::PathBuf>,
     /// Start hidden in the system tray, and stay hidden even when there
     /// is no tray.
@@ -29,6 +32,15 @@ pub struct Args {
     /// With --selftest: save a PNG of every step into this directory.
     #[arg(long, hide = true)]
     pub screenshots: Option<String>,
+}
+
+/// A path for QML (`app.info`), which only shows it: what is not UTF-8 in
+/// it is replaced. serde refuses such a path, and the method would panic.
+fn lossy_path<S: serde::Serializer>(path: &Option<std::path::PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(p) => s.serialize_some(&p.to_string_lossy()),
+        None => s.serialize_none(),
+    }
 }
 
 pub static ARGS: OnceLock<Args> = OnceLock::new();
@@ -154,12 +166,37 @@ extern "C" {
     fn sentry_ui_exec(argc: i32, argv: *mut *mut std::os::raw::c_char, qml_url: *const std::os::raw::c_char) -> i32;
 }
 
+/// The command line as C strings, for Qt: the arguments byte for byte.
+/// `std::env::args()` panics on one that is not UTF-8 (a path can be any
+/// bytes, and clap takes such a `--settings`), which here would be after the
+/// server started.
+fn c_args(args: impl IntoIterator<Item = OsString>) -> Vec<CString> {
+    use std::os::unix::ffi::OsStringExt;
+    args.into_iter()
+        // (an argument has no NUL byte: it came as a C string)
+        .map(|a| CString::new(a.into_vec()).unwrap_or_default())
+        .collect()
+}
+
 fn main() {
     let args = Args::parse_from(without_qt_options(std::env::args_os()));
-    if !args.selftest && integration::activate_running_instance() {
-        eprintln!("sentry-ui is already running: showing its window");
-        return;
-    }
+    // Before anything starts: two instances must never both listen for
+    // daemons. --selftest runs beside an instance.
+    let instance = if args.selftest {
+        None
+    } else {
+        match integration::claim_instance() {
+            integration::Instance::Ours(claim) => Some(claim),
+            integration::Instance::Shown => {
+                eprintln!("sentry-ui is already running: showing its window");
+                return;
+            }
+            integration::Instance::Busy => {
+                eprintln!("sentry-ui is already running but does not answer: not starting another one");
+                std::process::exit(1);
+            }
+        }
+    };
     let path = args.settings.clone().unwrap_or_else(settings::default_path);
     let mut warnings = Vec::new();
     let s = load_settings(&path, &mut warnings);
@@ -181,14 +218,14 @@ fn main() {
     core.start();
     bridge::set_core(core.clone());
     integration::handle_signals(core.clone());
-    if !args.selftest {
+    if let Some(claim) = instance {
         integration::start(core.clone());
-        integration::listen_for_instances(core.clone());
+        integration::listen_for_instances(core.clone(), claim);
     }
     let _ = ARGS.set(args);
 
     // Qt keeps pointers to argv for the lifetime of the application.
-    let argv: Vec<CString> = std::env::args().map(|a| CString::new(a).unwrap_or_default()).collect();
+    let argv = c_args(std::env::args_os());
     let mut ptrs: Vec<*mut std::os::raw::c_char> = argv.iter().map(|a| a.as_ptr() as *mut _).collect();
     ptrs.push(std::ptr::null_mut());
     let url = CString::new("qrc:/qt/qml/org/sentry/ui/qml/Main.qml").unwrap();
@@ -202,6 +239,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_keep_their_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = vec![
+            OsString::from("sentry-ui"),
+            OsString::from("--settings"),
+            // Latin-1 "é": not UTF-8
+            OsString::from_vec(b"/tmp/caf\xe9/settings.json".to_vec()),
+        ];
+        let c = c_args(args.clone());
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].as_bytes(), b"sentry-ui");
+        assert_eq!(c[2].as_bytes(), b"/tmp/caf\xe9/settings.json");
+
+        // parsed, and given to QML (app.info) without a panic
+        let parsed = Args::parse_from(args);
+        assert_eq!(
+            parsed.settings.as_deref().map(|p| p.as_os_str().as_encoded_bytes()),
+            Some(&b"/tmp/caf\xe9/settings.json"[..])
+        );
+        let shown = serde_json::json!({ "args": parsed });
+        assert_eq!(shown["args"]["settings"], "/tmp/caf\u{fffd}/settings.json");
+        assert_eq!(shown["args"]["background"], false);
+        let none = serde_json::json!({ "args": Args::parse_from(["sentry-ui"]) });
+        assert!(none["args"]["settings"].is_null());
+    }
 
     #[test]
     fn window_state_file() {

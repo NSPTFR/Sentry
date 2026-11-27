@@ -47,12 +47,12 @@ Kirigami.ScrollablePage {
     title: qsTr("Nodes")
 
     /// Label of a value in the node cards.
-    component Key: QQC2.Label {
+    component Key: PlainLabel {
         color: Kirigami.Theme.disabledTextColor
         Layout.alignment: Qt.AlignRight | Qt.AlignTop
     }
 
-    component Value: QQC2.Label {
+    component Value: PlainLabel {
         elide: Text.ElideRight
         Layout.fillWidth: true
         Layout.preferredWidth: Kirigami.Units.gridUnit * 8
@@ -73,7 +73,7 @@ Kirigami.ScrollablePage {
             value: parent.total > 0 ? (parent.total - parent.free) / parent.total : 0
             Layout.fillWidth: true
         }
-        QQC2.Label {
+        PlainLabel {
             text: !parent.loaded ? qsTr("Waiting for the node…")
                 : parent.total > 0
                     ? qsTr("%1 used of %2 (%3%)").arg(Format.bytes(parent.total - parent.free))
@@ -159,7 +159,7 @@ Kirigami.ScrollablePage {
             delete done[addr]
             page.interceptionRequests = done
             if (ok) {
-                applicationWindow().showPassiveNotification(enable
+                applicationWindow().notify(enable
                     ? qsTr("%1: interception resumed").arg(page.nodeTitle(addr))
                     : qsTr("%1: interception paused, connections are no longer filtered").arg(page.nodeTitle(addr)))
             }
@@ -325,7 +325,7 @@ Kirigami.ScrollablePage {
             if (page.monitored[addr]) {
                 page.setMonitored(addr, false)
             }
-            applicationWindow().showPassiveNotification(qsTr("%1 removed from the list").arg(page.nodeTitle(addr)))
+            applicationWindow().notify(qsTr("%1 removed from the list").arg(page.nodeTitle(addr)))
         }
     }
 
@@ -384,14 +384,14 @@ Kirigami.ScrollablePage {
     FolderDialog {
         id: importDialog
         property string node
-        title: qsTr("Import Rules to %1").arg(page.nodeTitle(node))
+        title: Format.plain(qsTr("Import Rules to %1").arg(page.nodeTitle(node)))
         onAccepted: {
             const dir = page.localPath(selectedFolder)
             const addr = importDialog.node
             const life = page._life
             Api.request("rules.import", { dir: dir, node: addr }, (ok, res) => {
                 if (ok && life.alive) {
-                    applicationWindow().showPassiveNotification(
+                    applicationWindow().notify(
                         qsTr("%n rule(s) imported to %1", "", res.rules).arg(page.nodeTitle(addr)))
                 }
             })
@@ -401,7 +401,7 @@ Kirigami.ScrollablePage {
     Kirigami.PromptDialog {
         id: forgetDialog
         property string node
-        title: qsTr("Remove %1?").arg(page.nodeTitle(node))
+        title: Format.plain(qsTr("Remove %1?").arg(page.nodeTitle(node)))
         subtitle: qsTr("This node is offline. It is removed from the list until it connects again; its events are kept.")
         standardButtons: Kirigami.Dialog.Cancel
         customFooterActions: [
@@ -419,12 +419,13 @@ Kirigami.ScrollablePage {
     FolderDialog {
         id: exportDialog
         property string node
-        title: qsTr("Export the Rules of %1").arg(page.nodeTitle(node))
+        title: Format.plain(qsTr("Export the Rules of %1").arg(page.nodeTitle(node)))
         onAccepted: {
             const dir = page.localPath(selectedFolder)
             const r = Api.call("rules.export", { dir: dir, node: exportDialog.node })
             if (r) {
-                applicationWindow().showPassiveNotification(qsTr("%n rule(s) exported to %1", "", r.exported).arg(dir))
+                const skipped = r.skipped || []
+                applicationWindow().notify(Format.rulesExported(r.exported, skipped, dir), skipped.length > 0 ? "long" : undefined)
             }
         }
     }
@@ -447,9 +448,9 @@ Kirigami.ScrollablePage {
             visible: cards.count === 0
             icon.name: Api.listening ? "network-disconnect" : "dialog-error"
             text: Api.listening ? qsTr("No node connected") : qsTr("Not listening for daemons")
-            explanation: Api.listening
+            explanation: Format.plain(Api.listening
                 ? qsTr("Sentry and OpenSnitch daemons connect to this application at %1. Start the daemon and make sure the Server.Address of its configuration (usually /etc/opensnitchd/default-config.json) is this address.").arg(Api.status.address || "")
-                : (Api.status.error || qsTr("The server address can be changed in the settings."))
+                : (Api.status.error || qsTr("The server address can be changed in the settings.")))
             helpfulAction: Kirigami.Action {
                 text: qsTr("Server Settings")
                 icon.name: "configure"
@@ -573,13 +574,13 @@ Kirigami.ScrollablePage {
                     ColumnLayout {
                         spacing: 0
                         Layout.fillWidth: true
-                        Kirigami.Heading {
+                        PlainHeading {
                             level: 2
                             text: card.node.name || card.addr
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: card.addr.startsWith("unix")
                                 ? qsTr("%1 · this computer").arg(card.addr)
                                 : card.addr
@@ -598,7 +599,7 @@ Kirigami.ScrollablePage {
                                     : card.intercepting ? Kirigami.Theme.positiveTextColor
                                     : Kirigami.Theme.neutralTextColor
                             }
-                            QQC2.Label {
+                            PlainLabel {
                                 text: !card.online
                                     ? (card.node.lastSeen ? qsTr("Offline, last seen %1").arg(page.dateText(card.node.lastSeen)) : qsTr("Offline"))
                                     : card.intercepting ? qsTr("Online, filtering connections")
@@ -644,7 +645,7 @@ Kirigami.ScrollablePage {
                         spacing: Kirigami.Units.smallSpacing
                         Layout.fillWidth: true
                         Layout.preferredWidth: Kirigami.Units.gridUnit * 8
-                        QQC2.Label {
+                        PlainLabel {
                             text: card.node.daemonVersion
                                 ? (card.versionMismatch
                                     ? qsTr("%1 (GUI %2)").arg(card.node.daemonVersion).arg(page.guiVersion)
@@ -717,13 +718,13 @@ Kirigami.ScrollablePage {
                                 anchors.fill: parent
                                 anchors.margins: Kirigami.Units.largeSpacing
                                 spacing: 0
-                                Kirigami.Heading {
+                                PlainHeading {
                                     level: 3
                                     text: page.count(modelData.value)
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     text: modelData.label
                                     color: Kirigami.Theme.disabledTextColor
                                     font: Kirigami.Theme.smallFont
@@ -746,7 +747,7 @@ Kirigami.ScrollablePage {
                         Layout.fillWidth: true
                     }
 
-                    QQC2.Label {
+                    PlainLabel {
                         visible: !card.online
                         text: qsTr("Paused while the node is offline.")
                         color: Kirigami.Theme.disabledTextColor
@@ -757,7 +758,7 @@ Kirigami.ScrollablePage {
                     Kirigami.InlineMessage {
                         visible: card.online && card.mon !== null && card.mon.error.length > 0
                         type: Kirigami.MessageType.Warning
-                        text: card.mon ? qsTr("Unable to read the system information: %1").arg(card.mon.error) : ""
+                        text: Format.plain(card.mon ? qsTr("Unable to read the system information: %1").arg(card.mon.error) : "")
                         Layout.fillWidth: true
                     }
 
@@ -769,7 +770,7 @@ Kirigami.ScrollablePage {
                         columnSpacing: Kirigami.Units.largeSpacing
                         Layout.fillWidth: true
 
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("Memory:")
                             color: Kirigami.Theme.disabledTextColor
                             Layout.alignment: Qt.AlignRight | Qt.AlignTop
@@ -779,12 +780,12 @@ Kirigami.ScrollablePage {
                             total: card.mon ? card.mon.totalRam || 0 : 0
                             free: card.mon ? card.mon.freeRam || 0 : 0
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("Load average:")
                             color: Kirigami.Theme.disabledTextColor
                             Layout.alignment: Qt.AlignRight | Qt.AlignTop
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: parent.loaded
                                 ? card.mon.loads.map(l => l.toLocaleString(Qt.locale(), "f", 2)).join("   ")
                                 : "–"
@@ -795,7 +796,7 @@ Kirigami.ScrollablePage {
                             QQC2.ToolTip.text: qsTr("Average number of runnable processes over 1, 5 and 15 minutes")
                             HoverHandler { id: loadHover }
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("Swap:")
                             color: Kirigami.Theme.disabledTextColor
                             Layout.alignment: Qt.AlignRight | Qt.AlignTop
@@ -805,23 +806,23 @@ Kirigami.ScrollablePage {
                             total: card.mon ? card.mon.totalSwap || 0 : 0
                             free: card.mon ? card.mon.freeSwap || 0 : 0
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("System uptime:")
                             color: Kirigami.Theme.disabledTextColor
                             Layout.alignment: Qt.AlignRight | Qt.AlignTop
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: parent.loaded ? Format.duration(card.mon.uptime) : "–"
                             Layout.fillWidth: true
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 8
                             Layout.alignment: Qt.AlignTop
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: qsTr("Processes:")
                             color: Kirigami.Theme.disabledTextColor
                             Layout.alignment: Qt.AlignRight | Qt.AlignTop
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: parent.loaded ? page.count(card.mon.procs) : "–"
                             Layout.fillWidth: true
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 8

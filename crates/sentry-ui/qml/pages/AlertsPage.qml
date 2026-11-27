@@ -89,7 +89,7 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
             }
 
-            QQC2.Label {
+            PlainLabel {
                 text: page.selectionCount > 1
                     ? qsTr("%1 of %n alert(s) selected", "", view.count).arg(page.selectionCount)
                     : alertsModel.count >= page.limit
@@ -495,7 +495,7 @@ Kirigami.ScrollablePage {
         clipboard.selectAll()
         clipboard.copy()
         clipboard.text = ""
-        applicationWindow().showPassiveNotification(qsTr("%n alert(s) copied to the clipboard", "", rows.length))
+        applicationWindow().notify(qsTr("%n alert(s) copied to the clipboard", "", rows.length))
     }
 
     /// Every alert of the list, in list order.
@@ -524,7 +524,7 @@ Kirigami.ScrollablePage {
     function exportTo(path, ids) {
         Api.request("alerts.export", { path: path, ids: ids }, (ok, result) => {
             if (ok) {
-                applicationWindow().showPassiveNotification(
+                applicationWindow().notify(
                     qsTr("%n alert(s) exported to %1", "", result.exported).arg(path), "long")
             }
         }, page)
@@ -540,14 +540,14 @@ Kirigami.ScrollablePage {
 
     function deleteRows(rows) {
         if (Api.call("alerts.delete", { ids: rows.map(r => r.id) }) !== undefined) {
-            applicationWindow().showPassiveNotification(qsTr("%n alert(s) deleted", "", rows.length))
+            applicationWindow().notify(qsTr("%n alert(s) deleted", "", rows.length))
         }
     }
 
     function deleteAll() {
         if (Api.call("alerts.clear") !== undefined) {
             page.setSelection([])
-            applicationWindow().showPassiveNotification(qsTr("All alerts deleted"))
+            applicationWindow().notify(qsTr("All alerts deleted"))
         }
     }
 
@@ -653,7 +653,7 @@ Kirigami.ScrollablePage {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
 
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             Layout.maximumWidth: Math.ceil(implicitWidth)
                             text: d.headline
@@ -670,7 +670,7 @@ Kirigami.ScrollablePage {
                             Layout.fillWidth: true
                         }
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         visible: d.more.length > 0
                         text: d.more
@@ -681,12 +681,12 @@ Kirigami.ScrollablePage {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
 
-                        QQC2.Label {
+                        PlainLabel {
                             text: page.typeOf(d.type).text
                             color: page.typeColor(d.type)
                             font: Kirigami.Theme.smallFont
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             text: "· " + (page.showNodes
                                 ? qsTr("%1 · %2").arg(page.whatOf(d.what).text).arg(page.nodeLabel(d.node))
@@ -699,7 +699,7 @@ Kirigami.ScrollablePage {
                     }
                 }
 
-                QQC2.Label {
+                PlainLabel {
                     Layout.alignment: Qt.AlignTop
                     text: page.shortTime(d.time)
                     opacity: d.selected ? 0.9 : 0.7
@@ -744,14 +744,14 @@ Kirigami.ScrollablePage {
             visible: list.count === 0 && !alertsModel.loading
             icon.name: page.filtered ? "edit-find" : "data-information"
             text: page.filtered ? qsTr("No matching alerts") : qsTr("No alerts")
-            explanation: page.searchText.length > 0
+            explanation: Format.plain(page.searchText.length > 0
                 ? qsTr("No alert mentions “%1”.").arg(page.searchText)
                 : page.filtered ? qsTr("No alert of this type.")
-                    : qsTr("Daemons report problems here, for example a firewall that cannot be configured or a monitoring module that failed to load.")
+                    : qsTr("Daemons report problems here, for example a firewall that cannot be configured or a monitoring module that failed to load."))
         }
     }
 
-    component Badge: QQC2.Label {
+    component Badge: PlainLabel {
         font: Kirigami.Theme.smallFont
         leftPadding: Kirigami.Units.smallSpacing
         rightPadding: Kirigami.Units.smallSpacing
@@ -842,7 +842,7 @@ Kirigami.ScrollablePage {
                     implicitWidth: Kirigami.Units.iconSizes.medium
                     implicitHeight: Kirigami.Units.iconSizes.medium
                 }
-                Kirigami.Heading {
+                PlainHeading {
                     Layout.fillWidth: true
                     level: 3
                     text: page.typeOf(details.type).text
@@ -853,21 +853,21 @@ Kirigami.ScrollablePage {
             Kirigami.FormLayout {
                 Layout.fillWidth: true
 
-                QQC2.Label {
+                PlainLabel {
                     Kirigami.FormData.label: qsTr("Time:")
                     text: details.row.time || ""
                 }
-                QQC2.Label {
+                PlainLabel {
                     Kirigami.FormData.label: qsTr("Node:")
                     text: page.nodeLabel(details.row.node || "")
                     elide: Text.ElideRight
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 20
                 }
-                QQC2.Label {
+                PlainLabel {
                     Kirigami.FormData.label: qsTr("Source:")
                     text: page.whatOf(Number(details.row.what) || 0).text
                 }
-                QQC2.Label {
+                PlainLabel {
                     Kirigami.FormData.label: qsTr("Priority:")
                     text: page.priorityText[Number(details.row.priority) || 0] || ""
                     color: Number(details.row.priority) === 2 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
@@ -878,7 +878,7 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
             }
 
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Layout.fillWidth: true
                 text: details.body.length > 0 ? details.body : qsTr("(no message)")
                 wrapMode: Text.Wrap

@@ -362,7 +362,7 @@ pub struct Target {
 }
 
 pub const APPIMAGE_PREFIX: &str = "/tmp/.mount_";
-pub const SNAP_PREFIX: &str = "/snap";
+pub const SNAP_PREFIX: &str = "/snap/";
 
 /// The fixed targets selectable as default in the settings, in upstream
 /// order (`global/default_target` indexes).
@@ -397,8 +397,13 @@ fn dirname(p: &str) -> &str {
     }
 }
 
-fn escape_dots(s: &str) -> String {
-    s.replace('.', "\\.")
+/// `s` as a regexp matching exactly it. Hosts, addresses and paths come
+/// from the daemons and the processes: a `|` or a `(` left as is would
+/// make the rule match something else (even everything). A dash needs no
+/// escape outside a class and is kept, so that ordinary host names give
+/// the regexps upstream writes (only their dots escaped).
+fn escape_regexp(s: &str) -> String {
+    regex::escape(s).replace("\\-", "-")
 }
 
 /// `*.example.com` suffixes offered for a host (never the bare TLD, none
@@ -483,7 +488,7 @@ fn host_targets(c: &pb::Connection) -> Vec<Target> {
                 format!("to *.{d}"),
                 "regexp",
                 "dest.host",
-                format!("^(|.*\\.){}$", escape_dots(&d)),
+                format!("^(|.*\\.){}$", escape_regexp(&d)),
             ));
         }
     }
@@ -499,7 +504,7 @@ fn ip_prefix_targets(c: &pb::Connection) -> Vec<Target> {
                 format!("to {p}.*"),
                 "regexp",
                 "dest.ip",
-                format!("^{}\\..*", escape_dots(&p)),
+                format!("^{}\\..*", escape_regexp(&p)),
             )
         })
         .collect()
@@ -527,6 +532,55 @@ fn user_label(c: &pb::Connection) -> String {
     } else {
         format!("from user {} ({name})", c.user_id)
     }
+}
+
+/// The target of an application whose path changes from one run (AppImage:
+/// the mount point) or one update (Snap: the revision) to the next: a
+/// regexp matching the application under every such path. None when the
+/// regexp would not match the path of this very connection (not such an
+/// application after all, e.g. `/snapshots/...`): the rule would never
+/// apply, and the prompt would come back on every connection.
+fn packaged_target(c: &pb::Connection) -> Option<Target> {
+    let path = &c.process_path;
+    let t = if path.starts_with(APPIMAGE_PREFIX) {
+        // The mount point is /tmp/.mount_<6 first characters of the file
+        // name><random>: cut the directory before escaping it, never in
+        // the middle of an escape.
+        let stem: String = dirname(path).chars().take(APPIMAGE_PREFIX.len() + 6).collect();
+        target(
+            "appimage_path",
+            format!("from {stem}*/{}", basename(path)),
+            "regexp",
+            "process.path",
+            format!(
+                "^{}[0-9A-Za-z]+\\/.*{}$",
+                escape_regexp(&stem),
+                escape_regexp(basename(path))
+            ),
+        )
+    } else if path.starts_with(SNAP_PREFIX) {
+        // /snap/<name>/<revision>/<file>; snaps installed from a file have
+        // revisions x1, x2...
+        let parts: Vec<&str> = path.split('/').collect();
+        let (name, revision, file) = (parts.get(2)?, parts.get(3)?, parts.get(4..)?);
+        let revisions = if revision.starts_with('x') { "x[0-9]+" } else { "[0-9]+" };
+        target(
+            "snap_path",
+            format!("from /snap/{name}/*/{}", file.join("/")),
+            "regexp",
+            "process.path",
+            format!(
+                "^\\/snap\\/{}\\/{revisions}\\/{}$",
+                escape_regexp(name),
+                file.iter().map(|p| escape_regexp(p)).collect::<Vec<_>>().join("\\/")
+            ),
+        )
+    } else {
+        return None;
+    };
+    regex::Regex::new(&t.data)
+        .is_ok_and(|re| re.is_match(path))
+        .then_some(t)
 }
 
 /// The main targets offered for this connection, in upstream order.
@@ -574,38 +628,7 @@ pub fn targets(c: &pb::Connection) -> Vec<Target> {
             c.process_id.to_string(),
         ));
     }
-    if path.starts_with(APPIMAGE_PREFIX) {
-        let dir = dirname(&path);
-        let shown: String = dir.chars().take(18).collect();
-        let esc: String = escape_dots(dir).chars().take(19).collect();
-        v.push(target(
-            "appimage_path",
-            format!("from {shown}*/{}", basename(&path)),
-            "regexp",
-            "process.path",
-            format!("^{esc}[0-9A-Za-z]+\\/.*{}$", regex::escape(basename(&path))),
-        ));
-    } else if path.starts_with(SNAP_PREFIX) {
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() > 4 {
-            v.push(target(
-                "snap_path",
-                format!("from /snap/{}/*/{}", parts[2], parts[4..].join("/")),
-                "regexp",
-                "process.path",
-                format!(
-                    "^\\/{}\\/{}\\/[0-9]+\\/{}$",
-                    parts[1],
-                    regex::escape(parts[2]),
-                    parts[4..]
-                        .iter()
-                        .map(|p| regex::escape(p))
-                        .collect::<Vec<_>>()
-                        .join("\\/")
-                ),
-            ));
-        }
-    }
+    v.extend(packaged_target(c));
     v.extend(network_targets(c));
     v.extend(host_targets(c));
     v.extend(ip_prefix_targets(c));
@@ -634,11 +657,8 @@ pub fn ip_targets(c: &pb::Connection) -> Vec<Target> {
 /// would match every path-less connection): the port instead.
 pub fn default_target(saved: &str, c: &pb::Connection) -> String {
     let path = &c.process_path;
-    if path.starts_with(APPIMAGE_PREFIX) {
-        return "appimage_path".into();
-    }
-    if path.starts_with(SNAP_PREFIX) && path.split('/').count() > 4 {
-        return "snap_path".into();
+    if let Some(t) = packaged_target(c) {
+        return t.key;
     }
     let args = c.process_args.join(" ");
     let key = match saved {
@@ -757,9 +777,34 @@ pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
     n
 }
 
-/// Builds the rule answering a prompt. `existing` are the node's rules,
-/// used to keep names unique.
+/// Builds the rule an answer gives, to be saved with CHANGE_RULE (which
+/// replaces a rule by name). `existing` are the node's rules: the same rule
+/// already known under the base name keeps that name (saving it replaces
+/// it), any other gets a name of its own.
 pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeMap<String, pb::Rule>) -> pb::Rule {
+    build_named(c, a, existing, true)
+}
+
+/// Builds the rule answering a prompt (the reply to AskRule). Unlike
+/// [`build`], it never takes the name of a rule of the node: the daemons
+/// add the rule of an answer, and sentryd renames one whose name is taken
+/// (`name-2`), also by a disabled rule or one that is the same. The GUI
+/// would then list (and change, or delete) another rule than the one in
+/// force.
+pub fn build_answer(
+    c: &pb::Connection,
+    a: &Answer,
+    existing: &std::collections::BTreeMap<String, pb::Rule>,
+) -> pb::Rule {
+    build_named(c, a, existing, false)
+}
+
+fn build_named(
+    c: &pb::Connection,
+    a: &Answer,
+    existing: &std::collections::BTreeMap<String, pb::Rule>,
+    replace_same: bool,
+) -> pb::Rule {
     let a = &normalize(a, c);
     let action = if ACTIONS.contains(&a.action.as_str()) {
         a.action.clone()
@@ -848,25 +893,26 @@ pub fn build(c: &pb::Connection, a: &Answer, existing: &std::collections::BTreeM
         operator: Some(operator),
     };
     // Same rule already known under the base name: keep it (replaces it).
-    let same = existing.get(&base).is_some_and(|r| {
-        r.action == rule.action
-            && r.duration == rule.duration
-            && r.operator.as_ref().map(|o| {
-                (
-                    &o.r#type,
-                    &o.operand,
-                    if o.r#type == "list" { o.list.clone() } else { Vec::new() },
-                    if o.r#type == "list" { "" } else { o.data.as_str() },
-                )
-            }) == rule.operator.as_ref().map(|o| {
-                (
-                    &o.r#type,
-                    &o.operand,
-                    if o.r#type == "list" { o.list.clone() } else { Vec::new() },
-                    if o.r#type == "list" { "" } else { o.data.as_str() },
-                )
-            })
-    });
+    let same = replace_same
+        && existing.get(&base).is_some_and(|r| {
+            r.action == rule.action
+                && r.duration == rule.duration
+                && r.operator.as_ref().map(|o| {
+                    (
+                        &o.r#type,
+                        &o.operand,
+                        if o.r#type == "list" { o.list.clone() } else { Vec::new() },
+                        if o.r#type == "list" { "" } else { o.data.as_str() },
+                    )
+                }) == rule.operator.as_ref().map(|o| {
+                    (
+                        &o.r#type,
+                        &o.operand,
+                        if o.r#type == "list" { o.list.clone() } else { Vec::new() },
+                        if o.r#type == "list" { "" } else { o.data.as_str() },
+                    )
+                })
+        });
     if !same {
         rule.name = unique_name(&name, existing);
     }
@@ -1138,6 +1184,103 @@ mod tests {
             .is_match("/snap/firefox/9999/usr/lib/firefox/firefox"));
     }
 
+    /// As the daemons compile the regexp of a rule (not case-sensitive).
+    fn daemon_regexp(data: &str) -> regex::Regex {
+        regex::Regex::new(&format!("(?i){data}")).unwrap()
+    }
+
+    /// The regexp of an AppImage or Snap target matches the program of the
+    /// connection itself; a path it cannot match gets no such target.
+    #[test]
+    fn packaged_targets_match_their_own_path() {
+        let mut c = conn();
+        let mut packaged = |path: &str| {
+            c.process_path = path.into();
+            let key = default_target("process_path", &c);
+            let offered = targets(&c)
+                .into_iter()
+                .find(|t| matches!(t.key.as_str(), "appimage_path" | "snap_path"));
+            assert_eq!(offered.is_some(), key != "process_path", "{path}: default {key}");
+            offered.map(|t| {
+                assert_eq!(t.key, key, "{path}");
+                assert!(daemon_regexp(&t.data).is_match(path), "{path}: {}", t.data);
+                daemon_regexp(&t.data)
+            })
+        };
+        // a dot among the 6 characters kept of the file name (the escaped
+        // text was cut after its backslash) or next to them
+        let re = packaged("/tmp/.mount_krita.AbCdEf/usr/bin/krita").unwrap();
+        assert!(re.is_match("/tmp/.mount_krita.Zz99Yy/usr/bin/krita"));
+        assert!(!re.is_match("/tmp/.mount_kritaXAbCdEf/usr/bin/krita"));
+        let re = packaged("/tmp/.mount_a.b.c.XyZ123/usr/bin/a(1)").unwrap();
+        assert!(re.is_match("/tmp/.mount_a.b.c.Q0/opt/a(1)"));
+        assert!(!re.is_match("/tmp/.mount_a.b.c.Q0/opt/a1"));
+        let re = packaged("/tmp/.mount_FirefoXy12/usr/lib/firefox").unwrap();
+        assert!(re.is_match("/tmp/.mount_FirefoAb34/usr/lib/firefox"));
+        // nothing after the kept characters: not a mount point
+        assert!(packaged("/tmp/.mount_ab/firefox").is_none());
+
+        let re = packaged("/snap/firefox/4567/usr/lib/firefox/firefox").unwrap();
+        assert!(re.is_match("/snap/firefox/9999/usr/lib/firefox/firefox"));
+        assert!(!re.is_match("/snap/firefoxy/9999/usr/lib/firefox/firefox"));
+        // a snap installed from a file
+        let re = packaged("/snap/my.app/x1/bin/app").unwrap();
+        assert!(re.is_match("/snap/my.app/x2/bin/app") && !re.is_match("/snap/myXapp/x2/bin/app"));
+        // not snaps: another folder, no revision, no file
+        for path in [
+            "/snapshots/2026/11/bin/tool",
+            "/snappy/core/1/bin/tool",
+            "/snap/bin/firefox",
+            "/snap/core/current/bin/tool",
+            "/snap/firefox/4567",
+        ] {
+            assert!(packaged(path).is_none(), "{path}");
+        }
+    }
+
+    /// Hosts and addresses are escaped whole in the regexps built from
+    /// them: a daemon (or a DNS answer) does not write the rule.
+    #[test]
+    fn regexp_targets_are_escaped() {
+        let mut c = conn();
+        c.dst_host = "x.|.evil.example".into();
+        let hosts: Vec<Target> = targets(&c)
+            .into_iter()
+            .filter(|t| t.key.starts_with("regex_host:"))
+            .collect();
+        assert_eq!(hosts.len(), 2);
+        for t in &hosts {
+            let re = daemon_regexp(&t.data);
+            assert!(!re.is_match("www.bank.example") && !re.is_match(""), "{}", t.data);
+        }
+        assert_eq!(hosts[0].data, "^(|.*\\.)\\|\\.evil\\.example$");
+        assert!(daemon_regexp(&hosts[0].data).is_match("y.|.evil.example"));
+        let r = build(
+            &c,
+            &ans("allow", "always", "regex_host:|.evil.example"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(data(&r).2, hosts[0].data);
+        // ordinary names: as upstream writes them
+        c.dst_host = "cdn.my-site.example.com".into();
+        let t = targets(&c)
+            .into_iter()
+            .find(|t| t.key == "regex_host:my-site.example.com")
+            .unwrap();
+        assert_eq!(t.data, "^(|.*\\.)my-site\\.example\\.com$");
+
+        c.dst_ip = "10.(1|2).3.4".into();
+        let prefixes: Vec<Target> = ip_targets(&c)
+            .into_iter()
+            .filter(|t| t.key.starts_with("regex_ip:10.("))
+            .collect();
+        assert_eq!(prefixes.len(), 2);
+        for t in &prefixes {
+            let re = daemon_regexp(&t.data);
+            assert!(!re.is_match("10.1.3.4") && !re.is_match("10.2.9.9"), "{}", t.data);
+        }
+    }
+
     #[test]
     fn suffixes_prefixes_and_defaults() {
         assert_eq!(
@@ -1264,6 +1407,31 @@ mod tests {
             build(&conn(), &ans("allow", "always", "process_path"), &existing).name,
             format!("{}-0", r.name)
         );
+    }
+
+    /// The answer to a prompt never takes the name of a rule of the node:
+    /// sentryd adds it under another name (`name-2`) when the name is
+    /// taken, whatever the rule that has it.
+    #[test]
+    fn answers_get_a_free_name() {
+        let none = BTreeMap::new();
+        let a = ans("allow", "always", "process_path");
+        let first = build_answer(&conn(), &a, &none);
+        assert_eq!(first.name, build(&conn(), &a, &none).name);
+        let mut existing = BTreeMap::new();
+        // the same rule, enabled or disabled (asked again because it does
+        // not apply)
+        for enabled in [true, false] {
+            let mut known = first.clone();
+            known.enabled = enabled;
+            existing.insert(known.name.clone(), known);
+            let again = build_answer(&conn(), &a, &existing);
+            assert_eq!(again.name, format!("{}-0", first.name), "enabled: {enabled}");
+            assert!(again.enabled);
+            assert_eq!(again.operator, first.operator);
+        }
+        // saving the rule of an event (CHANGE_RULE) replaces it
+        assert_eq!(build(&conn(), &a, &existing).name, first.name);
     }
 
     #[test]

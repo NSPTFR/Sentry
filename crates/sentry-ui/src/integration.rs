@@ -929,13 +929,40 @@ fn private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// If another instance runs, asks it to show its window and returns true.
-/// The XDG activation token we were started with (e.g. by Plasma's
-/// launcher) is passed on, so that the window can come to the front.
-pub fn activate_running_instance() -> bool {
-    use std::io::Write;
+/// What a start found out about other instances (`claim_instance`).
+pub enum Instance {
+    /// This process is the instance, for as long as the claim lives.
+    Ours(InstanceClaim),
+    /// Another instance runs: it was asked to show its window.
+    Shown,
+    /// Another instance runs (or starts) but did not take the request.
+    Busy,
+}
+
+/// Being the instance: the lock that says so, and the socket the next
+/// starts connect to.
+pub struct InstanceClaim {
+    /// Locked (flock) until the process ends, however it ends. `None`:
+    /// the lock file could not be used, nothing tells two starts apart.
+    lock: Option<std::fs::File>,
+    listener: Option<std::os::unix::net::UnixListener>,
+}
+
+/// How long a start waits for the instance holding the lock to take its
+/// request. That instance listens from the moment it has the lock: only one
+/// that is stuck, or whose socket could not be created, makes this run out.
+const INSTANCE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Decides, before anything else starts, whether this process is the
+/// instance. If another one is, it is asked to show its window: the XDG
+/// activation token we were started with (e.g. by Plasma's launcher) is
+/// passed on, so that the window can come to the front.
+pub fn claim_instance() -> Instance {
     let Some(path) = instance_socket() else {
-        return false;
+        return Instance::Ours(InstanceClaim {
+            lock: None,
+            listener: None,
+        });
     };
     let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .iter()
@@ -945,7 +972,105 @@ pub fn activate_running_instance() -> bool {
         Some(t) => format!("show {t}\n"),
         None => "show\n".into(),
     };
-    match std::os::unix::net::UnixStream::connect(path) {
+    claim_at(&path, &msg, INSTANCE_PATIENCE)
+}
+
+/// The lock file of the instance socket `socket`.
+fn instance_lock(socket: &Path) -> PathBuf {
+    let mut name = socket.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// `claim_instance` for the socket at `socket`.
+///
+/// The instance is the process holding an exclusive lock on the lock file.
+/// The socket cannot say who it is: a start that found nobody listening used
+/// to remove the socket and create its own, so of two starts a moment apart
+/// (session restore and autostart, a double click) the second removed the
+/// socket of the first and both ran, one of them out of reach for good. Nor
+/// can a socket merely kept say it: one left by a crash is refused by every
+/// later start, which would then all run. The kernel drops the lock with
+/// the process: a socket nobody answers on is nobody's for whoever holds
+/// the lock, and only that process replaces it.
+fn claim_at(socket: &Path, msg: &str, patience: Duration) -> Instance {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixListener;
+    let listen = || {
+        let _ = std::fs::remove_file(socket);
+        UnixListener::bind(socket)
+            .map_err(|e| eprintln!("single instance socket {}: {e}", socket.display()))
+            .ok()
+    };
+    let lock_path = instance_lock(socket);
+    // (closed on exec: a program we start does not keep the lock)
+    let lock = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => return unlocked_claim(socket, msg, &lock_path, &e, listen),
+    };
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        // SAFETY: flock on a descriptor we own.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Someone answering without the lock is an instance all the
+            // same: one that could not use the lock file, or of a version
+            // that had none.
+            if send_request(socket, msg) {
+                return Instance::Shown;
+            }
+            return Instance::Ours(InstanceClaim {
+                lock: Some(lock),
+                listener: listen(),
+            });
+        }
+        let e = std::io::Error::last_os_error();
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock => {}
+            std::io::ErrorKind::Interrupted => continue,
+            _ => return unlocked_claim(socket, msg, &lock_path, &e, listen),
+        }
+        if send_request(socket, msg) {
+            return Instance::Shown;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Instance::Busy;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Without a usable lock file (a file system without locks, a runtime
+/// directory we cannot write to): as before it existed, whoever answers on
+/// the socket is the instance, and nobody answering means there is none.
+fn unlocked_claim(
+    socket: &Path,
+    msg: &str,
+    lock_path: &Path,
+    error: &std::io::Error,
+    listen: impl Fn() -> Option<std::os::unix::net::UnixListener>,
+) -> Instance {
+    eprintln!("single instance lock {}: {error}", lock_path.display());
+    if send_request(socket, msg) {
+        return Instance::Shown;
+    }
+    Instance::Ours(InstanceClaim {
+        lock: None,
+        listener: listen(),
+    })
+}
+
+/// Sends `msg` to the instance listening on `socket`; false if there is none.
+fn send_request(socket: &Path, msg: &str) -> bool {
+    use std::io::Write;
+    match std::os::unix::net::UnixStream::connect(socket) {
         Ok(mut s) => s.write_all(msg.as_bytes()).is_ok(),
         Err(_) => false,
     }
@@ -964,19 +1089,15 @@ fn parse_show(line: &str) -> Option<String> {
     words.next().filter(|t| valid_token(t)).map(str::to_string)
 }
 
-/// Listens for other instances asking this one to show itself.
-pub fn listen_for_instances(core: Arc<Core>) {
+/// Answers the other starts asking this instance to show itself (those
+/// that came since the claim waited on its socket).
+pub fn listen_for_instances(core: Arc<Core>, claim: InstanceClaim) {
     use std::io::Read;
-    let Some(path) = instance_socket() else {
+    let InstanceClaim { lock, listener } = claim;
+    // Never closed: this process is the instance until it ends.
+    std::mem::forget(lock);
+    let Some(listener) = listener else {
         return;
-    };
-    let _ = std::fs::remove_file(&path);
-    let listener = match std::os::unix::net::UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("single instance socket {}: {e}", path.display());
-            return;
-        }
     };
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
@@ -1094,6 +1215,149 @@ mod tests {
         assert_eq!(parse_show("show kwin-1234_abc"), Some("kwin-1234_abc".into()));
         assert_eq!(parse_show("show \u{1}bad"), None);
         assert_eq!(parse_show("quit token"), None);
+    }
+
+    /// A directory for one test's instance socket (short: socket paths are
+    /// limited to about 100 bytes).
+    fn instance_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sentry-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The request the instance `claim` got from another start.
+    fn request_received(claim: &InstanceClaim) -> String {
+        use std::io::Read;
+        let (mut conn, _) = claim.listener.as_ref().unwrap().accept().unwrap();
+        let mut text = String::new();
+        conn.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    /// Of two starts, the first is the instance and the second asks it to
+    /// show itself, also when the first does not answer requests yet.
+    #[test]
+    fn second_start_asks_the_first() {
+        let dir = instance_dir("claim");
+        let socket = dir.join("s");
+        let Instance::Ours(first) = claim_at(&socket, "show a\n", Duration::ZERO) else {
+            panic!("the first start is not the instance");
+        };
+        assert!(first.lock.is_some() && first.listener.is_some());
+        assert!(matches!(
+            claim_at(&socket, "show tok-1\n", Duration::ZERO),
+            Instance::Shown
+        ));
+        assert_eq!(request_received(&first), "show tok-1\n");
+        // The socket of the instance is still its own: a third start reaches it.
+        assert!(matches!(
+            claim_at(&socket, "show tok-2\n", Duration::ZERO),
+            Instance::Shown
+        ));
+        assert_eq!(request_received(&first), "show tok-2\n");
+        // The instance ends (lock dropped, socket left behind): the next
+        // start is the instance.
+        drop(first);
+        assert!(socket.exists());
+        assert!(matches!(
+            claim_at(&socket, "show b\n", Duration::ZERO),
+            Instance::Ours(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Starts that overlap: exactly one is the instance, every other one
+    /// reaches it.
+    #[test]
+    fn overlapping_starts_have_one_instance() {
+        let dir = instance_dir("race");
+        let socket = dir.join("s");
+        let go = Arc::new(std::sync::Barrier::new(8));
+        let starts: Vec<_> = (0..8)
+            .map(|i| {
+                let (socket, go) = (socket.clone(), go.clone());
+                std::thread::spawn(move || {
+                    go.wait();
+                    claim_at(&socket, &format!("show {i}\n"), Duration::from_secs(5))
+                })
+            })
+            .collect();
+        let outcomes: Vec<Instance> = starts.into_iter().map(|t| t.join().unwrap()).collect();
+        let ours: Vec<&InstanceClaim> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Instance::Ours(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ours.len(), 1, "instances among 8 overlapping starts");
+        let shown = outcomes.iter().filter(|o| matches!(o, Instance::Shown)).count();
+        assert_eq!(shown, 7);
+        let mut requests: Vec<String> = (0..7).map(|_| request_received(ours[0])).collect();
+        requests.sort();
+        assert_eq!(requests.len(), 7);
+        assert!(requests.iter().all(|r| r.starts_with("show ")), "{requests:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A socket left by an instance that is gone (a crash, a kill) does not
+    /// stand for an instance: the next start takes its place, and the one
+    /// after reaches it.
+    #[test]
+    fn stale_socket_is_replaced() {
+        let dir = instance_dir("stale");
+        let socket = dir.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+        assert!(!send_request(&socket, "show\n"));
+        let Instance::Ours(first) = claim_at(&socket, "show\n", Duration::ZERO) else {
+            panic!("a stale socket was taken for an instance");
+        };
+        assert!(matches!(
+            claim_at(&socket, "show again\n", Duration::ZERO),
+            Instance::Shown
+        ));
+        assert_eq!(request_received(&first), "show again\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An instance that answers on the socket without holding the lock (a
+    /// version without the lock, a lock file that cannot be used) is not
+    /// replaced.
+    #[test]
+    fn instance_without_lock_is_asked() {
+        use std::io::Read;
+        let dir = instance_dir("nolock");
+        let socket = dir.join("s");
+        let old = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(matches!(
+            claim_at(&socket, "show old\n", Duration::ZERO),
+            Instance::Shown
+        ));
+        let (mut conn, _) = old.accept().unwrap();
+        let mut text = String::new();
+        conn.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "show old\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An instance that has the lock but no socket is still the instance:
+    /// no second one starts beside it.
+    #[test]
+    fn locked_without_socket_is_busy() {
+        let dir = instance_dir("busy");
+        let socket = dir.join("s");
+        let Instance::Ours(mut first) = claim_at(&socket, "show\n", Duration::ZERO) else {
+            panic!("the first start is not the instance");
+        };
+        first.listener = None;
+        let _ = std::fs::remove_file(&socket);
+        assert!(matches!(
+            claim_at(&socket, "show\n", Duration::from_millis(120)),
+            Instance::Busy
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

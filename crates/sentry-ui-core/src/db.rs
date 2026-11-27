@@ -331,6 +331,10 @@ fn search_conditions(text: &str, columns: &[&str], args: &mut Args) -> Option<St
     (!conds.is_empty()).then(|| conds.join(" AND "))
 }
 
+/// How many events an export reads at a time (also within SQLite's limit
+/// of bound parameters).
+const EXPORT_CHUNK: usize = 500;
+
 /// An extra CSV column of an aggregate: its name and its value for a `what`.
 pub type ExtraColumn<'a> = (&'a str, &'a dyn Fn(&str) -> String);
 
@@ -602,6 +606,12 @@ impl Db {
     /// Writes every row of `source` ("events" or an aggregate) matching `f`
     /// as CSV, a header first, ignoring `f.limit`; times are local. `extra`
     /// adds a column computed from an aggregate's `what`. Returns the rows.
+    ///
+    /// The connection is never held while writing: `out` may be slow (a
+    /// network folder, a pipe) or stall, and events go on being stored
+    /// meanwhile. The events are those matching when the export starts,
+    /// read a few hundred at a time; one deleted before its turn is left
+    /// out.
     pub fn export_csv(
         &self,
         source: &str,
@@ -610,49 +620,82 @@ impl Db {
         extra: Option<ExtraColumn>,
     ) -> anyhow::Result<usize> {
         const LOCAL_TIME: &str = "strftime('%Y-%m-%d %H:%M:%S', unixnano / 1000000000, 'unixepoch', 'localtime')";
-        let (sql, args) = if source == "events" {
+        let line = |fields: Vec<String>| fields.join(",");
+        if source == "events" {
+            const COLUMNS: &str = "node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, \
+                                   pid, process, process_args, process_cwd";
             let (w, args) = Self::where_clause(f, None);
-            let sql = format!(
-                "SELECT {LOCAL_TIME} AS time, node, action, rule, protocol, src_ip, src_port, dst_ip, dst_host, \
-                 dst_port, uid, pid, process, process_args, process_cwd FROM connections {w} {}",
-                Self::events_order(f)?
-            );
-            (sql, args)
-        } else {
-            let (col, w, args) = Self::aggregate_parts(source, f)?;
-            let last = LOCAL_TIME.replace("unixnano", "MAX(unixnano)");
-            let sql = format!(
-                "SELECT CAST({col} AS TEXT) AS what, COUNT(*) AS hits, SUM(action = 'allow') AS allowed, \
-                 SUM(action = 'deny') AS denied, SUM(action = 'reject') AS rejected, {last} AS last \
-                 FROM connections {w} GROUP BY {col} ORDER BY hits DESC, what ASC"
-            );
-            (sql, args)
-        };
-        let extra = extra.filter(|_| source != "events");
-        let conn = self.conn.lock();
-        let mut st = conn.prepare(&sql)?;
-        let mut header: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
-        let n = header.len();
+            let refs: Vec<&dyn ToSql> = args.iter().map(|b| b.as_ref()).collect();
+            let ids: Vec<i64> = {
+                let conn = self.conn.lock();
+                let mut st = conn.prepare(&format!("SELECT id FROM connections {w} {}", Self::events_order(f)?))?;
+                let ids = st.query_map(refs.as_slice(), |r| r.get(0))?.collect::<Result<_, _>>()?;
+                ids
+            };
+            writeln!(out, "time,{}", COLUMNS.replace(", ", ","))?;
+            let mut count = 0;
+            for chunk in ids.chunks(EXPORT_CHUNK) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let args: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
+                let (_, rows) = self.read(
+                    &format!("SELECT id, {LOCAL_TIME} AS time, {COLUMNS} FROM connections WHERE id IN ({marks})"),
+                    &args,
+                )?;
+                let mut by_id: std::collections::HashMap<i64, String> = rows
+                    .iter()
+                    .filter_map(|r| match r.split_first() {
+                        Some((rusqlite::types::Value::Integer(id), fields)) => {
+                            Some((*id, line(fields.iter().map(csv_field).collect())))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for row in chunk.iter().filter_map(|id| by_id.remove(id)) {
+                    writeln!(out, "{row}")?;
+                    count += 1;
+                }
+            }
+            return Ok(count);
+        }
+        let (col, w, args) = Self::aggregate_parts(source, f)?;
+        let last = LOCAL_TIME.replace("unixnano", "MAX(unixnano)");
+        let sql = format!(
+            "SELECT CAST({col} AS TEXT) AS what, COUNT(*) AS hits, SUM(action = 'allow') AS allowed, \
+             SUM(action = 'deny') AS denied, SUM(action = 'reject') AS rejected, {last} AS last \
+             FROM connections {w} GROUP BY {col} ORDER BY hits DESC, what ASC"
+        );
+        let refs: Vec<&dyn ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let (mut header, rows) = self.read(&sql, &refs)?;
         if let Some((name, _)) = extra {
             header.push(name.to_string());
         }
-        writeln!(out, "{}", header.join(","))?;
-        let refs: Vec<&dyn ToSql> = args.iter().map(|b| b.as_ref()).collect();
-        let mut rows = st.query(refs.as_slice())?;
-        let mut count = 0;
-        while let Some(r) = rows.next()? {
-            let mut fields = Vec::with_capacity(n + 1);
-            for i in 0..n {
-                fields.push(csv_field(&r.get::<_, rusqlite::types::Value>(i)?));
-            }
+        writeln!(out, "{}", line(header))?;
+        for r in &rows {
+            let mut fields: Vec<String> = r.iter().map(csv_field).collect();
             if let Some((_, f)) = extra {
-                let what: String = r.get(0).unwrap_or_default();
-                fields.push(csv_field(&rusqlite::types::Value::Text(f(&what))));
+                let what = match r.first() {
+                    Some(rusqlite::types::Value::Text(t)) => t.as_str(),
+                    _ => "",
+                };
+                fields.push(csv_field(&rusqlite::types::Value::Text(f(what))));
             }
-            writeln!(out, "{}", fields.join(","))?;
-            count += 1;
+            writeln!(out, "{}", line(fields))?;
         }
-        Ok(count)
+        Ok(rows.len())
+    }
+
+    /// The column names and the rows of a query, all read before the
+    /// connection is released.
+    fn read(&self, sql: &str, args: &[&dyn ToSql]) -> anyhow::Result<(Vec<String>, Vec<Vec<rusqlite::types::Value>>)> {
+        let conn = self.conn.lock();
+        let mut st = conn.prepare(sql)?;
+        let names: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+        let mut rows = st.query(args)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((0..names.len()).map(|i| r.get(i)).collect::<Result<_, _>>()?);
+        }
+        Ok((names, out))
     }
 
     /// Latest alerts, newest first, matching the text (body or node) and
@@ -1183,6 +1226,80 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         assert_eq!(db.count("connections"), 3);
+    }
+
+    /// An export never writes with the connection held (its file may be
+    /// slow, and events go on being stored): more events than one read,
+    /// in order, without the one deleted before its turn.
+    #[test]
+    fn export_writes_with_the_database_free() {
+        struct Out<'a> {
+            db: &'a Db,
+            last: String,
+            text: Vec<u8>,
+            writes_with_the_lock: usize,
+            deleted: bool,
+        }
+        impl std::io::Write for Out<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.db.conn.try_lock().is_none() {
+                    self.writes_with_the_lock += 1;
+                } else if !self.deleted {
+                    let last = Filter {
+                        column: Some("dst_host".into()),
+                        value: Some(self.last.clone()),
+                        ..Default::default()
+                    };
+                    self.deleted = self.db.delete_events(&last).unwrap() == 1;
+                }
+                self.text.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let db = Db::open("").unwrap();
+        let n = EXPORT_CHUNK * 2 + 7;
+        let events: Vec<pb::Event> = (0..n)
+            .map(|i| ev(&format!("h{i}"), "p", "allow", 443, i as i64 + 1))
+            .collect();
+        db.insert_events("n", &events).unwrap();
+        let mut out = Out {
+            db: &db,
+            last: "h0".into(),
+            text: Vec::new(),
+            writes_with_the_lock: 0,
+            deleted: false,
+        };
+        // newest first: h0 comes last, and is deleted while the header is
+        // written
+        let rows = db.export_csv("events", &Filter::default(), &mut out, None).unwrap();
+        assert_eq!(out.writes_with_the_lock, 0);
+        assert!(out.deleted);
+        assert_eq!(rows, n - 1);
+        let text = String::from_utf8(out.text).unwrap();
+        let hosts: Vec<&str> = text.lines().skip(1).map(|l| l.split(',').nth(8).unwrap()).collect();
+        let expected: Vec<String> = (1..n).rev().map(|i| format!("h{i}")).collect();
+        assert!(
+            hosts.iter().eq(expected.iter()),
+            "{} rows, from {:?} to {:?}",
+            hosts.len(),
+            hosts.first(),
+            hosts.last()
+        );
+
+        // aggregates: read whole, then written
+        let mut out = Out {
+            db: &db,
+            last: String::new(),
+            text: Vec::new(),
+            writes_with_the_lock: 0,
+            deleted: true,
+        };
+        let rows = db.export_csv("hosts", &Filter::default(), &mut out, None).unwrap();
+        assert_eq!((rows, out.writes_with_the_lock), (n - 1, 0));
+        assert_eq!(out.text.split(|b| *b == b'\n').count(), n + 1);
     }
 
     #[test]

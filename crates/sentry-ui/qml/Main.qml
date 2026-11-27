@@ -177,16 +177,18 @@ Kirigami.ApplicationWindow {
         }
         root.bringToFront()
         if (root.currentPage !== "SettingsPage") {
-            root.showPassiveNotification(root.plainText(qsTr("Daemons cannot connect: %1").arg(Api.serverError)),
+            root.notify(qsTr("Daemons cannot connect: %1").arg(Api.serverError),
                 "long", qsTr("Server Settings"), root.showServerSettings)
         }
     }
 
-    /// `text` for showPassiveNotification, whose label renders rich text:
-    /// markup from daemons or processes (e.g. a command line) must not
-    /// turn into links or formatting.
-    function plainText(text) {
-        return String(text).replace(/</g, "\u2039")
+    /// A passive notification showing `text` as it is. Every notification
+    /// goes through here: the label of showPassiveNotification renders
+    /// markup, and what daemons or processes send (a command line, a rule
+    /// or node name, an error) must not turn into links, formatting or
+    /// remote images.
+    function notify(text, timeout, actionText, callBack) {
+        root.showPassiveNotification(Format.plain(text), timeout, actionText, callBack)
     }
 
     /// Pushes a sub page (e.g. process details) on top of the current one.
@@ -329,7 +331,7 @@ Kirigami.ApplicationWindow {
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                 }
-                QQC2.Label {
+                PlainLabel {
                     text: Api.listening
                         ? qsTr("%n node(s) connected", "", Api.onlineNodes)
                         : qsTr("Not listening")
@@ -337,7 +339,7 @@ Kirigami.ApplicationWindow {
                     Layout.fillWidth: true
                 }
             }
-            QQC2.Label {
+            PlainLabel {
                 visible: !Api.listening && (Api.status.error || "").length > 0
                 text: Api.status.error || ""
                 wrapMode: Text.Wrap
@@ -363,7 +365,7 @@ Kirigami.ApplicationWindow {
                         Layout.preferredWidth: Kirigami.Units.iconSizes.small
                         Layout.preferredHeight: Kirigami.Units.iconSizes.small
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: questionsButton.text
                         font: questionsButton.font
                         wrapMode: Text.Wrap
@@ -375,7 +377,7 @@ Kirigami.ApplicationWindow {
                 QQC2.ToolTip.visible: hovered
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
-            QQC2.Label {
+            PlainLabel {
                 text: qsTr("%1 connections · %2 dropped")
                     .arg(Number(Api.status.connections || 0).toLocaleString(Qt.locale(), "f", 0))
                     .arg(Number(Api.status.dropped || 0).toLocaleString(Qt.locale(), "f", 0))
@@ -503,7 +505,7 @@ Kirigami.ApplicationWindow {
         recent[text] = again ? recent[text] : now
         root._recentNotes = recent
         if (!again) {
-            root.showPassiveNotification(text, timeout)
+            root.notify(text, timeout)
         }
     }
 
@@ -512,7 +514,7 @@ Kirigami.ApplicationWindow {
             root._missedPrompts++
             return
         }
-        root.showPassiveNotification(text)
+        root.notify(text)
         missedPromptTimer.start()
     }
 
@@ -522,7 +524,7 @@ Kirigami.ApplicationWindow {
         interval: 7000
         onTriggered: {
             if (root._missedPrompts > 0) {
-                root.showPassiveNotification(qsTr("%n more question(s) answered automatically", "", root._missedPrompts))
+                root.notify(qsTr("%n more question(s) answered automatically", "", root._missedPrompts))
                 root._missedPrompts = 0
                 missedPromptTimer.start()
             }
@@ -540,11 +542,11 @@ Kirigami.ApplicationWindow {
                 // Like the desktop notification, unless turned off; only
                 // while the window is shown (the tray signals it otherwise).
                 if (root.visible && root.settings.ui && root.settings.ui.notifyMissedPrompts) {
-                    root.notifyMissedPrompt(root.plainText(payload.title + ": " + payload.body.split("\n")[0]))
+                    root.notifyMissedPrompt(payload.title + ": " + payload.body.split("\n")[0])
                 }
                 break
             case "warning":
-                root.notifyOnce(root.plainText(payload.body), "long")
+                root.notifyOnce(payload.body, "long")
                 break
             case "server-error":
                 // Api.status is refreshed by the "status" event sent before.
@@ -575,7 +577,7 @@ Kirigami.ApplicationWindow {
             }
         }
         function onFailed(message) {
-            root.notifyOnce(root.plainText(message), "long")
+            root.notifyOnce(message, "long")
         }
     }
 
@@ -709,7 +711,7 @@ Kirigami.ApplicationWindow {
         onTriggered: {
             if (!root.trayAvailable && !root.visible && !root.selftest && (!root.startedInBackground || root._shown)) {
                 root.bringToFront()
-                root.showPassiveNotification(qsTr("No system tray is available: closing the window quits Sentry."), "long")
+                root.notify(qsTr("No system tray is available: closing the window quits Sentry."), "long")
             }
         }
     }
@@ -742,7 +744,7 @@ Kirigami.ApplicationWindow {
         Qt.callLater(root.checkPrompt)
         // e.g. settings that could not be read
         for (const w of appInfo.warnings || []) {
-            root.showPassiveNotification(root.plainText(w.body), "long")
+            root.notify(w.body, "long")
         }
         Qt.callLater(root.reportServerError)
     }

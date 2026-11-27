@@ -5,9 +5,13 @@
 #include <QDir>
 #include <QFile>
 #include <QIcon>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QStandardPaths>
 #include <QTranslator>
 #include <QQmlApplicationEngine>
+#include <QQmlNetworkAccessManagerFactory>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QUrl>
@@ -59,6 +63,44 @@ public:
     }
 };
 
+// The QML engine's access to the network: none. Local files and resources
+// are read without it, so what reaches it is a remote load, which this
+// application never needs. The texts it shows come from processes and
+// daemons (command lines, host, rule and node names, errors): should one
+// ever be rendered as markup, an image it names must not be fetched, or the
+// GUI of the firewall would connect where a program tells it to, on behalf
+// of a program that may be blocked. The labels show plain text (PlainLabel,
+// Format.plain); this is the safety net behind them.
+class LocalOnlyAccessManager : public QNetworkAccessManager
+{
+public:
+    using QNetworkAccessManager::QNetworkAccessManager;
+
+protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &request, QIODevice *outgoingData) override
+    {
+        const QUrl url = request.url();
+        const QString scheme = url.scheme();
+        if (url.isLocalFile() || scheme == QLatin1String("qrc") || scheme == QLatin1String("data")) {
+            return QNetworkAccessManager::createRequest(op, request, outgoingData);
+        }
+        fprintf(stderr, "sentry-ui: refused to load %s (no network access from the interface)\n",
+                qPrintable(url.toDisplayString(QUrl::RemoveUserInfo | QUrl::RemoveQuery)));
+        // A request without URL fails at once (unknown protocol), with no
+        // name lookup or connection.
+        return QNetworkAccessManager::createRequest(op, QNetworkRequest(QUrl()), nullptr);
+    }
+};
+
+class LocalOnlyAccessManagerFactory : public QQmlNetworkAccessManagerFactory
+{
+public:
+    QNetworkAccessManager *create(QObject *parent) override
+    {
+        return new LocalOnlyAccessManager(parent);
+    }
+};
+
 // Whether a QML module (e.g. "org/kde/desktop") is in the engine's import path.
 static bool hasImport(const QQmlEngine &engine, const QString &dir)
 {
@@ -106,7 +148,10 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     PluralTranslator plurals;
     QCoreApplication::installTranslator(&plurals);
 
+    // Outlives the engine, which keeps a pointer to it.
+    LocalOnlyAccessManagerFactory localOnly;
     QQmlApplicationEngine engine;
+    engine.setNetworkAccessManagerFactory(&localOnly);
     // Follow Plasma's look when its style (qqc2-desktop-style) is installed;
     // otherwise Kirigami's own style. A missing style would make every
     // QtQuick.Controls import fail, so check the engine's import paths

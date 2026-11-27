@@ -25,6 +25,33 @@ QtObject {
         return s + "s"
     }
 
+    /// What an export of rules did, for a notification. `skipped` are the
+    /// rules left out, as the core reports them (a name that cannot be a file
+    /// name): an export that is not complete says so, and names them.
+    function rulesExported(exported, skipped, dir) {
+        const done = qsTr("%n rule(s) exported to %1", "", exported).arg(dir)
+        if (!skipped || skipped.length === 0) {
+            return done
+        }
+        const names = skipped.slice(0, 5).map(n => qsTr("“%1”").arg(n)).join(", ") + (skipped.length > 5 ? ", …" : "")
+        return done + ". " + qsTr("%n rule(s) not exported, their names cannot be file names: %1", "", skipped.length).arg(names)
+    }
+
+    /// `text` for a control that takes no text format (button, menu item,
+    /// check box, chip, tooltip, inline message, dialog title, passive
+    /// notification...): such a control guesses whether its text is markup.
+    /// What a process, a daemon or the database sent must not turn into
+    /// formatting, links or remote images. Labels use PlainLabel instead,
+    /// which shows the text unchanged.
+    function plain(text) {
+        if (text === undefined || text === null) {
+            return ""
+        }
+        // "<" opens a tag, and "&lt;" alone makes Qt take the text for
+        // markup: an invisible word joiner breaks it.
+        return String(text).replace(/</g, "\u2039").replace(/&(?=lt;)/g, "&\u2060")
+    }
+
     function basename(path) {
         if (!path) return ""
         const i = path.lastIndexOf("/")

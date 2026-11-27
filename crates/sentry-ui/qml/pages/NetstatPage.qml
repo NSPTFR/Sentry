@@ -77,7 +77,7 @@ Kirigami.ScrollablePage {
         { value: 12, text: qsTr("New SYN received") }
     ]
 
-    title: page.nodeRow && page.nodeRow.name ? qsTr("Sockets of %1").arg(page.nodeRow.name) : qsTr("Sockets")
+    title: Format.plain(page.nodeRow && page.nodeRow.name ? qsTr("Sockets of %1").arg(page.nodeRow.name) : qsTr("Sockets"))
     // a full-width page: the table doesn't fit a column
     Kirigami.ColumnView.fillWidth: true
     Kirigami.ColumnView.reservedSpace: 0
@@ -484,7 +484,7 @@ Kirigami.ScrollablePage {
             filterColumn: column,
             filterValue: String(value),
             filterLabel: label,
-            title: label
+            title: Format.plain(label)
         })
     }
 
@@ -498,7 +498,7 @@ Kirigami.ScrollablePage {
         clipboard.text = text
         clipboard.selectAll()
         clipboard.copy()
-        applicationWindow().showPassiveNotification(qsTr("Copied “%1”").arg(text))
+        applicationWindow().notify(qsTr("Copied “%1”").arg(text))
     }
 
     function openMenu(index) {
@@ -671,7 +671,7 @@ Kirigami.ScrollablePage {
                 }
             }
 
-            QQC2.Label {
+            PlainLabel {
                 text: !page.loaded
                     ? (page.paused ? qsTr("Paused") : "")
                     : (page.searchText
@@ -769,7 +769,7 @@ Kirigami.ScrollablePage {
                         Accessible.description: qsTr("Sort by this column")
                         contentItem: RowLayout {
                             spacing: Kirigami.Units.smallSpacing
-                            QQC2.Label {
+                            PlainLabel {
                                 text: headerButton.text
                                 font: headerButton.font
                                 elide: Text.ElideRight
@@ -831,9 +831,9 @@ Kirigami.ScrollablePage {
 
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay * 3
-            QQC2.ToolTip.text: (path ? path + "\n" : "")
+            QQC2.ToolTip.text: Format.plain((path ? path + "\n" : "")
                 + qsTr("Family: %1 · Interface: %2 · Inode: %3 · Receive queue: %4 · Send queue: %5")
-                    .arg(page.familyName(family)).arg(iface || "–").arg(inode).arg(rqueue).arg(wqueue)
+                    .arg(page.familyName(family)).arg(iface || "–").arg(inode).arg(rqueue).arg(wqueue))
 
             readonly property color textColor: highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
             readonly property color dimColor: highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.disabledTextColor
@@ -849,37 +849,37 @@ Kirigami.ScrollablePage {
                     visible: page.wide
                     spacing: Kirigami.Units.largeSpacing
 
-                    QQC2.Label {
+                    PlainLabel {
                         text: page.protoName(row.proto, row.family)
                         color: row.textColor
                         elide: Text.ElideRight
                         Layout.preferredWidth: list.protoWidth
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: page.endpoint(row.srcIp, row.srcPort)
                         color: row.textColor
                         elide: Text.ElideMiddle
                         Layout.preferredWidth: list.addressWidth
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: page.endpoint(row.dstIp, row.dstPort)
                         color: row.textColor
                         elide: Text.ElideMiddle
                         Layout.preferredWidth: list.addressWidth
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: page.stateName(row)
                         color: row.highlighted ? Kirigami.Theme.highlightedTextColor : page.stateColor(row)
                         elide: Text.ElideRight
                         Layout.preferredWidth: list.stateWidth
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: row.uid >= 0 ? String(row.uid) : ""
                         color: row.textColor
                         elide: Text.ElideRight
                         Layout.preferredWidth: list.uidWidth
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: row.inode > 0 ? String(row.inode) : ""
                         color: row.dimColor
                         elide: Text.ElideRight
@@ -895,7 +895,7 @@ Kirigami.ScrollablePage {
                             Layout.preferredWidth: Kirigami.Units.iconSizes.small
                             Layout.preferredHeight: Kirigami.Units.iconSizes.small
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: row.processText
                             color: row.path ? row.textColor : row.dimColor
                             elide: Text.ElideRight
@@ -914,18 +914,18 @@ Kirigami.ScrollablePage {
                     RowLayout {
                         spacing: Kirigami.Units.largeSpacing
                         Layout.fillWidth: true
-                        QQC2.Label {
+                        PlainLabel {
                             text: row.processText
                             color: row.path ? row.textColor : row.dimColor
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: page.stateName(row)
                             color: row.highlighted ? Kirigami.Theme.highlightedTextColor : page.stateColor(row)
                         }
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: qsTr("%1 · %2 → %3").arg(page.protoName(row.proto, row.family))
                             .arg(page.endpoint(row.srcIp, row.srcPort)).arg(page.endpoint(row.dstIp, row.dstPort))
                         color: row.dimColor
@@ -948,11 +948,11 @@ Kirigami.ScrollablePage {
                 : page.paused && !page.loaded ? qsTr("Updates paused")
                 : page.searchText ? qsTr("No matching sockets")
                 : qsTr("No sockets")
-            explanation: page.nodeRow === null
+            explanation: Format.plain(page.nodeRow === null
                 ? qsTr("The node %1 is not connected, its sockets can't be listed.").arg(page.node || qsTr("(none)"))
                 : page.errorText ? page.errorText
                 : page.loaded && !page.searchText ? qsTr("No socket matches the selected protocol, family and state.")
-                : ""
+                : "")
             helpfulAction: Kirigami.Action {
                 text: qsTr("Try Again")
                 icon.name: "view-refresh"

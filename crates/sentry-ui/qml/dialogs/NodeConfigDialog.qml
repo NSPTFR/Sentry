@@ -73,9 +73,9 @@ Kirigami.Dialog {
         { value: "none", text: qsTr("None (leave the system firewall alone)") }
     ]
 
-    title: dialog.node
+    title: Format.plain(dialog.node
         ? qsTr("Configure %1").arg(dialog.nodeName || dialog.node)
-        : qsTr("Node Configuration")
+        : qsTr("Node Configuration"))
     preferredWidth: Kirigami.Units.gridUnit * 34
     // room for the opening animation, which moves the dialog down
     maximumHeight: Math.min(Kirigami.Units.gridUnit * 36,
@@ -330,16 +330,16 @@ Kirigami.Dialog {
                     dialog.saved()
                 }
                 if (reconnecting.length > 0) {
-                    win.showPassiveNotification(reconnecting.length > 1
+                    win.notify(reconnecting.length > 1
                         ? qsTr("%n node(s) are reconnecting with the new server settings", "", reconnecting.length)
                         : qsTr("%1 is reconnecting with the new server settings").arg(reconnecting[0]))
                 } else {
-                    win.showPassiveNotification(targets.length > 1
+                    win.notify(targets.length > 1
                         ? qsTr("Configuration applied to %n node(s)", "", targets.length)
                         : qsTr("Configuration applied to %1").arg(name))
                 }
             } else if (!shown) {
-                win.showPassiveNotification(qsTr("The configuration could not be applied:\n%1").arg(errors.join("\n")), "long")
+                win.notify(qsTr("The configuration could not be applied:\n%1").arg(errors.join("\n")), "long")
             }
             if (!alive || !current()) {
                 return
@@ -391,7 +391,7 @@ Kirigami.Dialog {
         Kirigami.InlineMessage {
             visible: dialog.errorText.length > 0
             type: Kirigami.MessageType.Error
-            text: qsTr("The configuration could not be applied:\n%1").arg(dialog.errorText)
+            text: Format.plain(qsTr("The configuration could not be applied:\n%1").arg(dialog.errorText))
             Layout.fillWidth: true
         }
 
@@ -405,7 +405,7 @@ Kirigami.Dialog {
         Kirigami.InlineMessage {
             visible: dialog.serverChanged && dialog.addressValid
             type: Kirigami.MessageType.Warning
-            text: qsTr("The daemon reconnects with the new server settings. If they don't match this application's (%1), the node will stay disconnected.").arg(Api.status.address || "")
+            text: Format.plain(qsTr("The daemon reconnects with the new server settings. If they don't match this application's (%1), the node will stay disconnected.").arg(Api.status.address || ""))
             Layout.fillWidth: true
         }
 
@@ -416,7 +416,8 @@ Kirigami.Dialog {
                 id: nodeCombo
                 Kirigami.FormData.label: qsTr("Node:")
                 visible: dialog.onlineNodes.length > 1
-                model: dialog.onlineNodes.map(n => n.name ? qsTr("%1 (%2)").arg(n.name).arg(n.addr) : n.addr)
+                // (the entries of a combo box are rich text in this style)
+                model: dialog.onlineNodes.map(n => Format.plain(n.name ? qsTr("%1 (%2)").arg(n.name).arg(n.addr) : n.addr))
                 enabled: !dialog.busy
                 Layout.fillWidth: true
                 onActivated: index => dialog.load(dialog.onlineNodes[index].addr)
@@ -444,7 +445,7 @@ Kirigami.Dialog {
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
-            QQC2.Label {
+            PlainLabel {
                 text: qsTr("Applied to new connections while this daemon is not connected to a GUI.")
                 font: Kirigami.Theme.smallFont
                 color: Kirigami.Theme.disabledTextColor
@@ -460,7 +461,7 @@ Kirigami.Dialog {
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
-            QQC2.Label {
+            PlainLabel {
                 text: qsTr("Sentry daemons only have /proc; OpenSnitch daemons fall back to it when another method fails.")
                 font: Kirigami.Theme.smallFont
                 color: Kirigami.Theme.disabledTextColor
@@ -520,8 +521,17 @@ Kirigami.Dialog {
                 Kirigami.FormData.label: qsTr("Address:")
                 editable: true
                 Layout.fillWidth: true
+                // The style's entries, shown as plain text: the first address
+                // is the one of the node's configuration. (Not in the model:
+                // choosing an entry puts the model's text in the field.)
+                delegate: QQC2.MenuItem {
+                    required property var modelData
+                    required property int index
+                    text: Format.plain(modelData)
+                    highlighted: addressCombo.highlightedIndex === index
+                }
             }
-            QQC2.Label {
+            PlainLabel {
                 visible: !dialog.addressValid
                 text: qsTr("The address can't be empty.")
                 color: Kirigami.Theme.negativeTextColor
@@ -623,7 +633,7 @@ Kirigami.Dialog {
                     to: 99999
                     editable: true
                 }
-                QQC2.Label {
+                PlainLabel {
                     text: qsTr("seconds")
                 }
             }
