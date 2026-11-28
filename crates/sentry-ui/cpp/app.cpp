@@ -26,11 +26,27 @@
 static std::atomic<int> s_qmlWarnings{0};
 static QtMessageHandler s_previousHandler = nullptr;
 
+// Kirigami makes the header of a page twice as the page is pushed, and
+// discards the first one. When a frame comes in between (a push from a timer
+// or a queued call, while one is due: the self-test's steps), the buttons of
+// the discarded header's toolbar are still being created, and Kirigami
+// reports that their toolbar is gone: "...ActionToolBar.qml: Object or
+// context destroyed during incubation". It says nothing about our pages, and
+// nothing is missing on screen. Recognized by its place, as the text may be
+// translated: Kirigami's own file, without a line (an error inside a button
+// has one).
+static bool discardedToolBar(const QMessageLogContext &ctx, const QString &msg)
+{
+    return ctx.category && strcmp(ctx.category, "kf.kirigami.layouts") == 0 &&
+           msg.contains(QStringLiteral("/org/kde/kirigami/controls/ActionToolBar.qml: "));
+}
+
 // Counts QML warnings so `--selftest` fails on any of them.
 static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
 {
     if ((type == QtWarningMsg || type == QtCriticalMsg) &&
-        (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0))) {
+        (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0)) &&
+        !discardedToolBar(ctx, msg)) {
         s_qmlWarnings++;
     }
     if (s_previousHandler) {

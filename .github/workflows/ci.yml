@@ -89,9 +89,10 @@ jobs:
           QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots" \
             --settings "$T/settings.json" --socket "unix://$T/osui.sock"
-          # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's style
+          # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's
+          # style. Without screenshots: the fast run.
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
-            ./target/debug/sentry-ui --selftest --screenshots "$T" \
+            ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/osui.sock"
           kill $DEMO
       - uses: actions/upload-artifact@v4

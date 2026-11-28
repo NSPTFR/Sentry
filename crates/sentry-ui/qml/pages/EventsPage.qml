@@ -1668,6 +1668,9 @@ Kirigami.ScrollablePage {
         const w = applicationWindow()
         return page.selftest || (w !== null && w.selftest === true)
     }
+    /// --selftest: the dialogs are still being gone through (the window's
+    /// self-test waits for the end before its next step).
+    readonly property bool selftestBusy: selftestTimer.running || selftestCloseTimer.running
 
     Component.onCompleted: {
         readNodes()

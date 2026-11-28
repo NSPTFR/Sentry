@@ -672,11 +672,47 @@ Kirigami.ApplicationWindow {
         done()
     }
 
+    /// Self-test: a page is going through a sequence of its own
+    /// (`selftestBusy`: its dialogs one after the other, its tabs).
+    function _selftestSequence() {
+        return Array.from(root.pageStack.items).some(p => p.selftestBusy === true)
+    }
+
+    // A step runs once the last one is over, and not before the pace of
+    // the run (with --screenshots, the time to look at the window). On the
+    // pace alone, a fast run would replace a page before it is whole: its
+    // own sequence would be cut short, and what it had not built yet would
+    // not be checked.
     Timer {
         id: selftestTimer
-        interval: root.screenshotDir ? 1200 : 150
+        interval: 50
+        repeat: true
         running: root.selftest
+        /// Time since the last step, and for how long nothing has been
+        /// created in the background (ms).
+        property int since: 0
+        property int quiet: 0
         onTriggered: {
+            since += interval
+            quiet = screenshot.incubating(root) > 0 ? 0 : quiet + interval
+            const pace = root.screenshotDir ? 1200 : 150
+            if (since < pace) {
+                return
+            }
+            if (root._selftestSequence()) {
+                // a page's own sequence is waited for, to its end
+                if (since < 20000) {
+                    return
+                }
+                // (a warning: the run fails, and goes on)
+                console.warn("self-test: a page is still busy 20 s after",
+                             root._selftestStep > 0 ? root._selftestSteps[root._selftestStep - 1].name : "the start")
+            } else if (quiet < 100 && since < pace + 2000) {
+                // What is being created in the background (the buttons of
+                // Kirigami's toolbars) is waited for too, but not for long:
+                // with live data, rows keep coming.
+                return
+            }
             if (root._selftestStep >= root._selftestSteps.length) {
                 console.info("SELFTEST_OK")
                 Qt.exit(0)
@@ -686,10 +722,13 @@ Kirigami.ApplicationWindow {
             step.run()
             const next = () => {
                 root._selftestStep++
-                selftestTimer.restart()
+                selftestTimer.since = 0
+                selftestTimer.quiet = 0
+                selftestTimer.start()
             }
             if (root.screenshotDir) {
                 // let the page load and lay out before grabbing it
+                selftestTimer.stop()
                 Qt.callLater(() => grabDelay.start())
                 grabDelay.step = step
                 grabDelay.next = next
