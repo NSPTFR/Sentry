@@ -197,6 +197,7 @@ mod tests {
 
     /// What `wire`, received in pieces of `piece` bytes, gives the service:
     /// the bytes passed on, and the error that ended them.
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type of the stream under test
     async fn pass(wire: &[u8], piece: usize) -> (Vec<u8>, Option<Status>) {
         let pieces: Vec<Result<Bytes, Status>> = wire.chunks(piece).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
         let body = tonic::body::boxed(AxumBody::from_stream(tokio_stream::iter(pieces)));
