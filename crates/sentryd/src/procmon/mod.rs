@@ -518,6 +518,25 @@ mod tests {
         panic!("timeout waiting for {what}");
     }
 
+    /// Waits until the image of `pid` stops changing. During an `exec` the
+    /// kernel switches the exe link first and sets the stack layout and the
+    /// command line a little later: a read in between is a half-made image.
+    fn settle(pid: i64) {
+        let last = std::cell::RefCell::new(None);
+        let same = std::cell::Cell::new(0);
+        wait_for("a settled image", || {
+            let now = identity(pid);
+            same.set(if now.is_some() && now == *last.borrow() {
+                same.get() + 1
+            } else {
+                0
+            });
+            *last.borrow_mut() = now;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            same.get() >= 3
+        });
+    }
+
     /// A process that replaces itself with another program (same pid, same
     /// start time) is not taken for the program it was.
     #[test]
@@ -531,6 +550,7 @@ mod tests {
         let exe = || std::fs::read_link(proc_path(pid, "exe")).unwrap_or_default();
         let shell = std::fs::canonicalize("/bin/sh").unwrap();
         wait_for("the shell", || exe() == shell);
+        settle(pid);
         let before = find_process(pid, false).unwrap();
         assert_eq!(before.path, shell.to_string_lossy());
         assert!(
@@ -540,6 +560,7 @@ mod tests {
         // let the shell go on to its exec
         drop(child.stdin.take());
         wait_for("the exec", || exe() != shell);
+        settle(pid);
         let after = find_process(pid, false).unwrap();
         let _ = child.kill();
         let _ = child.wait();
