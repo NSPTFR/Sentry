@@ -216,6 +216,22 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// How long the temporary rule `rule`, as a daemon lists it at `now`, still
+/// lasts: what is left of its duration since it was created. The whole
+/// duration when that time is over or unknown (no creation time, clocks
+/// that differ): the daemon restarted the rule's timer since (it does when
+/// the rule is changed or enabled), and never keeps it longer than that.
+/// None for a rule that does not expire (disabled, permanent, until
+/// restart).
+fn time_left(rule: &pb::Rule, now: i64) -> Option<std::time::Duration> {
+    if !rule.enabled {
+        return None;
+    }
+    let total = crate::rulebuilder::go_duration(&rule.duration)?;
+    let age = std::time::Duration::from_secs(now.saturating_sub(rule.created).max(0) as u64);
+    Some(total.checked_sub(age).filter(|left| !left.is_zero()).unwrap_or(total))
+}
+
 impl Nodes {
     pub fn new(bus: Bus) -> Nodes {
         Nodes {
@@ -258,10 +274,32 @@ impl Nodes {
     }
 
     /// Records a Subscribe(): the node's identity, config, rules and firewall.
+    /// Its temporary rules leave the list when they expire, like the ones
+    /// the daemon accepts later (see [`Nodes::schedule_expiry`]): needs a
+    /// tokio runtime when it lists some.
     pub fn subscribe(&self, addr: &str, cfg: &pb::ClientConfig) {
-        {
-            let mut r = self.inner.write();
+        let t = now();
+        let expiring: Vec<(&pb::Rule, std::time::Duration)> = {
+            let mut guard = self.inner.write();
+            let r = &mut *guard;
             let n = r.nodes.entry(addr.to_string()).or_default();
+            // A temporary rule that already has its timer keeps it (the
+            // daemon only reconnected): it was started when the daemon
+            // accepted the rule, which says more than the rule's age.
+            let mut timed = HashSet::new();
+            let mut expiring = Vec::new();
+            for rule in &cfg.rules {
+                let Some(left) = time_left(rule, t) else { continue };
+                let known = r.expiry.contains_key(&(addr.to_string(), rule.name.clone()))
+                    && n.rules
+                        .get(&rule.name)
+                        .is_some_and(|old| old.enabled && old.duration == rule.duration);
+                if known {
+                    timed.insert(rule.name.as_str());
+                } else {
+                    expiring.push((rule, left));
+                }
+            }
             n.addr = addr.to_string();
             n.name = cfg.name.clone();
             n.version = cfg.version.clone();
@@ -272,8 +310,15 @@ impl Nodes {
             n.firewall = cfg.system_firewall.clone();
             n.rules = cfg.rules.iter().map(|r| (r.name.clone(), r.clone())).collect();
             n.online = true;
-            n.last_seen = now();
+            n.last_seen = t;
             n.subscribed_at = n.last_seen;
+            // the timers of rules the daemon no longer lists, or changed
+            r.expiry
+                .retain(|(a, name), _| a != addr || timed.contains(name.as_str()));
+            expiring
+        };
+        for (rule, left) in expiring {
+            self.expire_after(addr, rule, Some(left));
         }
         self.changed();
         self.bus.publish(bus::TOPIC_RULES, json!({"node": addr}));
@@ -558,10 +603,12 @@ impl Nodes {
             .retain(|_, (_, _, p)| !matches!(p, Pending::Task { task_id: t } if t == task_id));
     }
 
-    /// Dispatches a reply received on a node's notifications stream.
+    /// Dispatches a reply received on a node's notifications stream. Only
+    /// the node a notification was sent to answers it: ids are predictable,
+    /// and another node must not confirm (or fail) a change for it.
     pub fn on_reply(&self, addr: &str, reply: pb::NotificationReply) {
         let mut r = self.inner.write();
-        let Some((_, action, kind)) = r.pending.get(&reply.id) else {
+        let Some((_, action, kind)) = r.pending.get(&reply.id).filter(|(to, _, _)| to == addr) else {
             if reply.id != 0 {
                 tracing_debug(&format!("unexpected reply {} from {}", reply.id, addr));
             }
@@ -725,6 +772,85 @@ mod tests {
         // permanent rules are never scheduled
         nodes.schedule_expiry("n1", &temp_rule("e", "always"));
         assert!(nodes.inner.read().expiry.is_empty());
+    }
+
+    /// The temporary rules a daemon lists when it subscribes expire too.
+    #[tokio::test]
+    async fn subscribed_temporary_rules_expire() {
+        let nodes = Nodes::new(Bus::new());
+        let ms = std::time::Duration::from_millis;
+        let has = |name: &str| nodes.get("n1").unwrap().rules.contains_key(name);
+        let mut disabled = temp_rule("disabled", "400ms");
+        disabled.enabled = false;
+        let cfg = pb::ClientConfig {
+            rules: vec![
+                temp_rule("short", "400ms"),
+                temp_rule("long", "1h"),
+                temp_rule("permanent", "always"),
+                temp_rule("restart", "until restart"),
+                disabled,
+            ],
+            ..Default::default()
+        };
+        nodes.subscribe("n1", &cfg);
+        // The daemon reconnects: a rule keeps the timer it has (a new one
+        // would end 400 ms from now).
+        tokio::time::sleep(ms(250)).await;
+        nodes.subscribe("n1", &cfg);
+        tokio::time::sleep(ms(300)).await;
+        assert!(!has("short"));
+        assert!(has("long") && has("permanent") && has("restart") && has("disabled"));
+        // only temporary rules have a timer, and only while they are listed
+        assert_eq!(nodes.inner.read().expiry.len(), 1);
+        nodes.subscribe("n1", &Default::default());
+        assert!(nodes.inner.read().expiry.is_empty());
+    }
+
+    #[test]
+    fn time_left_of_listed_rules() {
+        let secs = std::time::Duration::from_secs;
+        let rule = |created: i64| pb::Rule {
+            created,
+            ..temp_rule("r", "1h")
+        };
+        assert_eq!(time_left(&rule(10_000), 10_000 + 600), Some(secs(3000)));
+        // over, unknown or in the future: the daemon's timer started later
+        assert_eq!(time_left(&rule(10_000), 10_000 + 3600), Some(secs(3600)));
+        assert_eq!(time_left(&rule(0), 1_800_000_000), Some(secs(3600)));
+        assert_eq!(time_left(&rule(20_000), 10_000), Some(secs(3600)));
+        let mut off = rule(10_000);
+        off.enabled = false;
+        assert_eq!(time_left(&off, 10_100), None);
+        assert_eq!(time_left(&temp_rule("r", "always"), 10_100), None);
+        assert_eq!(time_left(&temp_rule("r", "until restart"), 10_100), None);
+    }
+
+    /// Only the node a notification was sent to answers it.
+    #[tokio::test]
+    async fn replies_of_other_nodes_are_ignored() {
+        let nodes = Nodes::new(Bus::new());
+        nodes.subscribe("n1", &Default::default());
+        nodes.subscribe("n2", &Default::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        nodes.set_notifier("n1", Some(tx));
+        let (tx2, _rx2) = mpsc::channel(4);
+        nodes.set_notifier("n2", Some(tx2));
+        let n = nodes.clone();
+        let mut job = tokio::spawn(async move {
+            n.request("n1", Default::default(), std::time::Duration::from_secs(5))
+                .await
+        });
+        let sent = rx.recv().await.unwrap().unwrap();
+        let reply = |data: &str| pb::NotificationReply {
+            id: sent.id,
+            code: pb::NotificationReplyCode::Ok as i32,
+            data: data.into(),
+        };
+        nodes.on_reply("n2", reply("from n2"));
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), &mut job).await;
+        assert!(waiting.is_err(), "answered by another node: {waiting:?}");
+        nodes.on_reply("n1", reply("from n1"));
+        assert_eq!(job.await.unwrap().unwrap().data, "from n1");
     }
 
     #[test]

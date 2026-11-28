@@ -124,10 +124,21 @@ pub fn dump(family: u8, proto: u8) -> io::Result<Vec<Socket>> {
     Ok(msgs.iter().filter_map(|m| parse_socket(m)).collect())
 }
 
-/// Dumps the sockets matching the given source port.
+/// Dumps the sockets bound to the given source port. The kernel filters a
+/// dump by `idiag_sport` when it is set, so only those sockets are copied
+/// to userspace (this runs for every new connection); the result is checked
+/// again, should a diag module ignore the port.
 pub fn get(family: u8, proto: u8, src_port: u16) -> io::Result<Vec<Socket>> {
-    Ok(dump(family, proto)?
-        .into_iter()
+    let mut nl = Netlink::open(NETLINK_INET_DIAG)?;
+    let id = sockid(src_port, 0, None, None, 0, [INET_DIAG_NOCOOKIE; 2]);
+    let msgs = nl.request(
+        SOCK_DIAG_BY_FAMILY,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        &request(family, proto, TCP_ALL, &id),
+    )?;
+    Ok(msgs
+        .iter()
+        .filter_map(|m| parse_socket(m))
         .filter(|s| s.src_port == src_port)
         .collect())
 }
@@ -249,14 +260,35 @@ pub fn get_socket_info_by_inode(inode: u32) -> Option<Socket> {
     None
 }
 
-/// Destroys the socket(s) of a connection, used for `reject` verdicts.
-pub fn kill_socket(proto: &str, _src: &IpAddr, src_port: u16, _dst: &IpAddr, dst_port: u16) {
+/// Whether `s` is the socket of the connection `src:src_port -> dst:dst_port`.
+/// The ports alone don't tell: the kernel gives the same source port to
+/// connections to different destinations, of any process.
+fn is_connection(s: &Socket, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) -> bool {
+    s.src_port == src_port
+        && s.dst_port == dst_port
+        && same_ip(&s.dst, dst)
+        && (same_ip(&s.src, src) || s.src.is_unspecified())
+}
+
+/// Destroys the socket of a connection, used for `reject` verdicts.
+pub fn kill_socket(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) {
     let (family, ipproto) = proto_params(proto);
-    if let Ok(list) = get(family, ipproto, src_port) {
-        for s in list.iter().filter(|s| s.dst_port == dst_port) {
+    let mut families = vec![family];
+    // IPv4 traffic of dual-stack (AF_INET6) sockets is only listed there.
+    if family == libc::AF_INET as u8 && crate::core::ipv6_enabled() {
+        families.push(libc::AF_INET6 as u8);
+    }
+    for family in families {
+        let list = get(family, ipproto, src_port).unwrap_or_default();
+        let mut found = false;
+        for s in list.iter().filter(|s| is_connection(s, src, src_port, dst, dst_port)) {
+            found = true;
             if let Err(e) = kill(family, ipproto, s) {
                 crate::debug!("Unable to kill socket: {}, {}, {}", src_port, dst_port, e);
             }
+        }
+        if found {
+            break;
         }
     }
 }
@@ -317,5 +349,59 @@ mod tests {
             proto_params("udplite6"),
             (libc::AF_INET6 as u8, libc::IPPROTO_UDPLITE as u8)
         );
+    }
+
+    fn socket(src: &str, src_port: u16, dst: &str, dst_port: u16) -> Socket {
+        let (src, dst): (IpAddr, IpAddr) = (src.parse().unwrap(), dst.parse().unwrap());
+        Socket {
+            family: if src.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET } as u8,
+            state: 1,
+            src_port,
+            dst_port,
+            src,
+            dst,
+            interface: 0,
+            cookie: [0; 2],
+            uid: 1000,
+            inode: 1,
+        }
+    }
+
+    /// A rejected connection must not take down another one that merely
+    /// shares its ports (same source port towards another host).
+    #[test]
+    fn kill_matches_the_addresses_too() {
+        let src: IpAddr = "10.0.0.2".parse().unwrap();
+        let dst: IpAddr = "203.0.113.7".parse().unwrap();
+        let is = |s: &Socket| is_connection(s, &src, 40000, &dst, 443);
+        assert!(is(&socket("10.0.0.2", 40000, "203.0.113.7", 443)));
+        assert!(!is(&socket("10.0.0.2", 40000, "198.51.100.9", 443)));
+        assert!(!is(&socket("10.0.0.3", 40000, "203.0.113.7", 443)));
+        assert!(!is(&socket("10.0.0.2", 40001, "203.0.113.7", 443)));
+        assert!(!is(&socket("10.0.0.2", 40000, "203.0.113.7", 80)));
+        // IPv4 over a dual-stack socket
+        assert!(is(&socket("::ffff:10.0.0.2", 40000, "::ffff:203.0.113.7", 443)));
+        assert!(!is(&socket("::ffff:10.0.0.2", 40000, "::ffff:198.51.100.9", 443)));
+        // listening / unconnected sockets are never the connection
+        assert!(!is(&socket("0.0.0.0", 40000, "0.0.0.0", 0)));
+    }
+
+    /// `get` asks the kernel for one source port and returns the same
+    /// sockets as filtering a full dump.
+    #[test]
+    fn get_filters_by_source_port() {
+        let (fam, tcp) = (libc::AF_INET as u8, libc::IPPROTO_TCP as u8);
+        if dump(fam, tcp).is_err() {
+            return; // no inet_diag here (restricted sandbox)
+        }
+        let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let got = get(fam, tcp, pa).unwrap();
+        assert!(!got.is_empty(), "the listener of port {pa} is listed");
+        assert!(got.iter().all(|s| s.src_port == pa));
+        assert!(get(fam, tcp, pb).unwrap().iter().all(|s| s.src_port == pb));
+        let expected = dump(fam, tcp).unwrap().into_iter().filter(|s| s.src_port == pa).count();
+        assert_eq!(got.len(), expected);
     }
 }

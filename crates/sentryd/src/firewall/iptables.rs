@@ -46,13 +46,17 @@ fn nfqueue(queue_num: u16, bypass: bool) -> Vec<String> {
     v
 }
 
-/// `-I INPUT -p udp --sport 53 -j NFQUEUE --queue-num N [--queue-bypass]`
+/// `-t mangle -I INPUT -p udp --sport 53 -j NFQUEUE --queue-num N [--queue-bypass]`
+///
+/// In the mangle table: a packet the daemon accepts goes on with the next
+/// table of the hook, so queued from `filter` it would skip the rules (and
+/// the policy) of the filter INPUT chain.
 pub fn dns_rule(queue_num: u16, bypass: bool) -> IptRule {
     let mut spec = strings(&["-p", "udp", "--sport", "53"]);
     spec.extend(comment(INTERCEPTION_KEY));
     spec.extend(nfqueue(queue_num, bypass));
     IptRule {
-        table: "filter".to_string(),
+        table: "mangle".to_string(),
         chain: "INPUT".to_string(),
         spec,
     }
@@ -280,7 +284,7 @@ mod tests {
     fn interception_rules() {
         assert_eq!(
             join(&dns_rule(0, true).args("-I")),
-            "-t filter -I INPUT -p udp --sport 53 -m comment --comment opensnitch-key-interception \
+            "-t mangle -I INPUT -p udp --sport 53 -m comment --comment opensnitch-key-interception \
              -j NFQUEUE --queue-num 0 --queue-bypass"
         );
         assert_eq!(

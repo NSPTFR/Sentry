@@ -60,9 +60,14 @@ ColumnLayout {
     /// Upstream's regular expressions for the LAN and MULTICAST source
     /// aliases (OpenSnitch daemons only take network aliases for
     /// destinations); they must match upstream's byte for byte.
+    /// Plain literals (every backslash doubled), not String.raw`...`:
+    /// with Qt 6.10 the tagged templates of this binding failed for some
+    /// rows ("TypeError: Value is undefined and could not be converted to
+    /// an object": the row then shows no value) and crashed once, in
+    /// QV4::Value::toObject.
     readonly property var aliasRegexps: ({
-        LAN: String.raw`^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.1[6-9]\.\d+\.\d+|172\.2[0-9]\.\d+\.\d+|172\.3[0-1]+\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|f[cde].*::.*)$`,
-        MULTICAST: String.raw`^(2[32][23459]\.\d{1,3}\.\d{1,3}\.\d{1,3})$`
+        LAN: "^(127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|169\\.254\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.1[6-9]\\.\\d+\\.\\d+|172\\.2[0-9]\\.\\d+\\.\\d+|172\\.3[0-1]+\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|::1|f[cde].*::.*)$",
+        MULTICAST: "^(2[32][23459]\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$"
     })
     readonly property string regexpHint: qsTr("This looks like a regular expression: turn on “.*” to use one.")
 
@@ -75,38 +80,22 @@ ColumnLayout {
         row.showText()
     }
 
-    /// Puts row.text into the visible field.
+    /// Puts row.text into the field.
     function showText() {
-        if (row.hasPresets) {
-            presetField.editText = row.text
-        } else {
-            textField.text = row.text
-        }
+        textField.text = row.text
     }
 
-    /// Fills the presets, keeping the value: a new model resets the text
-    /// of the combo box, which must not count as an edit.
-    property bool _syncing: false
-    function applyPresets() {
-        row._syncing = true
-        presetField.model = row.presets
-        presetField.currentIndex = -1
-        row.showText()
-        row._syncing = false
-    }
-
-    // presets of a local node come and go with the node chosen
-    onPresetsChanged: {
-        if (row.ready) {
-            row.applyPresets()
-        }
+    /// The presets menu's items, filled when it opens (the presets of a
+    /// local node come and go with the node chosen).
+    property var menuPresets: []
+    function openPresets() {
+        row.menuPresets = row.presets
+        presetMenu.popup(presetButton, 0, presetButton.height)
     }
 
     function focusField() {
         if (row.isEnv) {
             envField.forceActiveFocus()
-        } else if (row.hasPresets) {
-            presetField.forceActiveFocus()
         } else if (row.spec) {
             textField.forceActiveFocus()
         } else {
@@ -369,19 +358,15 @@ ColumnLayout {
         return ""
     }
 
-    /// Inputs filled from `original`: later changes come from the user.
-    property bool ready: false
-
     Component.onCompleted: {
         row.load()
-        row.applyPresets()
+        row.showText()
         envField.text = row.envName
-        row.ready = true
     }
 
     // ---- UI -------------------------------------------------------------------
 
-    QQC2.Label {
+    PlainLabel {
         Layout.fillWidth: true
         text: row.spec ? row.spec.label : qsTr("Unsupported condition")
         elide: Text.ElideRight
@@ -408,7 +393,7 @@ ColumnLayout {
 
         QQC2.TextField {
             id: textField
-            visible: row.spec !== null && !row.hasPresets
+            visible: row.spec !== null
             Layout.fillWidth: true
             placeholderText: row.spec ? row.spec.placeholder || "" : ""
             font: Kirigami.Theme.fixedWidthFont
@@ -420,27 +405,30 @@ ColumnLayout {
             onAccepted: row.accepted()
         }
 
-        QQC2.ComboBox {
-            id: presetField
+        // The values offered for this kind: a menu beside the field, not an
+        // editable combo box. That one completes what is typed with the
+        // first value starting like it, and Enter then saves the completed
+        // text ("192.168.1.1" became "192.168.1.105", an address of this
+        // host): the field must hold what was typed, nothing else.
+        QQC2.ToolButton {
+            id: presetButton
             visible: row.hasPresets
-            Layout.fillWidth: true
-            editable: true
-            currentIndex: -1
-            // set by applyPresets()
-            model: []
-            font: Kirigami.Theme.fixedWidthFont
-            Accessible.name: row.spec ? row.spec.label : ""
-            onEditTextChanged: {
-                if (row.ready && !row._syncing && editText !== row.text) {
-                    row.text = editText
-                    row.dirty = true
-                }
-            }
-            onAccepted: row.accepted()
+            icon.name: "view-list-details"
+            text: qsTr("Choose a value")
+            display: QQC2.AbstractButton.IconOnly
+            QQC2.ToolTip.text: text
+            QQC2.ToolTip.visible: hovered
+            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+            onClicked: row.openPresets()
+        }
+        Item {
+            // so the fields of all rows line up
+            visible: !presetButton.visible
+            Layout.preferredWidth: presetButton.implicitWidth
         }
 
         // The unsupported operator, shown as is.
-        QQC2.Label {
+        PlainLabel {
             visible: row.spec === null
             Layout.fillWidth: true
             text: row.original ? [row.original.operand, row.original.type, row.original.type === "list"
@@ -523,7 +511,7 @@ ColumnLayout {
         }
     }
 
-    QQC2.Label {
+    PlainLabel {
         visible: row.errorVisible
         Layout.fillWidth: true
         text: row.error
@@ -532,12 +520,29 @@ ColumnLayout {
         font: Kirigami.Theme.smallFont
     }
 
-    QQC2.Label {
+    PlainLabel {
         visible: !row.errorVisible && row.note.length > 0
         Layout.fillWidth: true
         text: row.note
         color: Kirigami.Theme.neutralTextColor
         wrapMode: Text.Wrap
         font: Kirigami.Theme.smallFont
+    }
+
+    QQC2.Menu {
+        id: presetMenu
+        Instantiator {
+            model: row.menuPresets
+            delegate: QQC2.MenuItem {
+                required property var modelData
+                text: Format.plain(modelData)
+                onTriggered: {
+                    row.setText(modelData)
+                    textField.forceActiveFocus()
+                }
+            }
+            onObjectAdded: (index, object) => presetMenu.insertItem(index, object)
+            onObjectRemoved: (index, object) => presetMenu.removeItem(object)
+        }
     }
 }

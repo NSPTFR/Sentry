@@ -197,10 +197,10 @@ Kirigami.Dialog {
     readonly property var nodeChoices: {
         const list = root.nodes.map(n => ({
             addr: n.addr,
-            text: n.name ? qsTr("%1 (%2)").arg(n.name).arg(n.addr) : n.addr
+            text: Format.plain(n.name ? qsTr("%1 (%2)").arg(n.name).arg(n.addr) : n.addr)
         }))
         if (root.origNode && !list.some(n => n.addr === root.origNode)) {
-            list.push({ addr: root.origNode, text: qsTr("%1 (not connected)").arg(root.origNode) })
+            list.push({ addr: root.origNode, text: Format.plain(qsTr("%1 (not connected)").arg(root.origNode)) })
         }
         return list
     }
@@ -497,9 +497,9 @@ Kirigami.Dialog {
         Api.request("rules.save", args, (ok, res) => {
             if (ok) {
                 const w = applicationWindow()
-                w.showPassiveNotification(w.plainText(editing
+                w.notify(editing
                     ? qsTr("Rule “%1” saved").arg(b.rule.name)
-                    : qsTr("Rule “%1” created").arg(b.rule.name)))
+                    : qsTr("Rule “%1” created").arg(b.rule.name))
                 root.saved(target, b.rule.name)
             }
             if (session !== root._session || !root.opened) {
@@ -551,11 +551,11 @@ Kirigami.Dialog {
             visible: text.length > 0
             type: root.message.length > 0 || root.ruleError.length > 0
                 ? Kirigami.MessageType.Error : Kirigami.MessageType.Warning
-            text: root.message.length > 0
+            text: Format.plain(root.message.length > 0
                 ? qsTr("The rule could not be applied: %1").arg(root.message)
                 : root.nodeChoices.length === 0
                     ? qsTr("No node is connected: rules can only be saved to a connected node.")
-                    : root.ruleError
+                    : root.ruleError)
         }
 
         Kirigami.FormLayout {
@@ -578,7 +578,7 @@ Kirigami.Dialog {
                 checked: root.applyAll
                 onToggled: root.applyAll = checked
             }
-            QQC2.Label {
+            PlainLabel {
                 visible: root.editing && !root.applyAll && root.node !== root.origNode
                 Layout.fillWidth: true
                 text: qsTr("Saving copies the rule to this node. It stays on %1 as it is.").arg(root.nodeLabel(root.origNode))
@@ -601,7 +601,7 @@ Kirigami.Dialog {
                     onTextEdited: root.nameTouched = true
                     onAccepted: root.save()
                 }
-                QQC2.Label {
+                PlainLabel {
                     visible: root.nameError.length > 0 && (root.nameTouched || root.showErrors)
                     Layout.fillWidth: true
                     text: root.nameError
@@ -697,7 +697,7 @@ Kirigami.Dialog {
                     id: matchRow
                     Layout.fillWidth: true
                     spacing: 0
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         text: conditions.count > 1
                             ? qsTr("Connections meeting all of these %n conditions", "", conditions.count)
@@ -749,7 +749,7 @@ Kirigami.Dialog {
                     Accessible.description: root.conditionsError
                     onClicked: addMenu.popup(addButton, 0, addButton.height)
                 }
-                QQC2.Label {
+                PlainLabel {
                     visible: root.conditionsError.length > 0
                     Layout.fillWidth: true
                     text: root.conditionsError

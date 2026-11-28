@@ -89,7 +89,7 @@ Kirigami.Dialog {
             const h = hooks.indexOf(String(c.Hook).toLowerCase())
             return h < 0 ? hooks.length : h
         }
-        return root.chains.slice().sort((a, b) => rank(a) - rank(b)).map(c => Object.assign({ label: root.chainLabel(c) }, c))
+        return root.chains.slice().sort((a, b) => rank(a) - rank(b)).map(c => Object.assign({ label: Format.plain(root.chainLabel(c)) }, c))
     }
     readonly property var currentChain: root.chains.find(c => c.key === root.chainKey) || null
 
@@ -328,15 +328,17 @@ Kirigami.Dialog {
     }
 
     /// A model row for a received statement (kept raw when the editor
-    /// cannot represent it).
+    /// cannot represent it). `sOrig` is the statement itself: its row saves
+    /// it as it is until it is edited (see FirewallStatementRow.original).
     function decode(st) {
         const d = statementCatalogue.decode(st)
-        return d ? { sType: d.type, sOpts: d.opts, sOp: d.op, sValue: d.value, sRaw: "" }
-                 : { sType: "", sOpts: "", sOp: "==", sValue: "", sRaw: JSON.stringify(st) }
+        return d ? { sType: d.type, sOpts: d.opts, sOp: d.op, sValue: d.value, sRaw: "", sOrig: JSON.stringify(st) }
+                 : { sType: "", sOpts: "", sOp: "==", sValue: "", sRaw: JSON.stringify(st), sOrig: "" }
     }
 
     function addStatement(type) {
-        statements.append({ sType: type, sOpts: statementCatalogue.defaultOpts(type), sOp: "==", sValue: "", sRaw: "" })
+        statements.append({ sType: type, sOpts: statementCatalogue.defaultOpts(type), sOp: "==", sValue: "", sRaw: "",
+            sOrig: "" })
         root.edited()
         Qt.callLater(() => {
             const row = statementRepeater.itemAt(statements.count - 1)
@@ -607,7 +609,7 @@ Kirigami.Dialog {
         }
         const rule = root._submitted
         if (ok || kind === "others") {
-            applicationWindow().showPassiveNotification(kind === "others"
+            applicationWindow().notify(kind === "others"
                 ? qsTr("Rule saved, but other rules of this node have errors")
                 : root.editing ? qsTr("Firewall rule saved") : qsTr("Firewall rule added"), kind === "others" ? "long" : "short")
             root.close()
@@ -703,11 +705,11 @@ Kirigami.Dialog {
             Layout.fillWidth: true
             visible: text.length > 0
             type: root.message.length > 0 ? root.messageType : Kirigami.MessageType.Warning
-            text: root.message.length > 0 ? root.message
+            text: Format.plain(root.message.length > 0 ? root.message
                 : root.chains.length === 0 ? qsTr("This node has no firewall chain: rules can't be added.")
                 : root.mode === "service-in" && !root.currentChain ? qsTr("This node has no “filter_input” chain to add the rule to.")
                 : root.mode === "service-out" && !root.currentChain ? qsTr("This node has no “mangle_output” chain to add the rule to.")
-                : ""
+                : "")
         }
 
         Kirigami.FormLayout {
@@ -717,7 +719,7 @@ Kirigami.Dialog {
             enabled: !root.busy
             twinFormLayouts: [actionForm]
 
-            QQC2.Label {
+            PlainLabel {
                 Kirigami.FormData.label: qsTr("Node:")
                 visible: root.multiNode
                 text: root.nodeLabel
@@ -762,14 +764,14 @@ Kirigami.Dialog {
                 }
                 Accessible.name: qsTr("Chain")
             }
-            QQC2.Label {
+            PlainLabel {
                 Kirigami.FormData.label: qsTr("Chain:")
                 visible: root.editing || root.service
                 Layout.fillWidth: true
                 text: root.currentChain ? root.chainLabel(root.currentChain) : qsTr("None")
                 elide: Text.ElideRight
             }
-            QQC2.Label {
+            PlainLabel {
                 visible: !root.editing && !root.service && root.currentChain !== null
                 Layout.fillWidth: true
                 Layout.preferredWidth: Kirigami.Units.gridUnit * 20
@@ -784,7 +786,7 @@ Kirigami.Dialog {
             Layout.fillWidth: true
             Layout.topMargin: Kirigami.Units.smallSpacing
             spacing: Kirigami.Units.smallSpacing
-            Kirigami.Heading {
+            PlainHeading {
                 level: 4
                 text: root.service ? qsTr("Service") : qsTr("Match")
             }
@@ -796,7 +798,7 @@ Kirigami.Dialog {
             }
         }
 
-        QQC2.Label {
+        PlainLabel {
             Layout.fillWidth: true
             Layout.preferredWidth: Kirigami.Units.gridUnit * 20
             wrapMode: Text.Wrap
@@ -820,6 +822,7 @@ Kirigami.Dialog {
                 required property string sOp
                 required property string sValue
                 required property string sRaw
+                required property string sOrig
 
                 Layout.fillWidth: true
                 enabled: !root.busy
@@ -829,6 +832,7 @@ Kirigami.Dialog {
                 initOp: sOp
                 initValue: sValue
                 raw: sRaw.length > 0 ? JSON.parse(sRaw) : null
+                original: sOrig.length > 0 ? JSON.parse(sOrig) : null
                 fixedType: root.service
                 removable: !root.service
                 showErrors: root.showErrors
@@ -857,7 +861,7 @@ Kirigami.Dialog {
             Layout.topMargin: Kirigami.Units.smallSpacing
             visible: !root.service
             spacing: Kirigami.Units.smallSpacing
-            Kirigami.Heading {
+            PlainHeading {
                 level: 4
                 text: qsTr("Action")
             }
@@ -895,7 +899,7 @@ Kirigami.Dialog {
                 Layout.fillWidth: true
                 Layout.preferredWidth: Kirigami.Units.gridUnit * 20
                 spacing: Kirigami.Units.smallSpacing
-                QQC2.Label {
+                PlainLabel {
                     visible: root.params !== null && root.params.prefix.length > 0
                     text: root.params ? root.params.prefix : ""
                     font.family: Kirigami.Theme.fixedWidthFont.family
@@ -924,7 +928,7 @@ Kirigami.Dialog {
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
             }
-            QQC2.Label {
+            PlainLabel {
                 Layout.fillWidth: true
                 Layout.preferredWidth: Kirigami.Units.gridUnit * 20
                 visible: root.params !== null && root.paramsResult.error !== undefined && (root.paramsTouched || root.showErrors)
@@ -934,7 +938,7 @@ Kirigami.Dialog {
                 font: Kirigami.Theme.smallFont
             }
 
-            QQC2.Label {
+            PlainLabel {
                 visible: root.advice.length > 0
                 Layout.fillWidth: true
                 Layout.preferredWidth: Kirigami.Units.gridUnit * 20
@@ -948,7 +952,7 @@ Kirigami.Dialog {
             Layout.fillWidth: true
             Layout.topMargin: Kirigami.Units.smallSpacing
             spacing: Kirigami.Units.smallSpacing
-            Kirigami.Heading {
+            PlainHeading {
                 level: 4
                 text: qsTr("Preview")
             }
@@ -971,7 +975,7 @@ Kirigami.Dialog {
             ColumnLayout {
                 anchors.fill: parent
                 spacing: Kirigami.Units.smallSpacing
-                QQC2.Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 10
                     text: root.currentChain
@@ -983,7 +987,7 @@ Kirigami.Dialog {
                     font: Kirigami.Theme.smallFont
                     elide: Text.ElideRight
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 10
                     text: root.preview
@@ -992,7 +996,7 @@ Kirigami.Dialog {
                     opacity: root.service || enabledCheck.checked ? 1 : 0.6
                     Accessible.name: qsTr("Preview")
                 }
-                QQC2.Label {
+                PlainLabel {
                     visible: !root.service && !enabledCheck.checked
                     text: qsTr("Disabled: the daemon does not apply it.")
                     color: Kirigami.Theme.neutralTextColor
@@ -1034,7 +1038,7 @@ Kirigami.Dialog {
             model: statementCatalogue.types.filter(t => t.group === typeMenu.group)
             delegate: QQC2.MenuItem {
                 required property var modelData
-                text: modelData.label
+                text: Format.plain(modelData.label)
                 onTriggered: root.addStatement(modelData.key)
             }
             onObjectAdded: (index, object) => typeMenu.insertItem(index, object)
@@ -1076,7 +1080,7 @@ Kirigami.Dialog {
             model: root.params && root.params.suggestions ? root.params.suggestions : []
             delegate: QQC2.MenuItem {
                 required property string modelData
-                text: modelData
+                text: Format.plain(modelData)
                 onTriggered: {
                     paramsField.text = modelData
                     root.paramsTouched = true

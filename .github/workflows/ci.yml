@@ -25,10 +25,28 @@ jobs:
           cargo build
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
           sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+          sudo which nft >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq nftables; }
+          sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables
       - name: End-to-end daemon <-> GUI protocol test (network namespace)
         run: |
           cargo build -p sentryd -p sentry-ui-core --examples
           sudo unshare --net --fork scripts/e2e-gui.sh target/debug
+      - name: Installation script (the daemon, not started)
+        run: |
+          scripts/install.sh --no-gui --no-start --bin-dir target/debug
+          test -x /usr/local/bin/sentryd
+          test -f /etc/opensnitchd/rules/000-allow-localhost.json
+          # a second run leaves the configuration and the rules as they are
+          echo '{"DefaultAction":"deny"}' | sudo tee /etc/opensnitchd/default-config.json > /dev/null
+          sudo rm /etc/opensnitchd/rules/000-allow-localhost.json
+          scripts/install.sh --no-gui --no-start --bin-dir target/debug
+          grep -q '"deny"' /etc/opensnitchd/default-config.json
+          test ! -e /etc/opensnitchd/rules/000-allow-localhost.json
+          # removing keeps the configuration
+          scripts/install.sh uninstall
+          test ! -e /usr/local/bin/sentryd
+          test ! -e /etc/systemd/system/sentryd.service
+          test -f /etc/opensnitchd/default-config.json
 
   gui:
     runs-on: ubuntu-latest
@@ -71,9 +89,10 @@ jobs:
           QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots" \
             --settings "$T/settings.json" --socket "unix://$T/osui.sock"
-          # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's style
+          # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's
+          # style. Without screenshots: the fast run.
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
-            ./target/debug/sentry-ui --selftest --screenshots "$T" \
+            ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/osui.sock"
           kill $DEMO
       - uses: actions/upload-artifact@v4

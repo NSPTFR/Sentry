@@ -73,7 +73,47 @@ pub struct Process {
     pub tree: Vec<(String, u32)>,
     /// Process start time (clock ticks since boot), used to detect PID reuse.
     pub start_time: u64,
+    /// What the pid was running when these details were read, used to
+    /// detect an `exec`.
+    pub image: Image,
     pub checksums: RwLock<HashMap<String, String>>,
+}
+
+/// The program a pid runs, in what is cheap to read: the process cache
+/// compares it at every lookup. An `exec` keeps the pid and its start time,
+/// but maps a new stack (another address at each exec, unless address
+/// randomization is off) and changes the exe link or the command line when
+/// it starts another program.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// start_stack, arg_start and env_end of /proc/<pid>/stat.
+    layout: [u64; 3],
+    exe: Option<std::path::PathBuf>,
+    cmdline: Vec<u8>,
+}
+
+impl Image {
+    /// A process that is exiting has no memory left to tell what it ran.
+    fn is_gone(&self) -> bool {
+        self.exe.is_none() && self.cmdline.is_empty() && self.layout == [0; 3]
+    }
+
+    /// Whether a process that ran `self` and now shows `now` is still the
+    /// same program.
+    pub fn still(&self, now: &Image) -> bool {
+        self == now || now.is_gone()
+    }
+}
+
+/// Start time and image of `pid` as of now, None once it is gone.
+pub fn identity(pid: i64) -> Option<(u64, Image)> {
+    let stat = Stat::read(pid)?;
+    let image = Image {
+        layout: stat.layout,
+        exe: std::fs::read_link(proc_path(pid, "exe")).ok(),
+        cmdline: std::fs::read(proc_path(pid, "cmdline")).unwrap_or_default(),
+    };
+    Some((stat.start_time, image))
 }
 
 fn proc_path(pid: i64, what: &str) -> String {
@@ -103,6 +143,12 @@ impl Process {
     pub fn read_details(&mut self) -> Result<(), String> {
         if self.pid == std::process::id() as i64 {
             return Ok(());
+        }
+        // First: should the process exec while the rest is read, the next
+        // lookup finds another image and reads the details again.
+        if let Some((start, image)) = identity(self.pid) {
+            self.start_time = start;
+            self.image = image;
         }
         self.read_comm();
         if !self.is_alive() && self.comm.is_empty() {
@@ -338,14 +384,37 @@ impl Process {
     }
 }
 
+/// The fields of /proc/<pid>/stat this daemon uses.
+struct Stat {
+    ppid: i64,
+    start_time: u64,
+    /// start_stack, arg_start, env_end (0 for kernel threads).
+    layout: [u64; 3],
+}
+
+impl Stat {
+    fn read(pid: i64) -> Option<Stat> {
+        Stat::parse(&std::fs::read_to_string(proc_path(pid, "stat")).ok()?)
+    }
+
+    fn parse(data: &str) -> Option<Stat> {
+        // comm may contain spaces and parens: parse after the last ')'.
+        let rest = &data[data.rfind(')')? + 1..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // fields[0]=state, [1]=ppid, ..., [19]=starttime, [25]=startstack,
+        // [45]=arg_start, [48]=env_end
+        let addr = |i: usize| fields.get(i).and_then(|f| f.parse().ok()).unwrap_or(0);
+        Some(Stat {
+            ppid: fields.get(1)?.parse().ok()?,
+            start_time: fields.get(19)?.parse().ok()?,
+            layout: [addr(25), addr(45), addr(48)],
+        })
+    }
+}
+
 /// Returns (ppid, starttime) from /proc/<pid>/stat.
 pub fn read_stat(pid: i64) -> Option<(i64, u64)> {
-    let data = std::fs::read_to_string(proc_path(pid, "stat")).ok()?;
-    // comm may contain spaces and parens: parse after the last ')'.
-    let rest = &data[data.rfind(')')? + 1..];
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // fields[0]=state, [1]=ppid, ..., [19]=starttime
-    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    Stat::read(pid).map(|s| (s.ppid, s.start_time))
 }
 
 fn hash_file(path: &str, algo: &str) -> Option<String> {
@@ -423,6 +492,101 @@ mod tests {
         p.compute_checksums(&[HASH_MD5, HASH_SHA1]);
         assert_eq!(p.checksum(HASH_MD5).unwrap().len(), 32);
         assert_eq!(p.checksum(HASH_SHA1).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn stat_fields() {
+        // comm with spaces and parentheses, fields as of proc(5)
+        let mut f: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+        f[0] = "S".into();
+        let s = Stat::parse(&format!("4242 (a b) c) {}", f.join(" "))).unwrap();
+        assert_eq!((s.ppid, s.start_time), (4, 22));
+        assert_eq!(s.layout, [28, 48, 51]);
+        // short lines of old kernels: no layout, the rest still reads
+        let s = Stat::parse(&format!("1 (x) {}", f[..20].join(" "))).unwrap();
+        assert_eq!((s.ppid, s.start_time, s.layout), (4, 22, [0; 3]));
+        assert!(Stat::parse("garbage").is_none());
+    }
+
+    fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timeout waiting for {what}");
+    }
+
+    /// Waits until the image of `pid` stops changing. During an `exec` the
+    /// kernel switches the exe link first and sets the stack layout and the
+    /// command line a little later: a read in between is a half-made image.
+    fn settle(pid: i64) {
+        let last = std::cell::RefCell::new(None);
+        let same = std::cell::Cell::new(0);
+        wait_for("a settled image", || {
+            let now = identity(pid);
+            same.set(if now.is_some() && now == *last.borrow() {
+                same.get() + 1
+            } else {
+                0
+            });
+            *last.borrow_mut() = now;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            same.get() >= 3
+        });
+    }
+
+    /// A process that replaces itself with another program (same pid, same
+    /// start time) is not taken for the program it was.
+    #[test]
+    fn exec_is_noticed() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read x; exec sleep 300"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i64;
+        let exe = || std::fs::read_link(proc_path(pid, "exe")).unwrap_or_default();
+        let shell = std::fs::canonicalize("/bin/sh").unwrap();
+        wait_for("the shell", || exe() == shell);
+        settle(pid);
+        let before = find_process(pid, false).unwrap();
+        assert_eq!(before.path, shell.to_string_lossy());
+        assert!(
+            Arc::ptr_eq(&before, &find_process(pid, false).unwrap()),
+            "unchanged: served from the cache"
+        );
+        // let the shell go on to its exec
+        drop(child.stdin.take());
+        wait_for("the exec", || exe() != shell);
+        settle(pid);
+        let after = find_process(pid, false).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(after.path, before.path);
+        assert_eq!(after.args.last().map(String::as_str), Some("300"));
+        assert_eq!(after.start_time, before.start_time);
+    }
+
+    /// The details of a process that is exiting (no exe link, no command
+    /// line any more) are kept: its last packets are still its own.
+    #[test]
+    fn exiting_process_keeps_its_details() {
+        let mut child = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let pid = child.id() as i64;
+        wait_for("sleep", || {
+            std::fs::read(proc_path(pid, "cmdline")).is_ok_and(|c| c.starts_with(b"sleep"))
+        });
+        let before = find_process(pid, false).unwrap();
+        assert!(before.path.ends_with("sleep"), "{}", before.path);
+        let _ = child.kill();
+        // not waited for yet: a zombie
+        wait_for("the zombie", || std::fs::read_link(proc_path(pid, "exe")).is_err());
+        let zombie = cache::get(pid).expect("still cached");
+        let _ = child.wait();
+        assert!(Arc::ptr_eq(&before, &zombie));
+        assert!(cache::get(pid).is_none(), "gone once reaped");
     }
 
     #[test]

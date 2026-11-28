@@ -23,6 +23,9 @@ const QML_FILES: &[&str] = &[
     "qml/components/RulesConditionRow.qml",
     "qml/components/FirewallStatements.qml",
     "qml/components/FirewallStatementRow.qml",
+    "qml/components/PlainLabel.qml",
+    "qml/components/PlainHeading.qml",
+    "qml/components/PlainSelectableLabel.qml",
     "qml/pages/AboutSentryPage.qml",
 ];
 
@@ -34,6 +37,8 @@ fn main() {
         .fold(QmlModule::new("org.sentry.ui"), |m, f| m.qml_file(f));
     CxxQtBuilder::new_qml_module(module)
         .qt_module("Widgets")
+        // QNetworkAccessManager: the engine's is replaced (cpp/app.cpp)
+        .qt_module("Network")
         .qt_module("Quick")
         .qt_module("QuickControls2")
         .files(["src/bridge/backend.rs", "src/bridge/listmodel.rs"])
@@ -41,4 +46,8 @@ fn main() {
         .cpp_file("cpp/desktopinfo.h")
         .cpp_file("cpp/app.cpp")
         .build();
+    // app.cpp (in the generated static library, linked after the -l flags
+    // cxx-qt-build emits) needs QApplication. With `--as-needed` the linker
+    // drops libQt6Widgets when it meets it first: link it again, last.
+    println!("cargo:rustc-link-arg=-lQt6Widgets");
 }

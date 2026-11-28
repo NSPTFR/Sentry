@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
@@ -32,19 +31,19 @@ Kirigami.ScrollablePage {
                 spacing: Kirigami.Units.smallSpacing
                 Layout.fillWidth: true
 
-                Kirigami.Heading {
+                PlainHeading {
                     text: "Sentry"
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
-                Kirigami.Heading {
+                PlainHeading {
                     level: 3
                     type: Kirigami.Heading.Type.Secondary
                     text: qsTr("Interactive application firewall for KDE Plasma")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
-                QQC2.Label {
+                PlainLabel {
                     text: qsTr("Sentry asks what to do when an application connects to the network, and remembers your answers as rules. It works with Sentry and OpenSnitch daemons.")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
@@ -60,7 +59,7 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
 
             // Selectable, to paste it into a bug report.
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Version:")
                 text: page.version
                 Accessible.name: qsTr("Version %1").arg(page.version)

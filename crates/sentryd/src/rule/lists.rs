@@ -140,8 +140,9 @@ pub fn load_snapshot(dir: &str, kind: ListKind, sensitive: bool) -> Snapshot {
             }
             ListKind::Ips | ListKind::Nets => {
                 for l in lines(&raw) {
-                    if l.parse::<IpAddr>().is_ok() {
-                        snap.exact.insert(l.to_string());
+                    if let Ok(ip) = l.parse::<IpAddr>() {
+                        // as looked up: an address has several spellings
+                        snap.exact.insert(ip.to_string());
                     } else if let Some(net) = parse_net(l) {
                         snap.nets.push(net);
                     } else if kind == ListKind::Nets {
@@ -328,6 +329,14 @@ mod tests {
         assert!(m.matches_ip(&"1.2.3.4".parse().unwrap()));
         assert!(m.matches_ip(&"2001:db8::1".parse().unwrap()));
         assert!(!m.matches_ip(&"8.8.8.8".parse().unwrap()));
+
+        // addresses match whatever their spelling in the list
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ips.list"), "2001:0DB8::0001\n2001:db8:0:0:0:0:0:2\n").unwrap();
+        let m = ListsMonitor::start(dir.path().to_str().unwrap(), ListKind::Ips, false);
+        assert!(m.matches_ip(&"2001:db8::1".parse().unwrap()));
+        assert!(m.matches_str("2001:DB8::2"));
+        assert!(!m.matches_ip(&"2001:db8::3".parse().unwrap()));
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("re.list"), r"^.*\.doubleclick\.net$".to_string() + "\n").unwrap();

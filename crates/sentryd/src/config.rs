@@ -155,14 +155,11 @@ impl Config {
     }
 }
 
-/// Validates and writes a raw configuration received from the GUI.
+/// Validates and writes a raw configuration received from the GUI (mode
+/// 0600, replaced in one step: an interrupted save keeps the previous one).
 pub fn save(path: &str, raw: &str) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     Config::parse(raw).map_err(|e| anyhow::anyhow!("Error parsing configuration {}: {}", raw, e))?;
-    std::fs::write(path, raw)?;
-    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        crate::warning!("unable to set permissions to default config: {}", e);
-    }
+    crate::core::write_atomic(path, raw.as_bytes())?;
     Ok(())
 }
 

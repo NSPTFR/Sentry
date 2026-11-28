@@ -5,16 +5,89 @@ use super::{operator, Rule, ALWAYS, DENY, ONCE, REJECT};
 use crate::conman::Connection;
 use crate::procmon;
 use notify::{EventKind, RecursiveMode, Watcher};
-use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 #[derive(Default)]
 struct Inner {
     rules: HashMap<String, Arc<Rule>>,
     path: String,
+}
+
+/// A temporary rule and the time it ends at.
+struct Pending {
+    at: Instant,
+    /// Tells apart rules ending at the same instant.
+    seq: u64,
+    rule: Arc<Rule>,
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.seq) == (other.at, other.seq)
+    }
+}
+
+impl Eq for Pending {}
+
+impl PartialOrd for Pending {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Pending {
+    /// Reversed: the heap gives the rule ending first.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (other.at, other.seq).cmp(&(self.at, self.seq))
+    }
+}
+
+#[derive(Default)]
+struct ExpiryQueue {
+    pending: BinaryHeap<Pending>,
+    seq: u64,
+    /// The thread serving the queue is alive.
+    running: bool,
+}
+
+/// The temporary rules waiting for their end, served by one thread: it is
+/// started when a rule is queued and ends once none is left.
+#[derive(Default)]
+struct Expiry {
+    queue: Mutex<ExpiryQueue>,
+    wake: Condvar,
+}
+
+impl Expiry {
+    fn run(&self, loader: Weak<Loader>) {
+        let mut q = self.queue.lock();
+        loop {
+            let next = q.pending.peek().map(|p| p.at);
+            let Some(at) = next.filter(|_| loader.strong_count() > 0) else {
+                // nothing to wait for, or nobody to expire the rules of
+                q.pending.clear();
+                q.running = false;
+                return;
+            };
+            if at > Instant::now() {
+                self.wake.wait_until(&mut q, at);
+                continue;
+            }
+            if let Some(due) = q.pending.pop() {
+                // (the loader locks its rules, and may be dropped here)
+                MutexGuard::unlocked(&mut q, || {
+                    if let Some(l) = loader.upgrade() {
+                        l.expire(&due.rule);
+                    }
+                });
+            }
+        }
+    }
 }
 
 pub struct Loader {
@@ -23,7 +96,17 @@ pub struct Loader {
     checksums: AtomicBool,
     live_reload: bool,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    expiry: Arc<Expiry>,
     me: Weak<Loader>,
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        // The expiry thread has nothing left to do. (With the lock held: it
+        // is either waiting, or yet to look at the queue.)
+        let _q = self.expiry.queue.lock();
+        self.expiry.wake.notify_all();
+    }
 }
 
 impl Loader {
@@ -34,6 +117,7 @@ impl Loader {
             checksums: AtomicBool::new(false),
             live_reload,
             watcher: Mutex::new(None),
+            expiry: Arc::default(),
             me: me.clone(),
         })
     }
@@ -163,8 +247,10 @@ impl Loader {
         }
     }
 
-    /// Compiles a rule; disabled rules are only normalized.
+    /// Checks and compiles a rule; disabled rules are only normalized.
     fn prepare(rule: &mut Rule) -> Result<(), String> {
+        // the name is a file name in the rules directory from here on
+        super::check_name(&rule.name)?;
         rule.operator.unmarshal_list()?;
         if rule.enabled {
             rule.operator
@@ -208,17 +294,42 @@ impl Loader {
             crate::warning!("invalid duration for temporary rule {}: {}", rule.name, rule.duration);
             return;
         };
-        let me = self.me.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(d);
-            let Some(loader) = me.upgrade() else { return };
-            let mut inner = loader.inner.write();
-            if inner.rules.get(&rule.name).is_some_and(|cur| Arc::ptr_eq(cur, &rule)) {
-                crate::info!("Temporary rule expired: {} - {}", rule.name, rule.duration);
-                inner.rules.remove(&rule.name);
-                loader.sort(&inner);
-            }
-        });
+        let Some(at) = Instant::now().checked_add(d) else {
+            crate::warning!(
+                "temporary rule {} lasts until restart: {} is too long",
+                rule.name,
+                rule.duration
+            );
+            return;
+        };
+        let mut q = self.expiry.queue.lock();
+        q.seq += 1;
+        let pending = Pending { at, seq: q.seq, rule };
+        q.pending.push(pending);
+        if q.running {
+            // it may be the next one to end now
+            self.expiry.wake.notify_one();
+            return;
+        }
+        let (expiry, me) = (self.expiry.clone(), self.me.clone());
+        let thread = std::thread::Builder::new()
+            .name("rules-expiry".into())
+            .spawn(move || expiry.run(me));
+        match thread {
+            Ok(_) => q.running = true,
+            Err(e) => crate::error!("temporary rules will not expire, unable to start their timer: {}", e),
+        }
+    }
+
+    /// Removes a temporary rule that reached its end, unless it was
+    /// replaced meanwhile.
+    fn expire(&self, rule: &Arc<Rule>) {
+        let mut inner = self.inner.write();
+        if inner.rules.get(&rule.name).is_some_and(|cur| Arc::ptr_eq(cur, rule)) {
+            crate::info!("Temporary rule expired: {} - {}", rule.name, rule.duration);
+            inner.rules.remove(&rule.name);
+            self.sort(&inner);
+        }
     }
 
     fn sort(&self, inner: &Inner) {
@@ -259,18 +370,12 @@ impl Loader {
         Ok(saved)
     }
 
+    /// Writes a rule file (mode 0600), replacing it in one step: an
+    /// interrupted save keeps the previous rule, not a truncated file.
     pub fn save(rule: &Rule, path: &Path) -> anyhow::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
         let raw = serde_json::to_string_pretty(rule)?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| anyhow::anyhow!("Error while saving rule {} to {}: {}", rule.name, path.display(), e))?;
-        std::io::Write::write_all(&mut f, raw.as_bytes())?;
-        Ok(())
+        crate::core::write_atomic(path, raw.as_bytes())
+            .map_err(|e| anyhow::anyhow!("Error while saving rule {} to {}: {}", rule.name, path.display(), e))
     }
 
     pub fn delete(&self, name: &str) -> anyhow::Result<()> {
@@ -425,6 +530,67 @@ mod tests {
         r.duration = RESTART.into();
         l.replace(r, false).unwrap();
         assert_eq!(l.num_rules(), 1);
+    }
+
+    /// One timer serves every temporary rule, whatever the order they
+    /// were added in; a rule replaced meanwhile does not take its
+    /// successor with it.
+    #[test]
+    fn temporary_rules_expire_in_their_own_time() {
+        let l = Loader::new(false);
+        let temp = |name: &str, duration: &str| {
+            let mut r = rule(name, ALLOW, false, OP_DST_PORT, "1");
+            r.duration = duration.into();
+            r
+        };
+        l.replace(temp("long", "600ms"), false).unwrap();
+        l.replace(temp("short", "100ms"), false).unwrap();
+        l.replace(temp("replaced", "100ms"), false).unwrap();
+        l.replace(temp("replaced", "1h"), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let names = || l.get_all().iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(), ["long", "replaced"]);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(names(), ["replaced"]);
+        // the timer ended with nothing due soon... and starts again
+        l.replace(temp("again", "50ms"), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(names(), ["replaced"]);
+    }
+
+    /// Rule names are file names: one that points elsewhere is refused,
+    /// from the GUI as from a rule file, and nothing is written or deleted
+    /// outside the rules directory.
+    #[test]
+    fn names_cannot_leave_the_rules_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules");
+        std::fs::create_dir(&rules).unwrap();
+        let outside = dir.path().join("escaped.json");
+        std::fs::write(&outside, "keep").unwrap();
+        let l = Loader::new(false);
+        l.load(rules.to_str().unwrap()).unwrap();
+        let absolute = dir.path().join("abs").to_string_lossy().into_owned();
+        for name in ["../escaped", absolute.as_str(), "", ".."] {
+            assert!(
+                l.replace(rule(name, ALLOW, false, OP_DST_PORT, "1"), true).is_err(),
+                "{name:?}"
+            );
+            assert!(
+                l.add(rule(name, ALLOW, false, OP_DST_PORT, "1"), true).is_err(),
+                "{name:?}"
+            );
+            l.delete(name).unwrap();
+        }
+        assert_eq!(l.num_rules(), 0);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(!dir.path().join("abs.json").exists());
+        // a rule file naming another file
+        let mut r = rule("ok", ALLOW, false, OP_DST_PORT, "1");
+        r.name = "../escaped".into();
+        std::fs::write(rules.join("bad.json"), serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(l.load_rule(&rules.join("bad.json")).is_err());
+        assert_eq!(l.num_rules(), 0);
     }
 
     #[test]

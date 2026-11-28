@@ -232,7 +232,11 @@ impl Operator {
             OP_LIST => self.list.iter().all(|o| o.matches(con, has_checksums)),
             OP_PROCESS_PATH => self.cmp(m, &p.path),
             OP_PROCESS_CMD => self.cmp(m, &p.args.join(" ")),
-            OP_DST_HOST | OP_DOMAINS_LISTS | OP_DOMAINS_REGEXP_LISTS => self.cmp(m, &con.dst_host),
+            // (a connection to an address no name is known for has no
+            // host to match, whatever the pattern accepts)
+            OP_DST_HOST | OP_DOMAINS_LISTS | OP_DOMAINS_REGEXP_LISTS => {
+                !con.dst_host.is_empty() && self.cmp(m, &con.dst_host)
+            }
             OP_DST_IP | OP_IP_LISTS | OP_NET_LISTS | OP_DST_NETWORK => self.cmp_ip(m, &con.dst_ip),
             OP_SRC_IP | OP_SRC_NETWORK => self.cmp_ip(m, &con.src_ip),
             OP_DST_PORT => self.cmp(m, &con.dst_port.to_string()),
@@ -385,6 +389,21 @@ mod tests {
         assert!(check(REGEXP, OP_PROCESS_PATH, "^/usr/bin/(curl|wget)$", false));
         let mut o = Operator::new(REGEXP, false, OP_PROCESS_PATH, "^(/di(rmngr$");
         assert!(o.compile().is_err());
+    }
+
+    /// A connection to an address no name is known for matches no host
+    /// rule, not even one whose pattern accepts the empty string.
+    #[test]
+    fn no_host_matches_no_host_rule() {
+        let mut c = con();
+        c.dst_host.clear();
+        for (t, data) in [(REGEXP, ".*"), (REGEXP, r"^(.*\.)?$"), (SIMPLE, "")] {
+            let mut o = Operator::new(t, false, OP_DST_HOST, data);
+            o.compile().unwrap();
+            assert!(!o.matches(&c, false), "{t} {data:?}");
+        }
+        // with a host they do apply
+        assert!(check(REGEXP, OP_DST_HOST, ".*", false));
     }
 
     #[test]

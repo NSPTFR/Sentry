@@ -16,15 +16,15 @@ keep working.
 | Area | Status |
 | --- | --- |
 | NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
-| Process lookup | `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and validated by start time, so a reused PID is never mistaken for the old process. |
+| Process lookup | `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
-| DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. |
+| DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. The answers are queued from a chain of their own, after the firewall's input chains: what the firewall drops is dropped whatever its source port. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
-| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. The daemon only deletes what it created; it never flushes the ruleset. |
+| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet opensnitch`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
-| Event loggers | syslog, remote and remote_syslog (TCP/UDP), in CSV, JSON, RFC5424 or RFC3164 format. |
-| Socket kill / conntrack flush | `SOCK_DESTROY` for `reject` verdicts and conntrack flush (`FlushConnsOnStart`). |
+| Event loggers | syslog, remote and remote_syslog (TCP/UDP, IPv4 or IPv6), in CSV, JSON, RFC5424 or RFC3164 format. An event is always one line: separators, quotes and control characters in a value (a command line, a path) are quoted or escaped. |
+| Socket kill / conntrack flush | `SOCK_DESTROY` of the rejected connection's socket (matched by addresses and ports) for `reject` verdicts, and conntrack flush (`FlushConnsOnStart`). |
 
 ### Not ported (daemon)
 
@@ -86,7 +86,8 @@ run from it always uses Kirigami's style.
 
 To install the GUI with its launcher entry, icon and AppStream metadata (build
 it against your distribution's Qt: a binary built in the `/opt/qt6`
-environment only runs with that environment loaded):
+environment only runs with that environment loaded), run
+`scripts/install.sh --no-daemon` (see [Installing](#installing)), or by hand:
 
 ```sh
 sudo install -Dm755 target/release/sentry-ui /usr/local/bin/sentry-ui
@@ -133,6 +134,7 @@ crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
 scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
+scripts/install.sh          builds and installs the daemon and the GUI, or removes them
 ```
 
 ## Building
@@ -146,6 +148,22 @@ You need Rust 1.80 or newer. `protoc` comes vendored through `protoc-bin-vendore
 so no system packages are required to build.
 
 ## Installing
+
+```sh
+scripts/install.sh              # builds the daemon and the GUI, then installs them (calls sudo)
+scripts/install.sh --no-gui     # the daemon alone: no Qt needed
+scripts/install.sh uninstall    # removes them; the configuration and the rules stay
+```
+
+Run it as yourself. The programs go to `/usr/local`, the configuration to
+`/etc/opensnitchd`, and the `sentryd` service is enabled and started. The
+script never replaces a configuration file that is already there, gives the
+default rules only to a machine without a rules directory, and leaves
+`sentryd` stopped while the OpenSnitch daemon is running or enabled (the two
+cannot share the packet queue). `scripts/install.sh --help` lists the options.
+
+The same by hand, for the daemon (these `cp` replace an existing
+configuration):
 
 ```sh
 sudo install -m 755 target/release/sentryd /usr/local/bin/
@@ -203,24 +221,32 @@ cargo test                       # unit tests + gRPC client integration test (no
 cargo build
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd none
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables
 cargo build -p sentryd -p sentry-ui-core --examples
 sudo unshare --net --fork scripts/e2e-gui.sh target/debug   # real daemon + GUI core
 ```
 
 The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI
 gRPC server on a unix socket. It covers subscription, pings with statistics,
-queued alerts, AskRule, rule changes and deletions, config changes, and
-starting and stopping tasks.
+queued alerts, AskRule, rule changes and deletions (applied in the order they
+were sent), config changes, and starting and stopping tasks.
 
 The e2e script runs the real daemon inside a throw-away network namespace. It
 queues UDP traffic with iptables and checks that a deny rule matched on the
 process path really drops packets, while other traffic gets the default action.
-In `iptables` mode the daemon also installs its own interception rules, and the
-script checks that they're removed when it exits.
+In `iptables` and `nftables` modes the daemon installs its own interception
+rules, and the script also checks that they're removed when it exits, that a
+packet the firewall drops is dropped whatever its source port, that a DNS
+answer is delivered and the name it gives then matches rules, and that
+rejecting a connection leaves another one with the same ports alone. In
+`nftables` mode it also checks that a chain someone else added to a table the
+daemon created survives the daemon. The script can run without root in a user
+namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
 
 The firewall tests check the generated nft scripts and iptables commands. They
 don't need root and never touch the live ruleset.
 
 ## License
 
-GPL-3.0-or-later, like OpenSnitch, from which this project is derived.
+GPL-3.0-or-later, like OpenSnitch, from which this project is derived. The
+text of the license is in [LICENSE](LICENSE).

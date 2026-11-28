@@ -62,7 +62,7 @@ Kirigami.Page {
     /// The open files shown: "all", "files" or "sockets".
     property string fdFilter: "all"
 
-    title: page.path ? qsTr("%1 (%2)").arg(Format.basename(page.path)).arg(page.pid) : qsTr("Process %1").arg(page.pid)
+    title: Format.plain(page.path ? qsTr("%1 (%2)").arg(Format.basename(page.path)).arg(page.pid) : qsTr("Process %1").arg(page.pid))
     // a full-width page: its content doesn't fit a column
     Kirigami.ColumnView.fillWidth: true
     Kirigami.ColumnView.reservedSpace: 0
@@ -433,12 +433,12 @@ Kirigami.Page {
             type: page.exited ? Kirigami.MessageType.Information
                 : offline ? Kirigami.MessageType.Warning
                 : Kirigami.MessageType.Error
-            text: offline
+            text: Format.plain(offline
                 ? (page.nodeRow === null
                     ? qsTr("The node %1 is not connected: the process details can't be loaded.").arg(page.node)
                     : qsTr("The node %1 is offline.").arg(page.nodeRow.name || page.node))
                 : page.exited ? qsTr("The process has exited.")
-                : page.errorText
+                : page.errorText)
             actions: [
                 Kirigami.Action {
                     text: qsTr("Try Again")
@@ -455,8 +455,8 @@ Kirigami.Page {
             position: Kirigami.InlineMessage.Position.Header
             type: Kirigami.MessageType.Warning
             visible: page.expectedPath.length > 0 && page.path.length > 0 && page.path !== page.expectedPath
-            text: qsTr("PID %1 now belongs to %2, not to %3: that process has probably exited and its PID was reused.")
-                .arg(page.pid).arg(page.path).arg(page.expectedPath)
+            text: Format.plain(qsTr("PID %1 now belongs to %2, not to %3: that process has probably exited and its PID was reused.")
+                .arg(page.pid).arg(page.path).arg(page.expectedPath))
         }
 
         // the processes of an application (several PIDs): shown whatever
@@ -469,14 +469,14 @@ Kirigami.Page {
             Layout.rightMargin: Kirigami.Units.largeSpacing * 2
             Layout.topMargin: Kirigami.Units.largeSpacing
 
-            QQC2.Label {
+            PlainLabel {
                 text: qsTr("Process:")
             }
             QQC2.ComboBox {
                 id: pidCombo
                 readonly property bool severalNodes: page.pids.some(p => p.node !== page.pids[0].node)
                 model: page.pids.map(p => pidCombo.severalNodes
-                    ? qsTr("PID %1 on %2").arg(p.pid).arg(p.node) : qsTr("PID %1").arg(p.pid))
+                    ? Format.plain(qsTr("PID %1 on %2").arg(p.pid).arg(p.node)) : qsTr("PID %1").arg(p.pid))
                 currentIndex: page.pids.findIndex(p => p.pid === page.pid && p.node === page.node)
                 onActivated: index => page.choose(index)
                 Accessible.name: qsTr("Process")
@@ -510,13 +510,13 @@ Kirigami.Page {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Kirigami.Heading {
+                    PlainHeading {
                         level: 2
                         text: Format.basename(page.path) || qsTr("Process %1").arg(page.pid)
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: page.exited ? qsTr("Exited")
                             : page.paused ? qsTr("Paused")
                             : page.taskId ? qsTr("Updated at %1").arg(Qt.formatTime(page.updated, "hh:mm:ss"))
@@ -525,13 +525,13 @@ Kirigami.Page {
                         font: Kirigami.Theme.smallFont
                     }
                 }
-                Kirigami.SelectableLabel {
+                PlainSelectableLabel {
                     text: page.args.join(" ")
                     font: Kirigami.Theme.fixedWidthFont
                     wrapMode: Text.WrapAnywhere
                     Layout.fillWidth: true
                 }
-                QQC2.Label {
+                PlainLabel {
                     visible: page.path.length > 0 && page.args.indexOf(page.path) < 0
                     text: page.path
                     color: Kirigami.Theme.disabledTextColor
@@ -577,23 +577,23 @@ Kirigami.Page {
                 Kirigami.FormLayout {
                     width: generalView.availableWidth
 
-                    Kirigami.SelectableLabel {
+                    PlainSelectableLabel {
                         Kirigami.FormData.label: qsTr("Executable:")
                         text: page.path
                         wrapMode: Text.WrapAnywhere
                         Layout.fillWidth: true
                     }
-                    Kirigami.SelectableLabel {
+                    PlainSelectableLabel {
                         Kirigami.FormData.label: qsTr("Working directory:")
                         text: page.proc ? String(page.proc.CWD || "") : ""
                         wrapMode: Text.WrapAnywhere
                         Layout.fillWidth: true
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Process ID:")
                         text: String(page.pid)
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("User ID:")
                         visible: page.proc !== null && page.proc.UID !== undefined
                         text: page.proc ? String(page.proc.UID) : ""
@@ -610,23 +610,23 @@ Kirigami.Page {
                                 required property int index
                                 spacing: Kirigami.Units.smallSpacing
                                 Layout.leftMargin: index * Kirigami.Units.gridUnit
-                                QQC2.Label {
+                                PlainLabel {
                                     visible: index > 0
                                     text: "└"
                                     color: Kirigami.Theme.disabledTextColor
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     text: modelData.path || qsTr("(unknown)")
                                     font.bold: index === page.tree.length - 1
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     text: modelData.pid
                                     color: Kirigami.Theme.disabledTextColor
                                 }
                             }
                         }
                     }
-                    Kirigami.SelectableLabel {
+                    PlainSelectableLabel {
                         Kirigami.FormData.label: qsTr("MD5:")
                         readonly property string hash: page.stat("Checksums", "process.hash.md5") || ""
                         visible: hash.length > 0
@@ -634,7 +634,7 @@ Kirigami.Page {
                         font: Kirigami.Theme.fixedWidthFont
                         Layout.fillWidth: true
                     }
-                    Kirigami.SelectableLabel {
+                    PlainSelectableLabel {
                         Kirigami.FormData.label: qsTr("SHA1:")
                         readonly property string hash: page.stat("Checksums", "process.hash.sha1") || ""
                         visible: hash.length > 0
@@ -647,23 +647,23 @@ Kirigami.Page {
                         Kirigami.FormData.isSection: true
                         Kirigami.FormData.label: qsTr("Memory")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Resident:")
                         text: page.memory("Resident")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Shared:")
                         text: page.memory("Shared")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Virtual:")
                         text: page.memory("Size")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Code:")
                         text: page.memory("Text")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Data and stack:")
                         text: page.memory("Data")
                     }
@@ -672,17 +672,17 @@ Kirigami.Page {
                         Kirigami.FormData.isSection: true
                         Kirigami.FormData.label: qsTr("Input and Output")
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Read:")
                         text: qsTr("%1 (%2 from storage)").arg(Format.bytes(page.stat("IOStats", "RChar")))
                             .arg(Format.bytes(page.stat("IOStats", "ReadBytes")))
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("Written:")
                         text: qsTr("%1 (%2 to storage)").arg(Format.bytes(page.stat("IOStats", "WChar")))
                             .arg(Format.bytes(page.stat("IOStats", "WriteBytes")))
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Kirigami.FormData.label: qsTr("System calls:")
                         text: qsTr("%1 reads, %2 writes").arg(page.count(page.stat("IOStats", "SyscallRead")))
                             .arg(page.count(page.stat("IOStats", "SyscallWrite")))
@@ -747,7 +747,7 @@ Kirigami.Page {
                             Accessible.name: qsTr("File descriptor %1: %2").arg(fdItem.fd).arg(fdItem.target)
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.largeSpacing
-                                QQC2.Label {
+                                PlainLabel {
                                     text: fdItem.fd
                                     font: Kirigami.Theme.fixedWidthFont
                                     horizontalAlignment: Text.AlignRight
@@ -759,12 +759,12 @@ Kirigami.Page {
                                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     text: fdItem.target
                                     elide: Text.ElideMiddle
                                     Layout.fillWidth: true
                                 }
-                                QQC2.Label {
+                                PlainLabel {
                                     visible: fdItem.size > 0
                                     text: Format.bytes(fdItem.size)
                                     color: Kirigami.Theme.disabledTextColor
@@ -772,7 +772,7 @@ Kirigami.Page {
                             }
                             QQC2.ToolTip.visible: hovered && fdItem.target.length > 0
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            QQC2.ToolTip.text: fdItem.target
+                            QQC2.ToolTip.text: Format.plain(fdItem.target)
                         }
 
                         Kirigami.PlaceholderMessage {
@@ -820,13 +820,13 @@ Kirigami.Page {
                             Accessible.name: envItem.name + "=" + envItem.value
                             contentItem: ColumnLayout {
                                 spacing: 0
-                                QQC2.Label {
+                                PlainLabel {
                                     text: envItem.name
                                     font.bold: true
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
-                                Kirigami.SelectableLabel {
+                                PlainSelectableLabel {
                                     text: envItem.value
                                     font: Kirigami.Theme.fixedWidthFont
                                     wrapMode: Text.WrapAnywhere
@@ -876,9 +876,9 @@ Kirigami.Page {
                 width: parent.width - Kirigami.Units.gridUnit * 4
                 visible: page.taskId === "" || page.errorText.length > 0
                 icon.name: page.exited ? "process-stop" : "view-process-tree"
-                text: page.exited ? qsTr("The process has exited")
+                text: Format.plain(page.exited ? qsTr("The process has exited")
                     : page.paused ? qsTr("Monitoring paused")
-                    : qsTr("No details for process %1").arg(page.pid)
+                    : qsTr("No details for process %1").arg(page.pid))
             }
         }
     }

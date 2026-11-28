@@ -111,7 +111,7 @@ Kirigami.Dialog {
         Api.request("rules.save", args, (ok, result) => {
             dialog.saving = false
             if (ok) {
-                applicationWindow().showPassiveNotification(qsTr("Rule “%1” created").arg(rule.name))
+                applicationWindow().notify(qsTr("Rule “%1” created").arg(rule.name))
                 dialog.close()
             }
         }, dialog)
@@ -144,7 +144,7 @@ Kirigami.Dialog {
     /// Targets with something to match (e.g. no executable for a kernel
     /// connection).
     readonly property var targetItems: dialog.targets.filter(t => String(t.data || "").length > 0 || t.key === dialog.target)
-        .map(t => ({ value: t.key, text: dialog.targetText(t) }))
+        .map(t => ({ value: t.key, text: Format.plain(dialog.targetText(t)) }))
 
     ColumnLayout {
         spacing: 0
@@ -154,7 +154,7 @@ Kirigami.Dialog {
             Layout.margins: Kirigami.Units.largeSpacing
             type: Kirigami.MessageType.Warning
             visible: !dialog.allNodes && !dialog.nodeOnline
-            text: qsTr("%1 is not connected: the rule can't be sent to it.").arg(dialog.nodeName(dialog.event.node || ""))
+            text: Format.plain(qsTr("%1 is not connected: the rule can't be sent to it.").arg(dialog.nodeName(dialog.event.node || "")))
         }
 
         Kirigami.InlineMessage {
@@ -163,7 +163,7 @@ Kirigami.Dialog {
             Layout.maximumWidth: Kirigami.Units.gridUnit * 30
             type: Kirigami.MessageType.Error
             visible: dialog.ruleError.length > 0
-            text: qsTr("This rule can't be created: %1. Choose something else to match.").arg(dialog.ruleError)
+            text: Format.plain(qsTr("This rule can't be created: %1. Choose something else to match.").arg(dialog.ruleError))
         }
 
         Kirigami.FormLayout {
@@ -227,7 +227,7 @@ Kirigami.Dialog {
                 QQC2.CheckBox {
                     id: uidCheck
                     visible: dialog.target !== "user_id"
-                    text: qsTr("User %1").arg(dialog.userText(dialog.event.uid || 0))
+                    text: Format.plain(qsTr("User %1").arg(dialog.userText(dialog.event.uid || 0)))
                     checked: dialog.checkUid
                     onToggled: {
                         dialog.checkUid = checked
@@ -237,7 +237,7 @@ Kirigami.Dialog {
                 QQC2.CheckBox {
                     id: dstCheck
                     visible: !dialog.targetIsDestination
-                    text: qsTr("Destination %1").arg(Format.destination(dialog.event.dst_host, dialog.event.dst_ip) || "")
+                    text: Format.plain(qsTr("Destination %1").arg(Format.destination(dialog.event.dst_host, dialog.event.dst_ip) || ""))
                     checked: dialog.checkDstIp
                     onToggled: {
                         dialog.checkDstIp = checked
@@ -257,14 +257,14 @@ Kirigami.Dialog {
                 Kirigami.FormData.isSection: true
                 Kirigami.FormData.label: qsTr("Rule")
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Name:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 20
                 text: dialog.preview ? dialog.preview.rule.name : ""
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Condition:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 20

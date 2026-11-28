@@ -132,7 +132,7 @@ Kirigami.ScrollablePage {
         const win = applicationWindow()
         Api.request("events.export", args, (ok, result) => {
             if (ok) {
-                win.showPassiveNotification(qsTr("%n row(s) exported to %1", "", result.rows).arg(result.path))
+                win.notify(qsTr("%n row(s) exported to %1", "", result.rows).arg(result.path))
             }
         })
     }
@@ -311,7 +311,7 @@ Kirigami.ScrollablePage {
             nodeFilter: page.nodeFilter,
             // the daemon counters count every outcome
             actionFilter: page.counters ? "" : page.actionFilter,
-            title: text
+            title: Format.plain(text)
         })
     }
 
@@ -343,7 +343,7 @@ Kirigami.ScrollablePage {
         const old = page.nodeActions
         page.nodeActions = page.nodeAddrs.map(addr => nodeActionComponent.createObject(page, {
             value: addr,
-            text: page.nodeLabel(addr)
+            text: Format.plain(page.nodeLabel(addr))
         }))
         for (const a of old) {
             a.destroy()
@@ -405,7 +405,7 @@ Kirigami.ScrollablePage {
             }
         },
         Kirigami.Action {
-            text: page.actionFilter ? page.actionText(page.actionFilter) : qsTr("All Actions")
+            text: Format.plain(page.actionFilter ? page.actionText(page.actionFilter) : qsTr("All Actions"))
             icon.name: "view-filter"
             enabled: !page.counters
             tooltip: page.counters ? qsTr("The daemon counters have no outcome") : qsTr("Count only the connections with this outcome")
@@ -416,7 +416,7 @@ Kirigami.ScrollablePage {
         },
         Kirigami.Action {
             visible: page.multipleNodes
-            text: page.nodeFilter ? page.nodeName(page.nodeFilter) : qsTr("All Nodes")
+            text: Format.plain(page.nodeFilter ? page.nodeName(page.nodeFilter) : qsTr("All Nodes"))
             icon.name: "network-server"
             tooltip: qsTr("Count only the connections of one node")
             children: [allNodesAction].concat(page.nodeActions)
@@ -577,7 +577,7 @@ Kirigami.ScrollablePage {
             position: Kirigami.InlineMessage.Position.Header
             type: Kirigami.MessageType.Error
             visible: statsModel.error.length > 0
-            text: qsTr("Could not load the statistics: %1").arg(statsModel.error)
+            text: Format.plain(qsTr("Could not load the statistics: %1").arg(statsModel.error))
         }
     }
 
@@ -632,7 +632,7 @@ Kirigami.ScrollablePage {
             bottomPadding: Kirigami.Units.smallSpacing
             contentItem: RowLayout {
                 spacing: Kirigami.Units.largeSpacing
-                QQC2.Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     // the stored events only: say since when
                     text: page.counters
@@ -664,7 +664,7 @@ Kirigami.ScrollablePage {
                         radius: height / 2
                         color: Kirigami.Theme.positiveTextColor
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: qsTr("Allowed")
                         font: Kirigami.Theme.smallFont
                         opacity: 0.7
@@ -676,7 +676,7 @@ Kirigami.ScrollablePage {
                         radius: height / 2
                         color: Kirigami.Theme.negativeTextColor
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         text: qsTr("Denied or rejected")
                         font: Kirigami.Theme.smallFont
                         opacity: 0.7
@@ -715,7 +715,7 @@ Kirigami.ScrollablePage {
                 ? qsTr("%1: %2 connections").arg(label).arg(page.number(hits))
                 : qsTr("%1: %2 connections, %3 allowed, %4 denied, %5 rejected")
                     .arg(label).arg(page.number(hits)).arg(page.number(allowed)).arg(page.number(denied)).arg(page.number(rejected))
-            QQC2.ToolTip.text: qsTr("Show the events of %1").arg(label)
+            QQC2.ToolTip.text: Format.plain(qsTr("Show the events of %1").arg(label))
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay * 2
 
@@ -744,14 +744,14 @@ Kirigami.ScrollablePage {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.largeSpacing
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             text: delegate.label
                             elide: page.tab.source === "hosts" ? Text.ElideLeft : Text.ElideRight
                             color: delegate.textColor
                             font.italic: !String(delegate.row.what || "").length
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             text: page.number(delegate.hits)
                             font.weight: Font.DemiBold
                             color: delegate.textColor
@@ -767,7 +767,7 @@ Kirigami.ScrollablePage {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
-                            QQC2.Label {
+                            PlainLabel {
                                 id: pathLabel
                                 readonly property string detail: page.tab.source === "apps" ? String(delegate.row.what || "")
                                     : page.tab.source === "addresses" ? String(delegate.row.asn || "")
@@ -782,7 +782,7 @@ Kirigami.ScrollablePage {
                                 color: delegate.textColor
                                 opacity: 0.7
                             }
-                            QQC2.Label {
+                            PlainLabel {
                                 id: lastSeenLabel
                                 Layout.fillWidth: true
                                 // the path is elided first
@@ -794,19 +794,19 @@ Kirigami.ScrollablePage {
                                 opacity: 0.7
                             }
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             visible: delegate.allowed > 0
                             text: qsTr("%1 allowed").arg(page.number(delegate.allowed))
                             font: Kirigami.Theme.smallFont
                             color: delegate.highlighted ? delegate.textColor : Kirigami.Theme.positiveTextColor
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             visible: delegate.denied > 0
                             text: qsTr("%1 denied").arg(page.number(delegate.denied))
                             font: Kirigami.Theme.smallFont
                             color: delegate.highlighted ? delegate.textColor : Kirigami.Theme.negativeTextColor
                         }
-                        QQC2.Label {
+                        PlainLabel {
                             visible: delegate.rejected > 0
                             text: qsTr("%1 rejected").arg(page.number(delegate.rejected))
                             font: Kirigami.Theme.smallFont
@@ -923,6 +923,9 @@ Kirigami.ScrollablePage {
         const w = applicationWindow()
         return page.selftest || (w !== null && w.selftest === true)
     }
+    /// --selftest: the tabs are still being gone through (the window's
+    /// self-test waits for the end before its next step).
+    readonly property bool selftestBusy: selftestTimer.running
 
     Component.onCompleted: {
         readNodes()

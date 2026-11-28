@@ -9,7 +9,7 @@ use serde_json::json;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::codec::CompressionEncoding;
@@ -205,6 +205,103 @@ fn trusted_peers(
     })
 }
 
+/// How long accepting waits when the system has nothing left to accept
+/// with: the connection stays queued, and accept() would fail again at once.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+
+/// The connections of a listener, whatever accept() fails with. tonic ends
+/// its accept loop on the first error it does not know as transient, e.g.
+/// EMFILE (no file descriptor left): nothing listens any more, while the
+/// server goes on for the daemons that are connected. So no error reaches
+/// it:
+/// - an error of the connection that was pending is skipped;
+/// - a shortage (descriptors, memory) is logged, and accepting goes on
+///   after a pause;
+/// - an error of the listener itself goes to `failed`, for [`serve`] to end
+///   with it: the server is then started again.
+///
+/// `failed` is dropped with the stream: tonic gave up accepting by itself.
+fn keep_accepting<IO>(
+    incoming: impl Stream<Item = std::io::Result<IO>>,
+    addr: String,
+    failed: oneshot::Sender<std::io::Error>,
+) -> impl Stream<Item = std::io::Result<IO>> {
+    let mut failed = Some(failed);
+    incoming
+        .then(move |conn| {
+            let broken = match &conn {
+                // not (or no longer) a listening socket
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)) => {
+                    failed.take()
+                }
+                _ => None,
+            };
+            let addr = addr.clone();
+            async move {
+                let e = match conn {
+                    Ok(io) => return Some(Ok(io)),
+                    Err(e) => e,
+                };
+                if let Some(failed) = broken {
+                    let _ = failed.send(e);
+                    return None;
+                }
+                // accept(2): the network errors of the new connection are
+                // reported too, and are to be handled like a retry.
+                let pending = matches!(
+                    e.raw_os_error(),
+                    Some(
+                        libc::ECONNABORTED
+                            | libc::ECONNRESET
+                            | libc::EINTR
+                            | libc::EPERM
+                            | libc::EPROTO
+                            | libc::ETIMEDOUT
+                            | libc::ENETDOWN
+                            | libc::ENETUNREACH
+                            | libc::EHOSTDOWN
+                            | libc::EHOSTUNREACH
+                            | libc::ENOPROTOOPT
+                            | libc::ENONET
+                            | libc::EOPNOTSUPP
+                    )
+                );
+                if !pending {
+                    eprintln!("{addr}: unable to accept a connection: {e}");
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
+                }
+                None
+            }
+        })
+        .filter_map(|conn| conn)
+}
+
+/// Serves `router` on the connections of `incoming` until `shutdown`
+/// resolves. Fails as soon as nothing accepts connections any more (see
+/// [`keep_accepting`]), also while daemons are connected: tonic would wait
+/// for them to leave.
+async fn serve_incoming<IO>(
+    router: tonic::transport::server::Router,
+    incoming: impl Stream<Item = std::io::Result<IO>>,
+    addr: &str,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + tonic::transport::server::Connected + Unpin + Send + 'static,
+    IO::ConnectInfo: Clone + Send + Sync + 'static,
+{
+    let (failed, accepting) = oneshot::channel();
+    let incoming = keep_accepting(incoming, addr.to_string(), failed);
+    tokio::select! {
+        biased;
+        res = router.serve_with_incoming_shutdown(incoming, shutdown) => Ok(res?),
+        end = accepting => Err(match end {
+            Ok(e) => anyhow::anyhow!("accepting connections failed: {e}"),
+            Err(_) => anyhow::anyhow!("the server stopped accepting connections"),
+        }),
+    }
+}
+
 /// While the server runs: removes its socket file and reports it stopped
 /// when dropped, also when the server future itself is dropped (after the
 /// restart grace period, or at exit with daemons connected).
@@ -309,6 +406,8 @@ pub async fn serve(
         .max_decoding_message_size(max_message)
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
+    // (tonic applies the limit to a compressed message before inflating it)
+    let svc = crate::inflate_limit::LimitInflated::new(svc, max_message);
     // Like upstream: ping idle daemons every 5s, drop them after 20s
     // without an answer (a vanished remote daemon is shown offline).
     let mut builder = Server::builder()
@@ -328,9 +427,7 @@ pub async fn serve(
             // Only this user may connect. Daemons run as root, which
             // bypasses the mode; peers are also checked on each connection.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            router
-                .serve_with_incoming_shutdown(trusted_peers(listener, addr.clone()), shutdown)
-                .await?;
+            serve_incoming(router, trusted_peers(listener, addr.clone()), &addr, shutdown).await?;
         }
         Listen::Abstract(name) => {
             use std::os::linux::net::SocketAddrExt;
@@ -339,16 +436,13 @@ pub async fn serve(
             std_listener.set_nonblocking(true)?;
             let listener = tokio::net::UnixListener::from_std(std_listener)?;
             let _listening = Listening::new(&core, &addr, None);
-            router
-                .serve_with_incoming_shutdown(trusted_peers(listener, addr.clone()), shutdown)
-                .await?;
+            serve_incoming(router, trusted_peers(listener, addr.clone()), &addr, shutdown).await?;
         }
         Listen::Tcp(sa) => {
             let listener = tokio::net::TcpListener::bind(sa).await?;
             let _listening = Listening::new(&core, &addr, None);
-            router
-                .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), shutdown)
-                .await?;
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            serve_incoming(router, incoming, &addr, shutdown).await?;
         }
         Listen::Host(host_port) => {
             let mut incoming = tokio_stream::StreamMap::new();
@@ -356,9 +450,7 @@ pub async fn serve(
                 incoming.insert(i, tokio_stream::wrappers::TcpListenerStream::new(l));
             }
             let _listening = Listening::new(&core, &addr, None);
-            router
-                .serve_with_incoming_shutdown(incoming.map(|(_, conn)| conn), shutdown)
-                .await?;
+            serve_incoming(router, incoming.map(|(_, conn)| conn), &addr, shutdown).await?;
         }
     }
     Ok(())
@@ -367,6 +459,38 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accept errors never reach tonic (which would stop accepting): the
+    /// connections after them are served, and an error of the listener is
+    /// reported.
+    #[tokio::test]
+    async fn accept_errors_do_not_end_the_listener() {
+        let os = std::io::Error::from_raw_os_error;
+        let (failed, mut accepting) = oneshot::channel();
+        let conns = tokio_stream::iter(vec![
+            Ok(1),
+            Err(os(libc::ECONNABORTED)),
+            Ok(2),
+            Err(os(libc::EMFILE)),
+            Ok(3),
+            Err(os(libc::EINVAL)),
+            Ok(4),
+        ]);
+        let incoming = keep_accepting(conns, "test".into(), failed).map(|conn| conn.unwrap());
+        let mut incoming = std::pin::pin!(incoming);
+        let start = std::time::Instant::now();
+        assert_eq!(incoming.next().await, Some(1));
+        assert_eq!(incoming.next().await, Some(2));
+        assert!(start.elapsed() < ACCEPT_PAUSE);
+        // out of descriptors: later
+        assert_eq!(incoming.next().await, Some(3));
+        assert!(start.elapsed() >= ACCEPT_PAUSE);
+        // the listener is broken: reported, for the server to end
+        assert!(accepting.try_recv().is_err());
+        assert_eq!(incoming.next().await, Some(4));
+        assert_eq!(accepting.try_recv().unwrap().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(incoming.next().await, None);
+    }
 
     #[tokio::test]
     async fn host_names_listen_on_every_address() {

@@ -147,6 +147,14 @@ impl Daemon {
             self.stats.on_dns_response();
             return;
         }
+        // Inbound packets from the DNS port are queued only to learn names
+        // from the responses: whatever else comes from that port is the
+        // firewall's to filter (in the chains after the queue), not an
+        // outgoing connection to match with the rules.
+        if pkt.hook == netfilter::HOOK_LOCAL_IN && dns::from_dns_port(&parsed) {
+            pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
+            return;
+        }
         let Some(mut con) = Connection::parse(&pkt, &parsed, self.ui.intercept_unknown()) else {
             self.apply_default_action(&mut pkt, None);
             return;
@@ -257,6 +265,29 @@ impl Daemon {
     }
 }
 
+/// A worker: gives a verdict to the packets of the queue until it closes.
+/// A panic while handling one must not end the worker (once the last one is
+/// gone, the packets wait in the kernel for nobody); the packet at hand is
+/// accepted when it is dropped, as any packet left without a verdict.
+fn work(packets: crossbeam_channel::Receiver<Packet>, mut handle: impl FnMut(Packet)) {
+    for pkt in packets {
+        let id = pkt.id;
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(pkt))).is_err() {
+            error!(
+                "panic while handling packet {}: it was accepted, the worker goes on",
+                id
+            );
+        }
+    }
+}
+
+/// Exits on an error met once the firewall is loaded: its rules are removed
+/// first, they would queue the traffic for a daemon that is gone.
+fn die(msg: &str) -> ! {
+    firewall::stop();
+    fatal!("{}", msg)
+}
+
 fn main() {
     let args = Args::parse_from(normalize_args());
     if args.check_requirements {
@@ -285,6 +316,23 @@ fn main() {
     };
     info!("Loading configuration file {} ...", args.config_file);
 
+    let mut qnum = cfg.fw_options.queue_num;
+    if args.queue_num > 0 && args.queue_num != qnum {
+        qnum = args.queue_num;
+    }
+    info!("Using queue number {} ...", qnum);
+    // Bound before the firewall is loaded (with the configuration, below):
+    // a daemon that cannot get the queue has not put a rule that sends the
+    // traffic to it, nor touched those of the daemon that holds it.
+    let (tx, rx) = netfilter::channel();
+    let mut queue = match netfilter::Queue::new(qnum, tx) {
+        Ok(q) => q,
+        Err(e) => {
+            warning!("Is the daemon already running?");
+            fatal!("Error creating queue #{}: {}", qnum, e);
+        }
+    };
+
     let rules = Loader::new(!args.no_live_reload);
     let loggers = Arc::new(LoggerManager::new());
     let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
@@ -297,13 +345,6 @@ fn main() {
         loggers,
     );
 
-    let mut qnum = cfg.fw_options.queue_num;
-    if args.queue_num > 0 && args.queue_num != qnum {
-        qnum = args.queue_num;
-    }
-    info!("Using queue number {} ...", qnum);
-
-    let (tx, rx) = netfilter::channel();
     let daemon = Arc::new(Daemon {
         rules: rules.clone(),
         stats,
@@ -316,23 +357,10 @@ fn main() {
         let d = daemon.clone();
         std::thread::Builder::new()
             .name(format!("worker-{i}"))
-            .spawn(move || {
-                for pkt in rx {
-                    d.on_packet(pkt);
-                }
-            })
-            .unwrap_or_else(|e| fatal!("unable to start worker: {}", e));
+            .spawn(move || work(rx, |pkt| d.on_packet(pkt)))
+            .unwrap_or_else(|e| die(&format!("unable to start worker: {e}")));
     }
 
-    let mut queue = match netfilter::Queue::new(qnum, tx) {
-        Ok(q) => q,
-        Err(e) => {
-            let msg = format!("Error creating queue #{qnum}: {e}");
-            ui.send_warning_alert(&msg);
-            warning!("Is the daemon already running?");
-            fatal!("{}", msg);
-        }
-    };
     info!("Listening on queue number {} ...", qnum);
 
     ui.connect();
@@ -360,7 +388,7 @@ fn main() {
     if !args.rules_path.is_empty() {
         info!("Reloading rules from {} ...", args.rules_path);
         if let Err(e) = rules.reload(&args.rules_path) {
-            fatal!("Error loading rules path {}: {}", args.rules_path, e);
+            die(&format!("Error loading rules path {}: {}", args.rules_path, e));
         }
     }
     if !args.process_monitor_method.is_empty() {
@@ -396,7 +424,7 @@ fn main() {
 
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(10));
-        error!("[REVIEW] closing due to timeout");
+        error!("clean-up is taking too long, exiting");
         std::process::exit(0);
     });
     info!("Cleaning up ...");
@@ -405,4 +433,29 @@ fn main() {
     queue.close();
     rt.shutdown_timeout(Duration::from_secs(2));
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic on one packet does not stop the worker.
+    #[test]
+    fn worker_survives_a_panic() {
+        let (tx, rx) = netfilter::channel();
+        for id in 1..=3 {
+            let mut pkt = Packet::detached(Vec::new());
+            pkt.id = id;
+            tx.send(pkt).unwrap();
+        }
+        drop(tx);
+        let mut handled = Vec::new();
+        work(rx, |pkt| {
+            if pkt.id == 2 {
+                panic!("test: a packet that makes the handler panic");
+            }
+            handled.push(pkt.id);
+        });
+        assert_eq!(handled, [1, 3]);
+    }
 }

@@ -5,9 +5,13 @@
 #include <QDir>
 #include <QFile>
 #include <QIcon>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QStandardPaths>
 #include <QTranslator>
 #include <QQmlApplicationEngine>
+#include <QQmlNetworkAccessManagerFactory>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QUrl>
@@ -22,11 +26,27 @@
 static std::atomic<int> s_qmlWarnings{0};
 static QtMessageHandler s_previousHandler = nullptr;
 
+// Kirigami makes the header of a page twice as the page is pushed, and
+// discards the first one. When a frame comes in between (a push from a timer
+// or a queued call, while one is due: the self-test's steps), the buttons of
+// the discarded header's toolbar are still being created, and Kirigami
+// reports that their toolbar is gone: "...ActionToolBar.qml: Object or
+// context destroyed during incubation". It says nothing about our pages, and
+// nothing is missing on screen. Recognized by its place, as the text may be
+// translated: Kirigami's own file, without a line (an error inside a button
+// has one).
+static bool discardedToolBar(const QMessageLogContext &ctx, const QString &msg)
+{
+    return ctx.category && strcmp(ctx.category, "kf.kirigami.layouts") == 0 &&
+           msg.contains(QStringLiteral("/org/kde/kirigami/controls/ActionToolBar.qml: "));
+}
+
 // Counts QML warnings so `--selftest` fails on any of them.
 static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
 {
     if ((type == QtWarningMsg || type == QtCriticalMsg) &&
-        (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0))) {
+        (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0)) &&
+        !discardedToolBar(ctx, msg)) {
         s_qmlWarnings++;
     }
     if (s_previousHandler) {
@@ -56,6 +76,44 @@ public:
         QString text = QString::fromUtf8(sourceText);
         text.replace(QStringLiteral("(s)"), n == 1 ? QString() : QStringLiteral("s"));
         return text;
+    }
+};
+
+// The QML engine's access to the network: none. Local files and resources
+// are read without it, so what reaches it is a remote load, which this
+// application never needs. The texts it shows come from processes and
+// daemons (command lines, host, rule and node names, errors): should one
+// ever be rendered as markup, an image it names must not be fetched, or the
+// GUI of the firewall would connect where a program tells it to, on behalf
+// of a program that may be blocked. The labels show plain text (PlainLabel,
+// Format.plain); this is the safety net behind them.
+class LocalOnlyAccessManager : public QNetworkAccessManager
+{
+public:
+    using QNetworkAccessManager::QNetworkAccessManager;
+
+protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &request, QIODevice *outgoingData) override
+    {
+        const QUrl url = request.url();
+        const QString scheme = url.scheme();
+        if (url.isLocalFile() || scheme == QLatin1String("qrc") || scheme == QLatin1String("data")) {
+            return QNetworkAccessManager::createRequest(op, request, outgoingData);
+        }
+        fprintf(stderr, "sentry-ui: refused to load %s (no network access from the interface)\n",
+                qPrintable(url.toDisplayString(QUrl::RemoveUserInfo | QUrl::RemoveQuery)));
+        // A request without URL fails at once (unknown protocol), with no
+        // name lookup or connection.
+        return QNetworkAccessManager::createRequest(op, QNetworkRequest(QUrl()), nullptr);
+    }
+};
+
+class LocalOnlyAccessManagerFactory : public QQmlNetworkAccessManagerFactory
+{
+public:
+    QNetworkAccessManager *create(QObject *parent) override
+    {
+        return new LocalOnlyAccessManager(parent);
     }
 };
 
@@ -106,7 +164,10 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     PluralTranslator plurals;
     QCoreApplication::installTranslator(&plurals);
 
+    // Outlives the engine, which keeps a pointer to it.
+    LocalOnlyAccessManagerFactory localOnly;
     QQmlApplicationEngine engine;
+    engine.setNetworkAccessManagerFactory(&localOnly);
     // Follow Plasma's look when its style (qqc2-desktop-style) is installed;
     // otherwise Kirigami's own style. A missing style would make every
     // QtQuick.Controls import fail, so check the engine's import paths

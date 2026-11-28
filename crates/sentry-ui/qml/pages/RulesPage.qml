@@ -45,7 +45,7 @@ Kirigami.ScrollablePage {
     readonly property bool filtered: searchText.length > 0 || durationFilter !== "all"
     readonly property var nodeFilterChoices: [{ value: "", text: qsTr("All nodes") }].concat(nodes.map(n => ({
         value: n.addr,
-        text: nodeLabel(n.addr)
+        text: Format.plain(nodeLabel(n.addr))
     })))
 
     /// Selected rules, by key ("<node>\n<name>"), and the anchor of
@@ -122,7 +122,7 @@ Kirigami.ScrollablePage {
                 Accessible.name: qsTr("Node")
             }
 
-            QQC2.Label {
+            PlainLabel {
                 text: qsTr("Sort:")
                 leftPadding: Kirigami.Units.smallSpacing
             }
@@ -144,7 +144,7 @@ Kirigami.ScrollablePage {
                 Layout.fillWidth: true
             }
 
-            QQC2.Label {
+            PlainLabel {
                 text: page.selectionCount > 1
                     ? qsTr("%1 of %n rule(s) selected", "", list.count).arg(page.selectionCount)
                     : qsTr("%n rule(s)", "", list.count)
@@ -655,7 +655,7 @@ Kirigami.ScrollablePage {
     /// `text` may hold daemon data (node and rule names): shown as plain text.
     function notify(text) {
         const w = applicationWindow()
-        w.showPassiveNotification(w.plainText(text))
+        w.notify(text)
     }
 
     function setEnabled(rows, enabled) {
@@ -732,7 +732,7 @@ Kirigami.ScrollablePage {
             filterValue: row.name,
             filterLabel: row.name,
             nodeFilter: page.multiNode ? row.node : "",
-            title: qsTr("Rule %1").arg(row.name)
+            title: Format.plain(qsTr("Rule %1").arg(row.name))
         })
     }
 
@@ -831,12 +831,15 @@ Kirigami.ScrollablePage {
             return
         }
         let exported = 0
+        // the rules left out: their names cannot be file names
+        let skipped = []
         if (mode === "exportAll") {
             const r = Api.call("rules.export", { dir: dir })
             if (r === undefined) {
                 return
             }
             exported = r.exported
+            skipped = r.skipped || []
         } else {
             for (const g of page.byNode(rows)) {
                 const r = Api.call("rules.export", { dir: dir, node: g.node, names: g.names })
@@ -844,9 +847,10 @@ Kirigami.ScrollablePage {
                     return
                 }
                 exported += r.exported
+                skipped = skipped.concat(r.skipped || [])
             }
         }
-        page.notify(qsTr("%n rule(s) exported to %1", "", exported).arg(dir))
+        applicationWindow().notify(Format.rulesExported(exported, skipped, dir), skipped.length > 0 ? "long" : undefined)
     }
 
     function openMenu(index, item, x, y) {
@@ -878,7 +882,7 @@ Kirigami.ScrollablePage {
         section.delegate: Kirigami.ListSectionHeader {
             required property string section
             width: ListView.view.width
-            text: page.nodeLabel(section)
+            text: Format.plain(page.nodeLabel(section))
             icon.name: "network-server"
         }
 
@@ -890,10 +894,10 @@ Kirigami.ScrollablePage {
             visible: page.allShownOffline && list.count > 0
             type: Kirigami.MessageType.Warning
             position: Kirigami.InlineMessage.Position.Header
-            text: page.shownNodes.length === 1
+            text: Format.plain(page.shownNodes.length === 1
                 ? qsTr("%1 is offline: these are its last known rules. Changes need it to be connected.")
                     .arg(page.nodeName(page.shownNodes[0].addr))
-                : qsTr("No node is connected: these are their last known rules. Changes need them to be connected.")
+                : qsTr("No node is connected: these are their last known rules. Changes need them to be connected."))
         }
 
         delegate: Item {
@@ -993,9 +997,9 @@ Kirigami.ScrollablePage {
                         checked: d.shownEnabled
                         enabled: d.nodeOnline
                         Accessible.name: qsTr("Rule %1 enabled").arg(d.name)
-                        QQC2.ToolTip.text: !d.nodeOnline
+                        QQC2.ToolTip.text: Format.plain(!d.nodeOnline
                             ? qsTr("The node is offline: its rules can only be changed while it is connected.")
-                            : d.shownEnabled ? qsTr("Enabled") : qsTr("Disabled")
+                            : d.shownEnabled ? qsTr("Enabled") : qsTr("Disabled"))
                         QQC2.ToolTip.visible: switchHover.hovered
                         QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                         onToggled: {
@@ -1015,7 +1019,7 @@ Kirigami.ScrollablePage {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
 
-                        QQC2.Label {
+                        PlainLabel {
                             Layout.fillWidth: true
                             Layout.maximumWidth: Math.ceil(implicitWidth)
                             text: d.name
@@ -1034,7 +1038,7 @@ Kirigami.ScrollablePage {
                             Layout.fillWidth: true
                         }
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         id: descriptionLabel
                         visible: d.description.length > 0
                         Layout.fillWidth: true
@@ -1050,7 +1054,7 @@ Kirigami.ScrollablePage {
                             id: descriptionHover
                         }
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         text: d.conditions
                         color: Kirigami.Theme.textColor
@@ -1058,7 +1062,7 @@ Kirigami.ScrollablePage {
                         elide: Text.ElideRight
                         font: Kirigami.Theme.smallFont
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         visible: d.hitText.length > 0
                         Layout.fillWidth: true
                         text: d.hitText
@@ -1083,7 +1087,7 @@ Kirigami.ScrollablePage {
                         implicitWidth: Kirigami.Units.iconSizes.small
                         implicitHeight: Kirigami.Units.iconSizes.small
                     }
-                    QQC2.Label {
+                    PlainLabel {
                         Layout.fillWidth: true
                         text: page.actionText(d.action)
                         color: Format.actionColor(d.action)
@@ -1091,7 +1095,7 @@ Kirigami.ScrollablePage {
                     }
                 }
 
-                QQC2.Label {
+                PlainLabel {
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 6
                     Layout.minimumWidth: Kirigami.Units.gridUnit * 6
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
@@ -1105,7 +1109,7 @@ Kirigami.ScrollablePage {
                     id: menuButton
                     focusPolicy: Qt.NoFocus
                     icon.name: "overflow-menu"
-                    text: qsTr("Actions for %1").arg(d.name)
+                    text: Format.plain(qsTr("Actions for %1").arg(d.name))
                     display: QQC2.AbstractButton.IconOnly
                     QQC2.ToolTip.text: qsTr("Actions")
                     QQC2.ToolTip.visible: hovered
@@ -1138,16 +1142,16 @@ Kirigami.ScrollablePage {
                 : page.filtered ? "edit-find" : "view-filter"
             text: down ? qsTr("Not listening for daemons") : page.nodes.length === 0 ? qsTr("No node connected")
                 : page.filtered ? qsTr("No matching rules") : qsTr("No rules yet")
-            explanation: down ? Api.serverError : page.nodes.length === 0
+            explanation: Format.plain(down ? Api.serverError : page.nodes.length === 0
                 ? qsTr("Rules appear here once a daemon connects to %1.").arg(Api.status.address || qsTr("this application"))
                 : page.filtered ? qsTr("Try another search or filter.")
-                    : qsTr("Rules are created when you answer a connection prompt, or by hand.")
+                    : qsTr("Rules are created when you answer a connection prompt, or by hand."))
             helpfulAction: down ? applicationWindow().serverSettingsAction
                 : page.nodes.length > 0 && !page.filtered ? newRuleAction : null
         }
     }
 
-    component Badge: QQC2.Label {
+    component Badge: PlainLabel {
         font: Kirigami.Theme.smallFont
         leftPadding: Kirigami.Units.smallSpacing
         rightPadding: Kirigami.Units.smallSpacing
@@ -1266,7 +1270,7 @@ Kirigami.ScrollablePage {
             model: page.onlineNodes
             delegate: QQC2.MenuItem {
                 required property var modelData
-                text: page.nodeLabel(modelData.addr)
+                text: Format.plain(page.nodeLabel(modelData.addr))
                 // rules already on that node would only be sent again
                 enabled: !ruleMenu.rows.every(r => r.node === modelData.addr)
                 onTriggered: page.confirmApply(ruleMenu.rows, modelData.addr)
@@ -1302,9 +1306,9 @@ Kirigami.ScrollablePage {
         property var rows: []
 
         title: rows.length > 1 ? qsTr("Delete %n Rules?", "", rows.length) : qsTr("Delete Rule?")
-        subtitle: rows.length === 1
+        subtitle: Format.plain(rows.length === 1
             ? qsTr("“%1” will be removed from %2.").arg(rows[0].name).arg(page.nodeLabel(rows[0].node))
-            : qsTr("These rules will be removed from their nodes:") + "\n" + page.nameList(rows)
+            : qsTr("These rules will be removed from their nodes:") + "\n" + page.nameList(rows))
         preferredWidth: Kirigami.Units.gridUnit * 24
         maximumWidth: Kirigami.Units.gridUnit * 24
         dialogType: Kirigami.PromptDialog.Warning
@@ -1332,8 +1336,9 @@ Kirigami.ScrollablePage {
         maximumWidth: Kirigami.Units.gridUnit * 24
         subtitle: {
             const what = rows.length === 1 ? qsTr("“%1”").arg(rows[0].name) : qsTr("%n rules", "", rows.length)
-            return target ? qsTr("Apply %1 to %2? A rule with the same name there is replaced.").arg(what).arg(page.nodeLabel(target))
-                          : qsTr("Apply %1 to all connected nodes? Rules with the same name are replaced.").arg(what)
+            return Format.plain(target
+                ? qsTr("Apply %1 to %2? A rule with the same name there is replaced.").arg(what).arg(page.nodeLabel(target))
+                : qsTr("Apply %1 to all connected nodes? Rules with the same name are replaced.").arg(what))
         }
         standardButtons: Kirigami.Dialog.Cancel
         customFooterActions: [

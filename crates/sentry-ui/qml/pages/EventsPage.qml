@@ -320,7 +320,7 @@ Kirigami.ScrollablePage {
     /// Filters the events on one column; a drill-down page's title follows.
     function showOnly(column, value, label) {
         if (page.title !== qsTr("Events")) {
-            page.title = label || value
+            page.title = Format.plain(label || value)
         }
         page.filterColumn = column
         page.filterValue = value
@@ -356,7 +356,7 @@ Kirigami.ScrollablePage {
             nodesModel.refresh()
             page.interceptionRequest = null
             if (ok) {
-                applicationWindow().showPassiveNotification(enable
+                applicationWindow().notify(enable
                     ? qsTr("Interception resumed: connections are filtered again")
                     : qsTr("Interception paused: connections are no longer filtered"))
             }
@@ -385,7 +385,7 @@ Kirigami.ScrollablePage {
             }
         }
         if (pids.length === 0) {
-            applicationWindow().showPassiveNotification(qsTr("No process of this application is listed on a connected node"))
+            applicationWindow().notify(qsTr("No process of this application is listed on a connected node"))
             return
         }
         applicationWindow().pushPage("ProcessDetailsPage", {
@@ -404,7 +404,7 @@ Kirigami.ScrollablePage {
             return
         }
         if (Api.call("rules.exists", { node: row.node, name: name }) !== true) {
-            applicationWindow().showPassiveNotification(qsTr("The rule “%1” no longer exists on %2")
+            applicationWindow().notify(qsTr("The rule “%1” no longer exists on %2")
                 .arg(name).arg(page.nodeName(row.node)))
             return
         }
@@ -429,25 +429,96 @@ Kirigami.ScrollablePage {
         const win = applicationWindow()
         Api.request("events.export", Object.assign(page.queryParams(), { path: path }), (ok, result) => {
             if (ok) {
-                win.showPassiveNotification(qsTr("%n event(s) exported to %1", "", result.rows).arg(result.path))
+                win.notify(qsTr("%n event(s) exported to %1", "", result.rows).arg(result.path))
             }
         })
     }
 
+    /// Events are being deleted. Counting and deleting walk the events
+    /// table, which takes a while on a large database: the core does both
+    /// in the background (Api.request), and no other deletion is started
+    /// meanwhile.
+    property bool deleting: false
+    /// Answers come when the page may be gone: they check this first.
+    property var _life: ({ alive: true })
+    Component.onDestruction: _life.alive = false
+
     function confirmDelete() {
-        const s = Api.call("events.summary", page.queryParams())
-        deleteDialog.count = s ? s.count : 0
+        if (page.deleting) {
+            return
+        }
+        // The question is about these parameters: they are counted, their
+        // filters shown, and they are what gets deleted, whatever the
+        // page's filters become meanwhile.
+        const params = page.queryParams()
+        const seq = ++deleteDialog.seq
+        deleteDialog.params = params
+        deleteDialog.filters = page.filterText()
+        deleteDialog.count = 0
+        deleteDialog.counting = true
         deleteDialog.open()
+        const life = page._life
+        Api.request("events.summary", params, (ok, s) => {
+            // asked again or closed meanwhile: another count is shown
+            if (!life.alive || deleteDialog.seq !== seq) {
+                return
+            }
+            deleteDialog.counting = false
+            deleteDialog.count = ok && s ? s.count : 0
+            if (!ok) {
+                deleteDialog.close()
+            }
+        })
     }
 
-    function deleteMatching() {
-        const r = Api.call("events.delete", page.queryParams())
-        if (r !== undefined) {
-            page.newEvents = 0
-            // even while the list is frozen (paused, sorted, enlarged)
-            eventsModel.refresh()
-            applicationWindow().showPassiveNotification(qsTr("%n event(s) deleted", "", r.deleted))
+    /// Deletes the events matching `params` (the delete confirmation's).
+    function deleteMatching(params) {
+        if (page.deleting || !params) {
+            return
         }
+        // the page may be gone when the deletion ends: its confirmation is
+        // still wanted
+        const win = applicationWindow()
+        const life = page._life
+        page.deleting = true
+        Api.request("events.delete", params, (ok, r) => {
+            if (ok) {
+                win.notify(qsTr("%n event(s) deleted", "", r.deleted))
+            }
+            if (!life.alive) {
+                return
+            }
+            page.deleting = false
+            deleteDialog.close()
+            if (ok) {
+                page.newEvents = 0
+                // even while the list is frozen (paused, sorted, enlarged)
+                eventsModel.refresh()
+            }
+        })
+    }
+
+    function clearEvents() {
+        if (page.deleting) {
+            return
+        }
+        const win = applicationWindow()
+        const life = page._life
+        page.deleting = true
+        Api.request("events.clear", {}, ok => {
+            if (ok) {
+                win.notify(qsTr("Events cleared"))
+            }
+            if (!life.alive) {
+                return
+            }
+            page.deleting = false
+            clearDialog.close()
+            if (ok) {
+                page.newEvents = 0
+                eventsModel.refresh()
+            }
+        })
     }
 
     /// Target matching the event's destination: its host when known.
@@ -466,7 +537,7 @@ Kirigami.ScrollablePage {
         clipboardHelper.selectAll()
         clipboardHelper.copy()
         clipboardHelper.text = ""
-        applicationWindow().showPassiveNotification(qsTr("Copied to the clipboard"))
+        applicationWindow().notify(qsTr("Copied to the clipboard"))
     }
 
     function openContextMenu(row, item, x, y) {
@@ -519,6 +590,11 @@ Kirigami.ScrollablePage {
     /// A column title; a click sorts the list by it (again: reversed).
     component ColumnHeading: QQC2.ToolButton {
         id: heading
+        /// The title of the column, shown by the content item. Not the
+        /// button's `text`: the Plasma style draws that itself, in the
+        /// background, and the title would be there twice, one copy over
+        /// the other.
+        property string title
         /// Sort key of the events query.
         property string sortKey
         readonly property bool sorted: page.sortKey === sortKey
@@ -527,19 +603,19 @@ Kirigami.ScrollablePage {
         rightPadding: Kirigami.Units.smallSpacing
         font.weight: Font.DemiBold
         Accessible.name: sorted
-            ? (page.sortDesc ? qsTr("%1, sorted in descending order").arg(text) : qsTr("%1, sorted in ascending order").arg(text))
-            : text
-        Accessible.description: qsTr("Sort by %1").arg(text)
-        QQC2.ToolTip.text: qsTr("Sort by %1").arg(text)
+            ? (page.sortDesc ? qsTr("%1, sorted in descending order").arg(title) : qsTr("%1, sorted in ascending order").arg(title))
+            : title
+        Accessible.description: qsTr("Sort by %1").arg(title)
+        QQC2.ToolTip.text: qsTr("Sort by %1").arg(title)
         QQC2.ToolTip.visible: hovered
         QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
         onClicked: page.sortBy(sortKey)
         contentItem: RowLayout {
             spacing: Kirigami.Units.smallSpacing
-            QQC2.Label {
+            PlainLabel {
                 Layout.fillWidth: true
                 Layout.maximumWidth: Math.ceil(implicitWidth)
-                text: heading.text
+                text: heading.title
                 font: heading.font
                 elide: Text.ElideRight
                 opacity: heading.sorted ? 1 : 0.8
@@ -564,13 +640,13 @@ Kirigami.ScrollablePage {
         property alias subtitleLabel: subtitleLabel
         property bool selected: false
         spacing: 0
-        QQC2.Label {
+        PlainLabel {
             id: titleLabel
             Layout.fillWidth: true
             elide: Text.ElideRight
             color: cell.selected ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
         }
-        QQC2.Label {
+        PlainLabel {
             id: subtitleLabel
             Layout.fillWidth: true
             elide: Text.ElideRight
@@ -591,7 +667,7 @@ Kirigami.ScrollablePage {
         const old = page.nodeActions
         page.nodeActions = page.nodeAddrs.map(addr => nodeActionComponent.createObject(page, {
             value: addr,
-            text: page.nodeLabel(addr)
+            text: Format.plain(page.nodeLabel(addr))
         }))
         for (const a of old) {
             a.destroy()
@@ -625,7 +701,7 @@ Kirigami.ScrollablePage {
             }
         },
         Kirigami.Action {
-            text: page.actionFilter ? page.actionText(page.actionFilter) : qsTr("All Actions")
+            text: Format.plain(page.actionFilter ? page.actionText(page.actionFilter) : qsTr("All Actions"))
             icon.name: "view-filter"
             tooltip: qsTr("Show only the events with this outcome")
             ChoiceAction { group: "action"; value: ""; text: qsTr("All Actions") }
@@ -635,7 +711,7 @@ Kirigami.ScrollablePage {
         },
         Kirigami.Action {
             visible: page.multipleNodes
-            text: page.nodeFilter ? page.nodeName(page.nodeFilter) : qsTr("All Nodes")
+            text: Format.plain(page.nodeFilter ? page.nodeName(page.nodeFilter) : qsTr("All Nodes"))
             icon.name: "network-server"
             tooltip: qsTr("Show only the events of one node")
             children: [allNodesAction].concat(page.nodeActions)
@@ -731,14 +807,14 @@ Kirigami.ScrollablePage {
             icon.name: "edit-delete"
             displayHint: Kirigami.DisplayHint.AlwaysHide
             visible: page.filtered
-            enabled: eventsModel.count > 0
+            enabled: eventsModel.count > 0 && !page.deleting
             onTriggered: page.confirmDelete()
         },
         Kirigami.Action {
             text: qsTr("Clear Events…")
             icon.name: "edit-clear-all"
             displayHint: Kirigami.DisplayHint.AlwaysHide
-            enabled: eventsModel.count > 0 || (Api.status.storedEvents || 0) > 0
+            enabled: (eventsModel.count > 0 || (Api.status.storedEvents || 0) > 0) && !page.deleting
             onTriggered: clearDialog.open()
         }
     ]
@@ -889,7 +965,7 @@ Kirigami.ScrollablePage {
             position: Kirigami.InlineMessage.Position.Header
             type: Kirigami.MessageType.Error
             visible: eventsModel.error.length > 0
-            text: qsTr("Could not load the events: %1").arg(eventsModel.error)
+            text: Format.plain(qsTr("Could not load the events: %1").arg(eventsModel.error))
         }
 
         QQC2.Control {
@@ -913,7 +989,7 @@ Kirigami.ScrollablePage {
             contentItem: Flow {
                 spacing: Kirigami.Units.smallSpacing
 
-                QQC2.Label {
+                PlainLabel {
                     height: columnChip.implicitHeight
                     verticalAlignment: Text.AlignVCenter
                     text: qsTr("Showing:")
@@ -922,8 +998,8 @@ Kirigami.ScrollablePage {
                     id: columnChip
                     width: Math.min(implicitWidth, filterBar.availableWidth)
                     visible: page.filterColumn.length > 0
-                    text: qsTr("%1: %2").arg(page.columnText(page.filterColumn))
-                        .arg(page.filterLabel || page.filterValue || qsTr("(none)"))
+                    text: Format.plain(qsTr("%1: %2").arg(page.columnText(page.filterColumn))
+                        .arg(page.filterLabel || page.filterValue || qsTr("(none)")))
                     icon.name: "view-filter"
                     checkable: false
                     onRemoved: {
@@ -935,7 +1011,7 @@ Kirigami.ScrollablePage {
                 }
                 Kirigami.Chip {
                     visible: page.actionFilter.length > 0
-                    text: page.actionText(page.actionFilter)
+                    text: Format.plain(page.actionText(page.actionFilter))
                     icon.name: Format.actionIcon(page.actionFilter)
                     icon.color: Format.actionColor(page.actionFilter)
                     iconMask: true
@@ -946,7 +1022,7 @@ Kirigami.ScrollablePage {
                 Kirigami.Chip {
                     width: Math.min(implicitWidth, filterBar.availableWidth)
                     visible: page.nodeFilter.length > 0
-                    text: qsTr("Node: %1").arg(page.nodeLabel(page.nodeFilter))
+                    text: Format.plain(qsTr("Node: %1").arg(page.nodeLabel(page.nodeFilter)))
                     icon.name: "network-server"
                     checkable: false
                     onRemoved: page.nodeFilter = ""
@@ -1052,60 +1128,60 @@ Kirigami.ScrollablePage {
                     Layout.preferredWidth: page.iconColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Time")
+                    title: qsTr("Time")
                     sortKey: "time"
                     Layout.preferredWidth: page.timeColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Process")
+                    title: qsTr("Process")
                     sortKey: "process"
                     Layout.preferredWidth: page.processColumn - Layout.leftMargin
                     Layout.leftMargin: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing
                 }
                 ColumnHeading {
                     visible: page.showArgs
-                    text: qsTr("Command Line")
+                    title: qsTr("Command Line")
                     sortKey: "process_args"
                     Layout.preferredWidth: page.argsColumn
                 }
                 ColumnHeading {
                     visible: page.showUid
-                    text: qsTr("User")
+                    title: qsTr("User")
                     sortKey: "uid"
                     Layout.preferredWidth: page.idColumn
                 }
                 ColumnHeading {
                     visible: page.showPid
-                    text: qsTr("PID")
+                    title: qsTr("PID")
                     sortKey: "pid"
                     Layout.preferredWidth: page.idColumn
                 }
                 ColumnHeading {
                     visible: page.showSource
-                    text: qsTr("Source")
+                    title: qsTr("Source")
                     sortKey: "src_ip"
                     Layout.preferredWidth: page.sourceColumn
                 }
                 ColumnHeading {
-                    text: qsTr("Destination")
+                    title: qsTr("Destination")
                     sortKey: "destination"
                     Layout.preferredWidth: page.destinationColumn
                 }
                 ColumnHeading {
                     visible: page.showProtocol
-                    text: qsTr("Protocol")
+                    title: qsTr("Protocol")
                     sortKey: "protocol"
                     Layout.preferredWidth: page.protocolColumn
                 }
                 ColumnHeading {
                     visible: page.showRule
-                    text: qsTr("Rule")
+                    title: qsTr("Rule")
                     sortKey: "rule"
                     Layout.preferredWidth: page.ruleColumn
                 }
                 ColumnHeading {
                     visible: page.showNode
-                    text: qsTr("Node")
+                    title: qsTr("Node")
                     sortKey: "node"
                     Layout.preferredWidth: page.nodeColumn
                 }
@@ -1201,21 +1277,21 @@ Kirigami.ScrollablePage {
                     subtitle: delegate.row.process_cwd || ""
                     subtitleLabel.elide: Text.ElideMiddle
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.preferredWidth: page.idColumn
                     visible: page.showUid
                     text: String(delegate.row.uid)
                     elide: Text.ElideRight
                     color: delegate.selected ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.preferredWidth: page.idColumn
                     visible: page.showPid
                     text: String(delegate.row.pid)
                     elide: Text.ElideRight
                     color: delegate.selected ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.preferredWidth: page.sourceColumn
                     visible: page.showSource
                     text: page.hostPort(delegate.row.src_ip, delegate.row.src_port)
@@ -1230,7 +1306,7 @@ Kirigami.ScrollablePage {
                     subtitle: delegate.host ? page.hostPort(delegate.row.dst_ip, delegate.row.dst_port)
                         : qsTr("Port %1").arg(delegate.row.dst_port)
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.preferredWidth: page.protocolColumn
                     visible: page.showProtocol
                     text: String(delegate.row.protocol || "").toUpperCase()
@@ -1265,7 +1341,7 @@ Kirigami.ScrollablePage {
             padding: Kirigami.Units.largeSpacing
             contentItem: RowLayout {
                 spacing: Kirigami.Units.largeSpacing
-                QQC2.Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     text: page.filtered || page.customSort
                         ? qsTr("Only the first %1 matching events are shown.").arg(page.number(eventsView.count))
@@ -1293,9 +1369,9 @@ Kirigami.ScrollablePage {
             text: down ? qsTr("Not listening for daemons") : page.filtered ? qsTr("No matching events")
                 : page.onlineNodes.length > 0 ? qsTr("No connections yet")
                 : qsTr("No node connected")
-            explanation: down ? Api.serverError : page.filtered ? qsTr("No stored event matches the current filters.")
+            explanation: Format.plain(down ? Api.serverError : page.filtered ? qsTr("No stored event matches the current filters.")
                 : page.onlineNodes.length > 0 ? qsTr("Connections intercepted by the daemons appear here as they happen.")
-                : qsTr("Start the Sentry or OpenSnitch daemon and point it at %1.").arg(Api.status.address || qsTr("this application"))
+                : qsTr("Start the Sentry or OpenSnitch daemon and point it at %1.").arg(Api.status.address || qsTr("this application")))
             helpfulAction: down ? applicationWindow().serverSettingsAction : page.filtered ? clearFiltersAction : null
         }
     }
@@ -1333,7 +1409,7 @@ Kirigami.ScrollablePage {
                 color: Kirigami.Theme.highlightedTextColor
                 isMask: true
             }
-            QQC2.Label {
+            PlainLabel {
                 text: newEventsButton.text
                 color: Kirigami.Theme.highlightedTextColor
             }
@@ -1371,25 +1447,25 @@ Kirigami.ScrollablePage {
         QQC2.MenuSeparator {}
         // a rule on the executable needs its path
         QQC2.MenuItem {
-            text: qsTr("Allow %1…").arg(contextMenu.app)
+            text: Format.plain(qsTr("Allow %1…").arg(contextMenu.app))
             icon.name: Format.actionIcon("allow")
             enabled: (contextMenu.row.process || "").length > 0
             onTriggered: page.createRule(contextMenu.row, "allow", "process_path")
         }
         QQC2.MenuItem {
-            text: qsTr("Deny %1…").arg(contextMenu.app)
+            text: Format.plain(qsTr("Deny %1…").arg(contextMenu.app))
             icon.name: Format.actionIcon("deny")
             enabled: (contextMenu.row.process || "").length > 0
             onTriggered: page.createRule(contextMenu.row, "deny", "process_path")
         }
         QQC2.MenuSeparator {}
         QQC2.MenuItem {
-            text: qsTr("Allow %1…").arg(contextMenu.dest)
+            text: Format.plain(qsTr("Allow %1…").arg(contextMenu.dest))
             icon.name: Format.actionIcon("allow")
             onTriggered: page.createRule(contextMenu.row, "allow", page.hostTarget(contextMenu.row))
         }
         QQC2.MenuItem {
-            text: qsTr("Deny %1…").arg(contextMenu.dest)
+            text: Format.plain(qsTr("Deny %1…").arg(contextMenu.dest))
             icon.name: Format.actionIcon("deny")
             onTriggered: page.createRule(contextMenu.row, "deny", page.hostTarget(contextMenu.row))
         }
@@ -1400,12 +1476,12 @@ Kirigami.ScrollablePage {
             onTriggered: page.createRule(contextMenu.row, "", "")
         }
         QQC2.MenuItem {
-            text: qsTr("Show Only %1").arg(contextMenu.app)
+            text: Format.plain(qsTr("Show Only %1").arg(contextMenu.app))
             icon.name: "view-filter"
             onTriggered: page.showOnly("process", contextMenu.row.process || "", Format.basename(contextMenu.row.process || ""))
         }
         QQC2.MenuItem {
-            text: qsTr("Show Only %1").arg(contextMenu.dest)
+            text: Format.plain(qsTr("Show Only %1").arg(contextMenu.dest))
             icon.name: "view-filter"
             onTriggered: {
                 const byHost = page.hostTarget(contextMenu.row) === "simple_host"
@@ -1491,43 +1567,49 @@ Kirigami.ScrollablePage {
 
     Kirigami.PromptDialog {
         id: deleteDialog
+        /// What the question is about, kept from when it was asked (see
+        /// confirmDelete()): the query parameters and the filters' text.
+        property var params: null
+        property string filters: ""
         property int count: 0
+        /// The count is not known yet.
+        property bool counting: false
+        /// The question asked last (answers to earlier ones are dropped).
+        property int seq: 0
         title: qsTr("Delete Matching Events?")
-        subtitle: qsTr("%n stored event(s) match the current filters (%1) and will be deleted. Rules are not affected.", "", deleteDialog.count)
-            .arg(page.filterText())
+        subtitle: Format.plain(page.deleting ? qsTr("Deleting %n event(s)…", "", deleteDialog.count)
+            : deleteDialog.counting ? qsTr("Counting the stored events that match the current filters (%1)…").arg(deleteDialog.filters)
+            : qsTr("%n stored event(s) match the current filters (%1) and will be deleted. Rules are not affected.", "", deleteDialog.count)
+                .arg(deleteDialog.filters))
         dialogType: Kirigami.PromptDialog.Warning
         standardButtons: Kirigami.Dialog.Cancel
         customFooterActions: [
             Kirigami.Action {
                 text: qsTr("Delete Events")
                 icon.name: "edit-delete"
-                enabled: deleteDialog.count > 0
-                onTriggered: {
-                    deleteDialog.close()
-                    page.deleteMatching()
-                }
+                // once: the dialog stays, with this off, until it is done
+                enabled: deleteDialog.count > 0 && !deleteDialog.counting && !page.deleting
+                onTriggered: page.deleteMatching(deleteDialog.params)
             }
         ]
+        // a count still on its way is for a question no longer shown
+        onClosed: deleteDialog.seq++
     }
 
     Kirigami.PromptDialog {
         id: clearDialog
         title: qsTr("Clear Events?")
-        subtitle: qsTr("Every stored connection event will be deleted, for all nodes. Rules are not affected.")
+        subtitle: page.deleting ? qsTr("Deleting the events…")
+            : qsTr("Every stored connection event will be deleted, for all nodes. Rules are not affected.")
         dialogType: Kirigami.PromptDialog.Warning
         standardButtons: Kirigami.Dialog.Cancel
         customFooterActions: [
             Kirigami.Action {
                 text: qsTr("Clear Events")
                 icon.name: "edit-clear-all"
-                onTriggered: {
-                    clearDialog.close()
-                    if (Api.call("events.clear") !== undefined) {
-                        page.newEvents = 0
-                        eventsModel.refresh()
-                        applicationWindow().showPassiveNotification(qsTr("Events cleared"))
-                    }
-                }
+                // once: the dialog stays, with this off, until it is done
+                enabled: !page.deleting
+                onTriggered: page.clearEvents()
             }
         ]
     }
@@ -1567,6 +1649,7 @@ Kirigami.ScrollablePage {
                 ruleDialog.close()
                 page.createRule(sample, "", "")
                 ruleDialog.editRequested(sample.node, ruleDialog.preview.rule)
+                deleteDialog.filters = page.filterText()
                 deleteDialog.count = 3
                 deleteDialog.open()
                 start()
@@ -1585,6 +1668,9 @@ Kirigami.ScrollablePage {
         const w = applicationWindow()
         return page.selftest || (w !== null && w.selftest === true)
     }
+    /// --selftest: the dialogs are still being gone through (the window's
+    /// self-test waits for the end before its next step).
+    readonly property bool selftestBusy: selftestTimer.running || selftestCloseTimer.running
 
     Component.onCompleted: {
         readNodes()

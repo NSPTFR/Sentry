@@ -148,14 +148,14 @@ Kirigami.Dialog {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 0
-                Kirigami.Heading {
+                PlainHeading {
                     Layout.fillWidth: true
                     Layout.maximumWidth: dialog.valueWidth
                     level: 3
                     text: Format.basename(dialog.process) || qsTr("Unknown process")
                     elide: Text.ElideRight
                 }
-                QQC2.Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     Layout.maximumWidth: dialog.valueWidth
                     text: qsTr("%1 to %2").arg(String(dialog.event.protocol || "").toUpperCase())
@@ -168,7 +168,7 @@ Kirigami.Dialog {
                 checkable: false
                 closable: false
                 interactive: false
-                text: dialog.actionText(dialog.event.action)
+                text: Format.plain(dialog.actionText(dialog.event.action))
                 icon.name: Format.actionIcon(dialog.event.action)
                 icon.color: Format.actionColor(dialog.event.action)
                 iconMask: true
@@ -181,14 +181,14 @@ Kirigami.Dialog {
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.bottomMargin: Kirigami.Units.largeSpacing
 
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Time:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
                 text: dialog.timeText(dialog.event)
                 wrapMode: Text.Wrap
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Node:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
@@ -200,7 +200,7 @@ Kirigami.Dialog {
                 }
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Rule:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
@@ -212,14 +212,14 @@ Kirigami.Dialog {
                 Kirigami.FormData.isSection: true
                 Kirigami.FormData.label: qsTr("Process")
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Executable:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
                 text: dialog.process || qsTr("Unknown")
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Command line:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
@@ -227,7 +227,7 @@ Kirigami.Dialog {
                 text: dialog.event.process_args || ""
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Working directory:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
@@ -235,11 +235,11 @@ Kirigami.Dialog {
                 text: dialog.event.process_cwd || ""
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Process ID:")
                 text: String(dialog.event.pid || 0)
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("User:")
                 text: dialog.userText(dialog.event)
             }
@@ -248,15 +248,15 @@ Kirigami.Dialog {
                 Kirigami.FormData.isSection: true
                 Kirigami.FormData.label: qsTr("Connection")
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Protocol:")
                 text: String(dialog.event.protocol || "").toUpperCase()
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Source:")
                 text: dialog.hostPort(dialog.event.src_ip, dialog.event.src_port)
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Destination host:")
                 Layout.fillWidth: true
                 Layout.maximumWidth: dialog.valueWidth
@@ -264,7 +264,7 @@ Kirigami.Dialog {
                 text: dialog.host
                 wrapMode: Text.WrapAnywhere
             }
-            Kirigami.SelectableLabel {
+            PlainSelectableLabel {
                 Kirigami.FormData.label: qsTr("Destination:")
                 text: dialog.hostPort(dialog.event.dst_ip, dialog.event.dst_port)
             }

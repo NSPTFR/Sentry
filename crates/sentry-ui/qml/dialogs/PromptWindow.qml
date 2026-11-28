@@ -33,6 +33,9 @@ QQC2.ApplicationWindow {
     property string checksumError: ""
     /// The countdown bar animates only once the window shows the first value.
     property bool _barAnimated: false
+    /// The answer buttons (and their mnemonics) answer this prompt: false
+    /// for a moment after it appears (see armTimer).
+    property bool armed: false
     /// The conditions of the rule the current choices create, one per line.
     property string previewText: ""
     /// Host name of a remote node.
@@ -115,10 +118,10 @@ QQC2.ApplicationWindow {
     /// default target (see showPrompt).
     readonly property var whatModel: prompt
         ? (prompt.targets || []).filter(t => t.data !== "")
-            .map(t => ({ key: t.key, text: targetText(t) }))
+            .map(t => ({ key: t.key, text: Format.plain(targetText(t)) }))
         : []
     readonly property var ipModel: prompt
-        ? (prompt.ipTargets || []).map(t => ({ key: t.key, text: targetText(t) }))
+        ? (prompt.ipTargets || []).map(t => ({ key: t.key, text: Format.plain(targetText(t)) }))
         : []
 
     // Extra conditions that change the rule: a condition repeating the main
@@ -183,6 +186,8 @@ QQC2.ApplicationWindow {
         checksumState = ""
         checksumError = ""
         _barAnimated = false
+        armed = false
+        armTimer.restart()
         nodeName = ""
         if (!p.local && !isSample) {
             const n = Api.call("node.get", { node: p.node })
@@ -421,7 +426,8 @@ QQC2.ApplicationWindow {
         switch (checksumState) {
         case "updating": return qsTr("Updating the rule(s)…", "", n)
         case "updated": return qsTr("%n rule(s) updated to the current checksum.", "", n)
-        case "error": return qsTr("Could not update the rule(s): %1", "", n).arg(esc(checksumError))
+        // no markup here: shown as it is
+        case "error": return Format.plain(qsTr("Could not update the rule(s): %1", "", n).arg(checksumError))
         }
         // The rule names come from the node: escaped (the text is rich).
         if (n === 1) {
@@ -471,6 +477,17 @@ QQC2.ApplicationWindow {
         const main = (prompt.targets || []).find(t => t.key === a.target)
         if (main) out.push(describe(main))
         return out
+    }
+
+    /// An answer from a button or its mnemonic. Ignored while the prompt
+    /// has just appeared: it was meant for the previous one (or for no
+    /// prompt at all), and starts the wait again.
+    function userAnswer(action) {
+        if (!armed) {
+            armTimer.restart()
+            return
+        }
+        answerWith(action)
     }
 
     function answerWith(action) {
@@ -592,6 +609,19 @@ QQC2.ApplicationWindow {
         }
     }
 
+    // The next question takes the place of the one just answered (or timed
+    // out) at once, its buttons under the pointer: the second click of a
+    // double click, a click aimed at the prompt that just went away or a
+    // held Alt+A would answer a question nobody has read. The buttons answer
+    // once the prompt has been there for a moment without such an attempt
+    // (each one starts the wait again, so a held key never gets through).
+    // Only the answers wait: the countdown and the other controls do not.
+    Timer {
+        id: armTimer
+        interval: 500
+        onTriggered: win.armed = true
+    }
+
     Timer {
         interval: 1000
         repeat: true
@@ -616,9 +646,8 @@ QQC2.ApplicationWindow {
 
     /// A value in the forms: plain text, wrapped, elided after a few lines
     /// with the whole text as tooltip.
-    component InfoLabel: QQC2.Label {
+    component InfoLabel: PlainLabel {
         id: infoLabel
-        textFormat: Text.PlainText
         wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         maximumLineCount: 3
         elide: Text.ElideRight
@@ -628,15 +657,14 @@ QQC2.ApplicationWindow {
             id: infoHover
         }
         QQC2.ToolTip.visible: infoHover.hovered && infoLabel.truncated
-        QQC2.ToolTip.text: infoLabel.text
+        QQC2.ToolTip.text: Format.plain(infoLabel.text)
         QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
     }
 
     /// Copyable monospace text (checksum, process tree, environment).
-    component CodeText: Kirigami.SelectableLabel {
+    component CodeText: PlainSelectableLabel {
         font: Kirigami.Theme.fixedWidthFont
         wrapMode: Text.WrapAnywhere
-        textFormat: TextEdit.PlainText
         Layout.fillWidth: true
         Kirigami.FormData.labelAlignment: Qt.AlignTop
     }
@@ -688,17 +716,15 @@ QQC2.ApplicationWindow {
                             spacing: 0
                             Layout.fillWidth: true
 
-                            Kirigami.Heading {
+                            PlainHeading {
                                 level: 2
                                 text: win.appName || qsTr("Outgoing connection")
-                                textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
                             }
-                            QQC2.Label {
+                            PlainLabel {
                                 visible: text !== ""
                                 text: win.path
-                                textFormat: Text.PlainText
                                 opacity: 0.7
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
@@ -706,6 +732,7 @@ QQC2.ApplicationWindow {
                         }
                     }
 
+                    // Markup on purpose: the values are escaped (esc()).
                     QQC2.Label {
                         text: win.summary
                         textFormat: Text.StyledText
@@ -851,6 +878,11 @@ QQC2.ApplicationWindow {
                             textRole: "text"
                             valueRole: "key"
                             Layout.preferredWidth: win.fieldWidth
+                            // Scrolling over the prompt (it opens under the
+                            // pointer) must not change the rule: the Plasma
+                            // style lets the wheel step through the items,
+                            // e.g. from "12h" to "forever".
+                            wheelEnabled: false
                             onActivated: win.changed()
                             popup.onAboutToShow: win.interact()
                         }
@@ -860,6 +892,7 @@ QQC2.ApplicationWindow {
                             model: Format.durations
                             textRole: "text"
                             valueRole: "value"
+                            wheelEnabled: false
                             onActivated: win.changed()
                             popup.onAboutToShow: win.interact()
                         }
@@ -902,6 +935,7 @@ QQC2.ApplicationWindow {
                                     valueRole: "key"
                                     Accessible.name: qsTr("Destination")
                                     Layout.fillWidth: true
+                                    wheelEnabled: false
                                     onActivated: {
                                         dstIpCheck.checked = true
                                         win.changed()
@@ -918,7 +952,7 @@ QQC2.ApplicationWindow {
                             QQC2.CheckBox {
                                 id: uidCheck
                                 visible: win._target !== "user_id"
-                                text: qsTr("User %1").arg(win.userText)
+                                text: Format.plain(qsTr("User %1").arg(win.userText))
                                 onToggled: win.changed()
                             }
                             QQC2.CheckBox {
@@ -927,7 +961,7 @@ QQC2.ApplicationWindow {
                                 enabled: win.md5 !== ""
                                 onToggled: win.changed()
                                 QQC2.ToolTip.visible: hovered
-                                QQC2.ToolTip.text: win.md5
+                                QQC2.ToolTip.text: Format.plain(win.md5)
                                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                             }
                         }
@@ -1010,7 +1044,7 @@ QQC2.ApplicationWindow {
                 Layout.preferredWidth: Kirigami.Units.iconSizes.small
                 Layout.preferredHeight: Kirigami.Units.iconSizes.small
             }
-            QQC2.Label {
+            PlainLabel {
                 text: win.queued > 0 ? qsTr("%n more question(s) pending", "", win.queued) : ""
                 color: Kirigami.Theme.neutralTextColor
                 elide: Text.ElideRight
@@ -1023,7 +1057,9 @@ QQC2.ApplicationWindow {
                 Accessible.description: win.counting && win.defaultAction === "reject"
                     ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("reject")
-                onClicked: win.answerWith("reject")
+                // dimmed until it answers (see armTimer)
+                opacity: win.armed ? 1 : 0.5
+                onClicked: win.userAnswer("reject")
                 Keys.onReturnPressed: clicked()
                 Keys.onEnterPressed: clicked()
                 QQC2.ToolTip.visible: hovered
@@ -1036,7 +1072,9 @@ QQC2.ApplicationWindow {
                 Accessible.description: win.counting && win.defaultAction === "deny"
                     ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("deny")
-                onClicked: win.answerWith("deny")
+                // dimmed until it answers (see armTimer)
+                opacity: win.armed ? 1 : 0.5
+                onClicked: win.userAnswer("deny")
                 Keys.onReturnPressed: clicked()
                 Keys.onEnterPressed: clicked()
                 QQC2.ToolTip.visible: hovered
@@ -1049,7 +1087,9 @@ QQC2.ApplicationWindow {
                 Accessible.description: win.counting && win.defaultAction === "allow"
                     ? qsTr("Applied automatically when the countdown ends") : ""
                 icon.name: Format.actionIcon("allow")
-                onClicked: win.answerWith("allow")
+                // dimmed until it answers (see armTimer)
+                opacity: win.armed ? 1 : 0.5
+                onClicked: win.userAnswer("allow")
                 Keys.onReturnPressed: clicked()
                 Keys.onEnterPressed: clicked()
                 QQC2.ToolTip.visible: hovered

@@ -78,10 +78,16 @@ impl QueueInner {
     }
 }
 
+/// Netfilter hooks a packet can be queued from (`enum nf_inet_hooks`).
+pub const HOOK_LOCAL_IN: u8 = 1;
+pub const HOOK_LOCAL_OUT: u8 = 3;
+
 /// A packet waiting for a verdict. If dropped without one, it is accepted
 /// (fail open, like upstream).
 pub struct Packet {
     pub id: u32,
+    /// The netfilter hook it was queued from.
+    pub hook: u8,
     pub data: Vec<u8>,
     pub mark: u32,
     pub uid: Option<u32>,
@@ -96,6 +102,7 @@ impl Packet {
     pub fn detached(data: Vec<u8>) -> Packet {
         Packet {
             id: 0,
+            hook: HOOK_LOCAL_OUT,
             data,
             mark: 0,
             uid: None,
@@ -178,21 +185,21 @@ fn be32(d: &[u8]) -> Option<u32> {
 
 /// Decodes a NFQNL_MSG_PACKET body (after the nlmsghdr).
 fn parse_packet_msg(body: &[u8], q: &Arc<QueueInner>) -> Option<Packet> {
-    let mut p = Packet {
-        id: 0,
-        data: Vec::new(),
-        mark: 0,
-        uid: None,
-        iface_in: 0,
-        iface_out: 0,
-        queue: Some(q.clone()),
-        done: false,
-    };
+    let mut p = parse_packet(body)?;
+    p.queue = Some(q.clone());
+    Some(p)
+}
+
+/// The packet of a NFQNL_MSG_PACKET body, not bound to its queue yet.
+fn parse_packet(body: &[u8]) -> Option<Packet> {
+    let mut p = Packet::detached(Vec::new());
     let mut have_id = false;
     for (typ, data) in attrs(body.get(4..)?) {
         match typ {
             NFQA_PACKET_HDR => {
+                // struct nfqnl_msg_packet_hdr: packet_id, hw_protocol, hook
                 p.id = be32(data)?;
+                p.hook = *data.get(6)?;
                 have_id = true;
             }
             NFQA_MARK => p.mark = be32(data)?,
@@ -203,11 +210,8 @@ fn parse_packet_msg(body: &[u8], q: &Arc<QueueInner>) -> Option<Packet> {
             _ => {}
         }
     }
-    if !have_id {
-        p.done = true;
-        return None;
-    }
-    Some(p)
+    // without an id there is nothing to give a verdict on
+    have_id.then_some(p)
 }
 
 pub struct Queue {
@@ -358,7 +362,7 @@ fn run(q: Arc<QueueInner>, stop: Arc<AtomicBool>, tx: Sender<Packet>) {
     crate::debug!("queue {} reader exited", q.num);
 }
 
-/// Convenience: an unbounded channel for packets.
+/// Convenience: a channel holding as many packets as the kernel queue.
 pub fn channel() -> (Sender<Packet>, Receiver<Packet>) {
     crossbeam_channel::bounded(DEFAULT_QUEUE_SIZE as usize)
 }
@@ -378,6 +382,18 @@ mod tests {
         assert_eq!(v[0], (NFQA_MARK, 7u32.to_be_bytes().to_vec()));
         assert_eq!(v[1], (NFQA_PAYLOAD, vec![1, 2, 3]));
         assert_eq!(be32(&v[2].1), Some(1000));
+    }
+
+    #[test]
+    fn packet_header() {
+        let mut b = vec![0u8; 4]; // nfgenmsg
+        put_attr(&mut b, NFQA_PACKET_HDR, &[0, 0, 0, 9, 0x08, 0x00, HOOK_LOCAL_IN]);
+        put_attr(&mut b, NFQA_PAYLOAD, &[1, 2, 3]);
+        let p = parse_packet(&b).unwrap();
+        assert_eq!((p.id, p.hook, p.data.as_slice()), (9, HOOK_LOCAL_IN, &[1u8, 2, 3][..]));
+        let mut b = vec![0u8; 4];
+        put_attr(&mut b, NFQA_PAYLOAD, &[1, 2, 3]);
+        assert!(parse_packet(&b).is_none(), "no id: nothing to give a verdict on");
     }
 
     #[test]
