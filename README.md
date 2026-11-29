@@ -150,7 +150,8 @@ cargo build --release
 # binary: target/release/sentryd
 ```
 
-You need Rust 1.80 or newer. `protoc` comes vendored through `protoc-bin-vendored`,
+You need Rust 1.89 or newer (the `rust-version` of `Cargo.toml`, which the
+dependencies of `Cargo.lock` need). `protoc` comes vendored through `protoc-bin-vendored`,
 so no system packages are required to build.
 
 ## Installing
@@ -231,6 +232,13 @@ Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 Edits to the file are picked up live, and so are changes the GUI pushes.
 
 ## Testing
+
+CI runs one fixed Rust release (`RUST_TOOLCHAIN` in
+`.github/workflows/ci.yml`), so that a new release, with new clippy lints,
+can't fail a change that has nothing to do with them. Moving to a newer one
+is a change of its own: raise `RUST_TOOLCHAIN`, then fix what its clippy
+reports. Another release's clippy may report other lints locally. CI also
+checks that the crates build with their `rust-version`.
 
 ```sh
 cargo test                       # unit tests + gRPC client integration test (no root needed)

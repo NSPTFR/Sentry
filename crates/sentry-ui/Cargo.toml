@@ -4,6 +4,7 @@ description = "Sentry GUI: KDE Plasma (Qt 6 / Kirigami) interface for Sentry and
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 
 [[bin]]

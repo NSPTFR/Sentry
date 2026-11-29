@@ -81,7 +81,7 @@ build() {
     # end up owned by root)
     [[ $EUID -ne 0 || -z ${SUDO_USER:-} ]] \
         || die "run this script without sudo: it builds as you, then calls sudo itself (or build first and pass --no-build)"
-    command -v cargo > /dev/null || die "cargo not found: install Rust 1.80 or newer (https://rustup.rs)"
+    command -v cargo > /dev/null || die "cargo not found: install Rust 1.89 or newer (https://rustup.rs)"
     local packages=()
     if ((DAEMON)); then packages+=(-p sentryd); fi
     if ((GUI)); then
