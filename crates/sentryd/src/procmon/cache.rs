@@ -43,7 +43,8 @@ pub fn add_checksum_hash(algo: &str) {
     }
 }
 
-fn maybe_checksum(p: &Process) {
+/// Computes the checksums the rules use, if they are enabled.
+pub(crate) fn maybe_checksum(p: &Process) {
     if compute_checksums_enabled() {
         let algos = HASHES.read().clone();
         p.compute_checksums(&algos);

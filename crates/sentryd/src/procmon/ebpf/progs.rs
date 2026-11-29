@@ -11,6 +11,19 @@
 //!   to one (it is recorded as 0.0.0.0).
 //! - `udpv6_sendmsg(sk, msg, len)`: the same in IPv6. A datagram to an
 //!   IPv4-mapped address goes through `udp_sendmsg`, which records it.
+//!
+//! With them, when execs are tracked, the image of the sender: which exec
+//! of which process it runs the program of (see [`super::execs`]). Three
+//! programs keep the image of each process in a map:
+//! - `begin_new_exec(bprm)` (`flush_old_exec` before Linux 5.9), the point
+//!   of no return of an exec, just before the program is replaced: the
+//!   process is in exec until
+//! - the `sched_process_exec` tracepoint, the exec done: a new image, also
+//!   sent to the daemon through a ring buffer, for it to read the details
+//!   of the new program while it runs;
+//! - the `sched_process_fork` tracepoint: a new process runs the image of
+//!   the one that forked it (and an image a dead process left under its pid
+//!   is removed).
 
 use super::asm::{Asm, Label, Reg, Size, R0, R1, R10, R2, R3, R4, R6, R7, R8};
 use super::btf::Btf;
@@ -22,11 +35,15 @@ pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 /// Helper functions.
+const MAP_LOOKUP_ELEM: i32 = 1;
 const MAP_UPDATE_ELEM: i32 = 2;
+const MAP_DELETE_ELEM: i32 = 3;
 pub const PROBE_READ: i32 = 4;
+const KTIME_GET_NS: i32 = 5;
 const GET_CURRENT_PID_TGID: i32 = 14;
 const GET_CURRENT_UID_GID: i32 = 15;
 pub const PROBE_READ_KERNEL: i32 = 113;
+const RINGBUF_OUTPUT: i32 = 130;
 
 /// The map's key: the connection as the kernel sees it.
 pub const KEY_SIZE: usize = 44;
@@ -40,13 +57,23 @@ pub const K_SPORT: usize = 36;
 pub const K_DPORT: usize = 38;
 pub const K_PROTO: usize = 40;
 pub const K_FAMILY: usize = 41;
-/// The map's value: tgid (the pid) and uid of the sending task.
-pub const VALUE_SIZE: usize = 8;
+/// The map's value: tgid (the pid) and uid of the sending task, then its
+/// image (zeroes when it is not known).
+pub const VALUE_SIZE: usize = 24;
+pub const V_IMAGE: usize = 8;
+
+/// An image, the value of the images map (keyed by tgid), and the record
+/// the ring buffer gets at each exec: the tgid of the process that exec'd
+/// (u32, then 4 zero bytes) and when (`bpf_ktime_get_ns`).
+pub const IMAGE_SIZE: usize = 16;
+/// The time of an image whose exec is under way.
+pub const IN_EXEC: u64 = u64::MAX;
 
 /// Where the programs keep things on their stack (from the frame pointer).
 const KEY: i16 = -48;
 const TMP: i16 = -56;
-const VALUE: i16 = -64;
+const VALUE: i16 = -80;
+const PID: i16 = -88;
 
 /// Offsets of the probed functions' first two arguments in `struct pt_regs`.
 #[cfg(target_arch = "x86_64")]
@@ -76,6 +103,8 @@ pub struct Layout {
     pub netns: Option<(u32, u32)>,
     /// In `struct msghdr`.
     pub msg_name: u32,
+    /// `pid` and `tgid` in `struct task_struct`, for the tracking of execs.
+    pub task: Option<(u32, u32)>,
 }
 
 impl Layout {
@@ -99,6 +128,7 @@ impl Layout {
             v6,
             netns,
             msg_name: need("msghdr", &["msg_name"], 8)?,
+            task: find("task_struct", &["pid"], 4).zip(find("task_struct", &["tgid"], 4)),
         })
     }
 }
@@ -150,7 +180,7 @@ impl Gen {
 
     /// Completes the key with the network namespace of the socket in R6 and
     /// stores the current task under it.
-    fn save(&mut self, l: &Layout, map: i32) {
+    fn save(&mut self, l: &Layout, maps: Maps) {
         if let Some((net, inum)) = l.netns {
             let skip = self.a.label();
             self.read(TMP, 8, R6, net);
@@ -162,15 +192,24 @@ impl Gen {
         self.a.call(GET_CURRENT_PID_TGID);
         self.a.rsh(R0, 32);
         self.a.stx(Size::W, R10, VALUE, R0);
+        self.a.stx(Size::W, R10, PID, R0);
         self.a.call(GET_CURRENT_UID_GID);
         self.a.stx(Size::W, R10, VALUE + 4, R0);
-        self.a.ld_map_fd(R1, map);
-        self.a.mov_reg(R2, R10);
-        self.a.add(R2, KEY as i32);
-        self.a.mov_reg(R3, R10);
-        self.a.add(R3, VALUE as i32);
-        self.a.mov(R4, 0); // BPF_ANY: a newer connection replaces an older one
-        self.a.call(MAP_UPDATE_ELEM);
+        let image = VALUE + V_IMAGE as i16;
+        self.a.st(Size::DW, R10, image, 0);
+        self.a.st(Size::DW, R10, image + 8, 0);
+        if let Some(images) = maps.images {
+            let unknown = self.a.label();
+            self.a.ld_map_fd(R1, images);
+            self.a.mov_reg(R2, R10);
+            self.a.add(R2, PID as i32);
+            self.a.call(MAP_LOOKUP_ELEM);
+            self.a.jeq(R0, 0, unknown);
+            copy_image(&mut self.a, R0, image);
+            self.a.bind(unknown);
+        }
+        // BPF_ANY: a newer connection replaces an older one
+        update(&mut self.a, maps.conns, KEY, VALUE);
     }
 
     fn finish(mut self, out: Label) -> Result<Vec<super::asm::Insn>, String> {
@@ -181,10 +220,37 @@ impl Gen {
     }
 }
 
-pub type Program = fn(&Layout, i32, i32, [i16; 2]) -> Result<Vec<super::asm::Insn>, String>;
+/// `map[*(fp + key)] = *(fp + value)`, whatever was there (BPF_ANY).
+fn update(a: &mut Asm, map: i32, key: i16, value: i16) {
+    a.ld_map_fd(R1, map);
+    a.mov_reg(R2, R10);
+    a.add(R2, key as i32);
+    a.mov_reg(R3, R10);
+    a.add(R3, value as i32);
+    a.mov(R4, 0);
+    a.call(MAP_UPDATE_ELEM);
+}
+
+/// Copies the image at `from` (a map value) to the stack at `to`.
+fn copy_image(a: &mut Asm, from: Reg, to: i16) {
+    a.ldx(Size::DW, R1, from, 0);
+    a.stx(Size::DW, R10, to, R1);
+    a.ldx(Size::DW, R1, from, 8);
+    a.stx(Size::DW, R10, to + 8, R1);
+}
+
+/// Descriptors of the maps the probes of connections write and read.
+#[derive(Debug, Clone, Copy)]
+pub struct Maps {
+    pub conns: i32,
+    /// The image of each process, when execs are tracked.
+    pub images: Option<i32>,
+}
+
+pub type Program = fn(&Layout, Maps, i32, [i16; 2]) -> Result<Vec<super::asm::Insn>, String>;
 
 /// kprobe of `int tcp_connect(struct sock *sk)`.
-pub fn tcp_connect(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> Result<Vec<super::asm::Insn>, String> {
+pub fn tcp_connect(l: &Layout, maps: Maps, read_helper: i32, args: [i16; 2]) -> Result<Vec<super::asm::Insn>, String> {
     let mut g = Gen::new(read_helper);
     let (out, v4, ports) = (g.a.label(), g.a.label(), g.a.label());
     g.a.ldx(Size::DW, R6, R1, args[0]);
@@ -219,12 +285,12 @@ pub fn tcp_connect(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> Re
     g.read(k(K_SPORT), 2, R6, l.num);
     g.read(k(K_DPORT), 2, R6, l.dport);
     g.a.st(Size::B, R10, k(K_PROTO), IPPROTO_TCP.into());
-    g.save(l, map);
+    g.save(l, maps);
     g.finish(out)
 }
 
 /// kprobe of `int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)`.
-pub fn udp_sendmsg(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> Result<Vec<super::asm::Insn>, String> {
+pub fn udp_sendmsg(l: &Layout, maps: Maps, read_helper: i32, args: [i16; 2]) -> Result<Vec<super::asm::Insn>, String> {
     let mut g = Gen::new(read_helper);
     let (out, connected, common) = (g.a.label(), g.a.label(), g.a.label());
     g.a.ldx(Size::DW, R6, R1, args[0]);
@@ -249,12 +315,17 @@ pub fn udp_sendmsg(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> Re
     g.read(k(K_SPORT), 2, R6, l.num);
     g.a.st(Size::B, R10, k(K_PROTO), IPPROTO_UDP.into());
     g.a.st(Size::B, R10, k(K_FAMILY), AF_INET.into());
-    g.save(l, map);
+    g.save(l, maps);
     g.finish(out)
 }
 
 /// kprobe of `int udpv6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)`.
-pub fn udpv6_sendmsg(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> Result<Vec<super::asm::Insn>, String> {
+pub fn udpv6_sendmsg(
+    l: &Layout,
+    maps: Maps,
+    read_helper: i32,
+    args: [i16; 2],
+) -> Result<Vec<super::asm::Insn>, String> {
     let (daddr6, saddr6) = l.v6.ok_or("the kernel has no IPv6")?;
     let mut g = Gen::new(read_helper);
     let (out, connected, check, v6) = (g.a.label(), g.a.label(), g.a.label(), g.a.label());
@@ -286,6 +357,82 @@ pub fn udpv6_sendmsg(l: &Layout, map: i32, read_helper: i32, args: [i16; 2]) -> 
     g.read(k(K_SPORT), 2, R6, l.num);
     g.a.st(Size::B, R10, k(K_PROTO), IPPROTO_UDP.into());
     g.a.st(Size::B, R10, k(K_FAMILY), AF_INET6.into());
-    g.save(l, map);
+    g.save(l, maps);
+    g.finish(out)
+}
+
+/// kprobe of `begin_new_exec(bprm)` (or `flush_old_exec`): the current
+/// process is in exec, its program about to be replaced.
+pub fn exec_begins(images: i32) -> Result<Vec<super::asm::Insn>, String> {
+    const IMAGE: i16 = -16;
+    let mut a = Asm::default();
+    a.call(GET_CURRENT_PID_TGID);
+    a.rsh(R0, 32);
+    a.stx(Size::W, R10, IMAGE, R0);
+    a.st(Size::W, R10, IMAGE + 4, 0);
+    a.st(Size::DW, R10, IMAGE + 8, IN_EXEC as i64 as i32);
+    // (keyed by the tgid at the start of the image)
+    update(&mut a, images, IMAGE, IMAGE);
+    a.mov(R0, 0);
+    a.exit();
+    a.finish()
+}
+
+/// Raw tracepoint `sched_process_exec(p, old_pid, bprm)`: the current
+/// process runs its new program, a new image, recorded and sent.
+pub fn exec_done(images: i32, ring: i32) -> Result<Vec<super::asm::Insn>, String> {
+    const IMAGE: i16 = -16;
+    let mut a = Asm::default();
+    a.call(GET_CURRENT_PID_TGID);
+    a.rsh(R0, 32);
+    a.stx(Size::W, R10, IMAGE, R0);
+    a.st(Size::W, R10, IMAGE + 4, 0);
+    a.call(KTIME_GET_NS);
+    a.stx(Size::DW, R10, IMAGE + 8, R0);
+    update(&mut a, images, IMAGE, IMAGE);
+    a.ld_map_fd(R1, ring);
+    a.mov_reg(R2, R10);
+    a.add(R2, IMAGE as i32);
+    a.mov(R3, IMAGE_SIZE as i32);
+    a.mov(R4, 0);
+    a.call(RINGBUF_OUTPUT);
+    a.mov(R0, 0);
+    a.exit();
+    a.finish()
+}
+
+/// Raw tracepoint `sched_process_fork(parent, child)`, run by the parent: a
+/// new process (not a thread) has the image of its parent, or none.
+pub fn forked(l: &Layout, images: i32, read_helper: i32) -> Result<Vec<super::asm::Insn>, String> {
+    let (pid, tgid) = l.task.ok_or("the kernel's task_struct has no pid and tgid")?;
+    // the child's pid and tgid, the parent's tgid, the image
+    const CHILD: i16 = -8;
+    const PARENT: i16 = -16;
+    const IMAGE: i16 = -32;
+    let mut g = Gen::new(read_helper);
+    let (out, none) = (g.a.label(), g.a.label());
+    g.a.ldx(Size::DW, R6, R1, 8);
+    g.read(CHILD, 4, R6, pid);
+    g.read(CHILD + 4, 4, R6, tgid);
+    g.a.ldx(Size::W, R1, R10, CHILD);
+    g.a.ldx(Size::W, R2, R10, CHILD + 4);
+    g.a.jne_reg(R1, R2, out);
+    g.a.jeq(R2, 0, out);
+    g.a.call(GET_CURRENT_PID_TGID);
+    g.a.rsh(R0, 32);
+    g.a.stx(Size::W, R10, PARENT, R0);
+    g.a.ld_map_fd(R1, images);
+    g.a.mov_reg(R2, R10);
+    g.a.add(R2, PARENT as i32);
+    g.a.call(MAP_LOOKUP_ELEM);
+    g.a.jeq(R0, 0, none);
+    copy_image(&mut g.a, R0, IMAGE);
+    update(&mut g.a, images, CHILD + 4, IMAGE);
+    g.a.ja(out);
+    g.a.bind(none);
+    g.a.ld_map_fd(R1, images);
+    g.a.mov_reg(R2, R10);
+    g.a.add(R2, (CHILD + 4) as i32);
+    g.a.call(MAP_DELETE_ELEM);
     g.finish(out)
 }

@@ -10,7 +10,8 @@
 # With "none" the NFQUEUE rule is added by this script; with "iptables" or
 # "nftables" the daemon installs (and on exit removes) its own interception
 # rules, and the script also checks that:
-#  - (ebpf) the processes were found by the eBPF probes;
+#  - (ebpf) the processes were found by the eBPF probes, which track execs,
+#    and the rule applies to a sender that exits or execs right after sending;
 #  - what the firewall drops is dropped whatever its source port (the daemon
 #    queues what comes from port 53, to learn names from the DNS answers);
 #  - a DNS answer is delivered, and a rule on the name it gave then applies;
@@ -107,7 +108,11 @@ if [[ "$FW" == nftables ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
 fi
 if [[ "$METHOD" == ebpf ]]; then
+    # (by then /proc shows nothing, or /bin/true: the probes saw the sender)
+    expect "$(as_user python3 -I - 9998 127.0.0.1 0 exits < "$HERE/udp_test.py")" BLOCKED
+    expect "$(as_user python3 -I - 9998 127.0.0.1 0 execs < "$HERE/udp_test.py")" BLOCKED
     grep -q '\[ebpf\] process monitor started' "$WORK/daemon.log" || FAILED+=("the eBPF process monitor did not start")
+    grep -q '\[ebpf\] .* probes attached, execs tracked' "$WORK/daemon.log" || FAILED+=("execs are not tracked")
     FOUND=$(grep -c '\[ebpf\] PID found' "$WORK/daemon.log" || true)
     echo "processes found by the eBPF probes: $FOUND"
     [[ "$FOUND" -ge 2 ]] || FAILED+=("the eBPF probes found $FOUND processes")

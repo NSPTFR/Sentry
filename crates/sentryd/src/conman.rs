@@ -83,14 +83,14 @@ impl Connection {
             process: Arc::new(Process::empty(-1, "")),
         };
 
-        let (pid, mut uid) =
-            match procmon::ebpf::lookup(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port) {
-                Some(owner) => {
-                    crate::debug!("[ebpf] PID found {} (uid {})", owner.pid, owner.uid);
-                    (owner.pid as i64, owner.uid as i64)
-                }
-                None => con.find_socket_owner(),
-            };
+        let owner = procmon::ebpf::lookup(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port);
+        let (pid, mut uid) = match &owner {
+            Some(o) => {
+                crate::debug!("[ebpf] PID found {} (uid {}, {:?})", o.pid, o.uid, o.image);
+                (o.pid as i64, o.uid as i64)
+            }
+            None => con.find_socket_owner(),
+        };
 
         if let Some(pkt_uid) = pkt.uid {
             uid = pkt_uid as i64;
@@ -102,7 +102,11 @@ impl Connection {
             return Some(con);
         }
 
-        match procmon::find_process(pid, intercept_unknown) {
+        let found = match &owner {
+            Some(o) => procmon::find_owner(o, intercept_unknown),
+            None => procmon::find_process(pid, intercept_unknown),
+        };
+        match found {
             Some(p) => {
                 con.process = p;
                 Some(con)
