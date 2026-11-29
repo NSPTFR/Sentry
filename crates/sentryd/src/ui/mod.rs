@@ -491,10 +491,10 @@ impl Client {
             }
         }
 
-        // The configuration keeps the method as written (this daemon only
-        // has "proc"), so an unchanged method is not a reload. An
-        // unsupported one is a warning, not an error: the rest of the
-        // configuration is applied and saved.
+        // The configuration keeps the method as written, also when it falls
+        // back to "proc", so an unchanged method is not a reload. A method
+        // that is unsupported or cannot be loaded is a warning, not an
+        // error: the rest of the configuration is applied and saved.
         let reload_proc = !reload || new.proc_monitor_method != old.proc_monitor_method;
         if reload_proc {
             if let Err(e) = procmon::set_monitor_method(&new.proc_monitor_method) {

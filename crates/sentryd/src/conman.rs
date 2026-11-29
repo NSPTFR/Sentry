@@ -83,30 +83,14 @@ impl Connection {
             process: Arc::new(Process::empty(-1, "")),
         };
 
-        let (uid, mut inodes) =
-            netlink::sock::get_socket_info(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port);
-        let mut uid = uid;
-        if inodes.is_empty() {
-            if let Some(e) = netstat::find_entry(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port) {
-                if e.inode > 0 {
-                    inodes.insert(0, e.inode as u32);
+        let (pid, mut uid) =
+            match procmon::ebpf::lookup(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port) {
+                Some(owner) => {
+                    crate::debug!("[ebpf] PID found {} (uid {})", owner.pid, owner.uid);
+                    (owner.pid as i64, owner.uid as i64)
                 }
-                if uid < 0 {
-                    uid = e.user_id;
-                }
-            }
-        }
-
-        let mut pid = -1;
-        for inode in inodes {
-            let key = format!("{}{}{}{}{}", inode, con.src_ip, con.src_port, con.dst_ip, con.dst_port);
-            pid = procmon::find::pid_from_inode(inode, &key);
-            if pid != -1 {
-                crate::debug!("PID found {} [{}]", pid, inode);
-                con.inode = inode as i64;
-                break;
-            }
-        }
+                None => con.find_socket_owner(),
+            };
 
         if let Some(pkt_uid) = pkt.uid {
             uid = pkt_uid as i64;
@@ -128,6 +112,39 @@ impl Connection {
                 None
             }
         }
+    }
+
+    /// (pid, uid) of the socket of the connection, through its inode
+    /// (sock_diag, /proc/net and /proc/<pid>/fd): -1 for what is not found.
+    fn find_socket_owner(&mut self) -> (i64, i64) {
+        let (uid, mut inodes) =
+            netlink::sock::get_socket_info(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port);
+        let mut uid = uid;
+        if inodes.is_empty() {
+            if let Some(e) =
+                netstat::find_entry(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port)
+            {
+                if e.inode > 0 {
+                    inodes.insert(0, e.inode as u32);
+                }
+                if uid < 0 {
+                    uid = e.user_id;
+                }
+            }
+        }
+        for inode in inodes {
+            let key = format!(
+                "{}{}{}{}{}",
+                inode, self.src_ip, self.src_port, self.dst_ip, self.dst_port
+            );
+            let pid = procmon::find::pid_from_inode(inode, &key);
+            if pid != -1 {
+                crate::debug!("PID found {} [{}]", pid, inode);
+                self.inode = inode as i64;
+                return (pid, uid);
+            }
+        }
+        (-1, uid)
     }
 
     pub fn to(&self) -> String {
