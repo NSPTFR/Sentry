@@ -211,11 +211,12 @@ pub async fn connect(address: &str, auth: &ServerAuth, trust: &Trust) -> anyhow:
                         let stream = match addr {
                             Address::Unix(p) => tokio::net::UnixStream::connect(p).await?,
                             Address::Abstract(name) => {
+                                // (not std's connect, which blocks: on a
+                                // listener that takes no connection, for
+                                // ever, the connect timeout cannot stop it)
                                 use std::os::linux::net::SocketAddrExt;
                                 let sa = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-                                let s = std::os::unix::net::UnixStream::connect_addr(&sa)?;
-                                s.set_nonblocking(true)?;
-                                tokio::net::UnixStream::from_std(s)?
+                                tokio::net::UnixStream::connect_addr(&sa.into()).await?
                             }
                             Address::Tcp(_) => unreachable!(),
                         };
@@ -331,6 +332,34 @@ mod tests {
         let e = check_tcp(local, peer, "tcp", &trust(false)).await.unwrap_err();
         let refused = e.get_ref().and_then(|e| e.downcast_ref::<Untrusted>()).unwrap();
         assert_eq!(refused.uid, Some(me()), "the listener's user");
+    }
+
+    /// A listener on an abstract socket that takes no connection (its
+    /// backlog full) does not hold the daemon: the connection fails.
+    #[test]
+    fn abstract_listener_taking_nothing() {
+        use std::os::fd::AsRawFd;
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("sentryd-test-{}-{}", std::process::id(), crate::core::unix_nanos());
+        let sa = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let gui = std::os::unix::net::UnixListener::bind_addr(&sa).unwrap();
+        // SAFETY: a valid listening socket.
+        assert_eq!(unsafe { libc::listen(gui.as_raw_fd(), 0) }, 0);
+        let _waiting = std::os::unix::net::UnixStream::connect_addr(&sa).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let address = format!("unix-abstract:{name}");
+            let _ = tx.send(
+                rt.block_on(connect(&address, &ServerAuth::default(), &trust(true)))
+                    .is_ok(),
+            );
+        });
+        let connected = rx.recv_timeout(Duration::from_secs(10)).expect("connect still blocked");
+        assert!(!connected);
     }
 
     /// The refusal is told apart from other failures through tonic's errors.
