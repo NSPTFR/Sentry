@@ -37,12 +37,16 @@ struct FakeUi {
     to_daemon: Arc<Mutex<Option<NotificationTx>>>,
     /// How long the user takes to answer.
     ask_delay: Arc<Mutex<Duration>>,
+    /// How long the next ping takes to be answered.
+    ping_delay: Arc<Mutex<Duration>>,
 }
 
 #[tonic::async_trait]
 impl Ui for FakeUi {
     async fn ping(&self, req: Request<pb::PingRequest>) -> Result<Response<pb::PingReply>, Status> {
         self.state.lock().unwrap().pings += 1;
+        let delay = std::mem::take(&mut *self.ping_delay.lock().unwrap());
+        tokio::time::sleep(delay).await;
         Ok(Response::new(pb::PingReply { id: req.get_ref().id }))
     }
 
@@ -622,5 +626,79 @@ async fn a_dropped_gui_loses_control() {
     assert!(rules.get("000-after").is_none());
     assert!(!rules_dir.join("000-after.json").exists());
     assert!(ui.state.lock().unwrap().replies.iter().all(|r| r.id < 2));
+    client.close();
+}
+
+/// The configuration moves the GUI while the daemon is dialling it (the old
+/// GUI is slow to answer): the daemon ends at the new address, not at the
+/// one dialled with the previous settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gui_moved_while_dialled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old_sock, new_sock) = (dir.path().join("old.sock"), dir.path().join("new.sock"));
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(&cfg_file, gui_config(&old_sock, &rules_dir)).unwrap();
+    let (old_gui, new_gui) = (FakeUi::default(), FakeUi::default());
+    *old_gui.ping_delay.lock().unwrap() = Duration::from_millis(800);
+    serve(&old_gui, &old_sock);
+    serve(&new_gui, &new_sock);
+    let (client, _rules) = start_client(&cfg_file).await;
+    client.connect();
+    wait_for("the old GUI dialled", || old_gui.state.lock().unwrap().pings > 0).await;
+    let moved = Config::parse(&gui_config(&new_sock, &rules_dir)).unwrap();
+    client.apply_configuration(true, moved).unwrap();
+    wait_for("the new GUI", || new_gui.state.lock().unwrap().subscriptions == 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(client.connected());
+    assert_eq!(old_gui.state.lock().unwrap().subscriptions, 0);
+    assert_eq!(new_gui.state.lock().unwrap().subscriptions, 1);
+    client.close();
+}
+
+/// The configuration moves the GUI, with other settings (TLS, which that
+/// GUI does not speak), and a step of the change is slow (here: the tasks
+/// file is a pipe, read once written to). The new address is never dialled
+/// with the previous settings: not during the change, nor after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gui_moved_with_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old_sock, new_sock) = (dir.path().join("old.sock"), dir.path().join("new.sock"));
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(&cfg_file, gui_config(&old_sock, &rules_dir)).unwrap();
+    let new_gui = FakeUi::default();
+    serve(&new_gui, &new_sock);
+    let (client, _rules) = start_client(&cfg_file).await;
+    client.connect();
+
+    let tasks = dir.path().join("tasks.json");
+    let path = std::ffi::CString::new(tasks.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut moved: serde_json::Value = serde_json::from_str(&gui_config(&new_sock, &rules_dir)).unwrap();
+    moved["Server"]["Authentication"] = serde_json::json!({
+        "Type": "tls-simple",
+        "TLSOptions": {"CACert": dir.path().join("ca.pem").to_str().unwrap()},
+    });
+    moved["Tasks"] = serde_json::json!({"ConfigPath": tasks.to_str().unwrap()});
+    let moved = Config::parse(&moved.to_string()).unwrap();
+    let c = client.clone();
+    let change = tokio::task::spawn_blocking(move || c.apply_configuration(true, moved));
+    // (the daemon dials every second)
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let during = new_gui.state.lock().unwrap().subscriptions;
+    let t = tasks.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(t, "[]"))
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = change.await.unwrap();
+    assert_eq!(during, 0, "dialled during the change, with the previous settings");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(new_gui.state.lock().unwrap().subscriptions, 0);
+    assert!(!client.connected());
     client.close();
 }

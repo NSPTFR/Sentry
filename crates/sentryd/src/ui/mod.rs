@@ -41,6 +41,15 @@ struct Defaults {
     connected_action: String,
 }
 
+/// Where the GUI is, and who may be it: read at once, so that a GUI is never
+/// dialled with the settings of another address.
+#[derive(Debug, Clone, Default)]
+struct Link {
+    address: String,
+    auth: config::ServerAuth,
+    allowed_uids: Vec<u32>,
+}
+
 /// What is set once, at start, over the configuration's values.
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
@@ -59,7 +68,7 @@ pub struct Client {
     config_file: String,
     start: StartOptions,
     config: RwLock<Config>,
-    address: RwLock<String>,
+    link: RwLock<Link>,
     rules: Arc<Loader>,
     stats: Arc<Statistics>,
     loggers: Arc<LoggerManager>,
@@ -70,7 +79,9 @@ pub struct Client {
     defaults: RwLock<Defaults>,
     alerts_tx: mpsc::Sender<pb::Alert>,
     connected_tx: tokio::sync::watch::Sender<bool>,
-    /// Bumped on every (re)connection so stale notification loops exit.
+    /// Bumped on every connection and disconnection: what belongs to an
+    /// older one (a notification loop, an answer, a connection made with
+    /// the GUI's previous settings) is dropped.
     generation: Mutex<u64>,
     shutdown: tokio::sync::watch::Sender<bool>,
     config_watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -116,7 +127,7 @@ impl Client {
             },
             start,
             config: RwLock::new(cfg),
-            address: RwLock::new(String::new()),
+            link: RwLock::new(Link::default()),
             rules,
             stats,
             loggers,
@@ -143,7 +154,7 @@ impl Client {
         rt.spawn(alerts::dispatcher(c.clone(), alerts_rx));
         c.load_disk_configuration(false);
         if !socket_path.is_empty() {
-            *c.address.write() = socket_path.to_string();
+            c.link.write().address = socket_path.to_string();
         }
         rt.spawn(forward_disk_tasks(c.clone()));
         let tasks_path = c.config.read().tasks.config_path.clone();
@@ -212,35 +223,29 @@ impl Client {
 
     async fn poller(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
-        crate::debug!("UI service poller started for socket {}", self.address.read());
+        crate::debug!("UI service poller started for socket {}", self.link.read().address);
         // The last refusal of an untrusted GUI, logged once.
         let mut refused: Option<String> = None;
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            let address = self.address.read().clone();
-            if address.is_empty() {
+            // (before the settings: a change made after is seen when the
+            // connection is made)
+            let generation = self.current_generation();
+            let link = self.link.read().clone();
+            if link.address.is_empty() {
                 crate::error!("client.Server address not set, exiting");
                 break;
             }
             if !self.connected() {
-                let (auth, trust) = {
-                    let c = self.config.read();
-                    (
-                        c.server.authentication.clone(),
-                        trust::Trust::new(&c.server.allowed_uids),
-                    )
-                };
-                match transport::connect(&address, &auth, &trust).await {
+                let trust = trust::Trust::new(&link.allowed_uids);
+                match transport::connect(&link.address, &link.auth, &trust).await {
                     Ok(ch) => {
                         refused = None;
-                        *self.grpc.write() =
-                            Some(UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
-                        if self.ping().await.is_ok() {
-                            self.on_status_change(true);
-                        } else {
-                            *self.grpc.write() = None;
+                        let client = UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+                        if self.ping_with(client.clone()).await.is_ok() {
+                            self.on_connected(generation, client, &link.address);
                         }
                     }
                     Err(e) => match transport::untrusted(&e).map(|u| u.to_string()) {
@@ -257,7 +262,10 @@ impl Client {
                 }
             } else if let Err(e) = self.ping().await {
                 crate::debug!("Error while pinging UI service: {}", e);
-                self.on_status_change(false);
+                if self.connected() {
+                    crate::error!("Connection to the UI service lost.");
+                }
+                self.disconnect();
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -268,30 +276,34 @@ impl Client {
         crate::info!("uiClient exit");
     }
 
-    fn on_status_change(&self, connected: bool) {
-        if connected == self.connected.swap(connected, Ordering::SeqCst) {
+    /// The GUI dialled at `generation` answered: it is now the GUI, unless
+    /// its settings changed since (it was dialled with the previous ones:
+    /// it may be another address's, or no longer trusted).
+    fn on_connected(&self, generation: u64, client: UiClient<Channel>, address: &str) {
+        let mut g = self.generation.lock();
+        if *g != generation {
+            crate::debug!(
+                "The GUI's settings changed while connecting to {}: connecting again",
+                address
+            );
             return;
         }
-        let _ = self.connected_tx.send(connected);
-        if connected {
-            crate::info!("Connected to the UI service on {}", self.address.read());
-            let generation = {
-                let mut g = self.generation.lock();
-                *g += 1;
-                *g
-            };
-            self.rt.spawn(self.arc().subscribe(generation));
-        } else {
-            crate::error!("Connection to the UI service lost.");
-            self.disconnect();
-        }
+        *g += 1;
+        *self.grpc.write() = Some(client);
+        self.connected.store(true, Ordering::SeqCst);
+        let _ = self.connected_tx.send(true);
+        crate::info!("Connected to the UI service on {}", address);
+        self.rt.spawn(self.arc().subscribe(*g));
     }
 
     fn disconnect(&self) {
-        *self.grpc.write() = None;
-        *self.generation.lock() += 1;
-        if self.connected.swap(false, Ordering::SeqCst) {
-            let _ = self.connected_tx.send(false);
+        {
+            let mut g = self.generation.lock();
+            *g += 1;
+            *self.grpc.write() = None;
+            if self.connected.swap(false, Ordering::SeqCst) {
+                let _ = self.connected_tx.send(false);
+            }
         }
         self.tasks.stop_temp_tasks();
     }
@@ -301,7 +313,11 @@ impl Client {
     }
 
     async fn ping(&self) -> anyhow::Result<()> {
-        let mut client = self.grpc().ok_or_else(|| anyhow::anyhow!("service is not connected"))?;
+        let client = self.grpc().ok_or_else(|| anyhow::anyhow!("service is not connected"))?;
+        self.ping_with(client).await
+    }
+
+    async fn ping_with(&self, mut client: UiClient<Channel>) -> anyhow::Result<()> {
         let id = crate::core::unix_nanos();
         let req = pb::PingRequest {
             id,
@@ -514,10 +530,14 @@ impl Client {
         let auth_changed = new.server.authentication != old.server.authentication
             || new.server.allowed_uids != old.server.allowed_uids;
         if new.server.address.is_empty() {
-            self.address.write().clear();
+            self.link.write().address.clear();
         } else if new.server.address != old.server.address || auth_changed {
-            let was_empty = self.address.read().is_empty();
-            *self.address.write() = new.server.address.clone();
+            let link = Link {
+                address: new.server.address.clone(),
+                auth: new.server.authentication.clone(),
+                allowed_uids: new.server.allowed_uids.clone(),
+            };
+            let was_empty = std::mem::replace(&mut *self.link.write(), link).address.is_empty();
             if reload {
                 self.disconnect();
                 if was_empty {
