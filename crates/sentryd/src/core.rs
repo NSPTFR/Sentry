@@ -202,7 +202,8 @@ pub fn check_sys_requirements() {
         println!("Unable to read the kernel configuration, skipping checks");
         return;
     }
-    let groups: &[(&str, &[&str])] = &[
+    // (title, items, whether the daemon needs them)
+    let groups: &[(&str, &[&str], bool)] = &[
         (
             "[nfqueue]",
             &[
@@ -210,6 +211,7 @@ pub fn check_sys_requirements() {
                 "CONFIG_NFT_QUEUE=[my]",
                 "CONFIG_NETFILTER_XT_TARGET_NFQUEUE=[my]",
             ],
+            true,
         ),
         (
             "[nftables]",
@@ -218,6 +220,7 @@ pub fn check_sys_requirements() {
                 "CONFIG_NF_TABLES_INET=[my]",
                 "CONFIG_NFT_CT=[my]",
             ],
+            true,
         ),
         (
             "[sock_diag]",
@@ -227,21 +230,33 @@ pub fn check_sys_requirements() {
                 "CONFIG_INET_UDP_DIAG=[my]",
                 "CONFIG_INET_DIAG_DESTROY=[my]",
             ],
+            true,
         ),
         (
             "[conntrack]",
             &["CONFIG_NF_CONNTRACK=[my]", "CONFIG_NF_CT_NETLINK=[my]"],
+            true,
+        ),
+        (
+            "[ebpf] (optional: the ebpf process monitor)",
+            &[
+                "CONFIG_BPF_SYSCALL=y",
+                "CONFIG_BPF_EVENTS=y",
+                "CONFIG_KPROBES=y",
+                "CONFIG_DEBUG_INFO_BTF=y",
+            ],
+            false,
         ),
     ];
     let mut ok = true;
-    for (title, items) in groups {
+    for (title, items, needed) in groups {
         println!("\t{title}");
         for item in *items {
             let re = regex::Regex::new(&format!("(?m)^{item}$")).expect("valid regex");
             if re.is_match(&cfg) {
                 println!("\t * {item}\t ✔");
             } else {
-                ok = false;
+                ok &= !needed;
                 println!("\t * {item}\t ✘");
             }
         }

@@ -16,7 +16,7 @@ keep working.
 | Area | Status |
 | --- | --- |
 | NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
-| Process lookup | `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
+| Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. The answers are queued from a chain of their own, after the firewall's input chains: what the firewall drops is dropped whatever its source port. |
@@ -28,8 +28,13 @@ keep working.
 
 ### Not ported (daemon)
 
-- **eBPF and audit process monitors**: only the `proc` method exists. If the
-  config asks for `ebpf` or `audit`, Sentry warns and falls back to `proc`.
+- **Audit process monitor**: if the config asks for `audit`, Sentry warns and
+  falls back to `proc`. It does the same for `ebpf` when the probes cannot be
+  loaded (see the requirements in [Installing](#installing)).
+- **eBPF process monitor, upstream's modules**: Sentry's probes are its own
+  (`Ebpf.ModulesPath` is ignored). They don't watch process executions and
+  exits, nor the ICMP, SCTP and raw sockets, whose processes are looked up in
+  `/proc`.
 - **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
   intercepted DNS responses only, as in upstream's default path.
 - Profiling flags (`-cpu-profile`, `-mem-profile`, `-trace-file`).
@@ -118,6 +123,7 @@ crates/sentryd              the daemon (library + `sentryd` binary)
   src/netstat.rs            /proc/net parser (fallback of the socket lookups)
   src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
   src/procmon               /proc inspection, inode -> pid lookup, process cache
+    ebpf/                   eBPF monitor: BPF assembler, kernel BTF reader, probes, bpf(2) calls
   src/conman.rs             connection = packet + process
   src/rule                  operators, lists, aliases, loader (live reload)
   src/firewall              nftables / iptables management, system-fw.json
@@ -182,6 +188,13 @@ Requirements: Linux with `CONFIG_NETFILTER_NETLINK_QUEUE`, `CONFIG_INET_DIAG`
 (plus `CONFIG_INET_DIAG_DESTROY` for `reject`), and `nft` or `iptables`
 installed. Run `sentryd --check-requirements` to check your kernel.
 
+The `ebpf` process monitor also needs Linux 5.4 or newer with kernel BTF
+(`/sys/kernel/btf/vmlinux`, `CONFIG_DEBUG_INFO_BTF`), kprobes
+(`CONFIG_KPROBES`, `CONFIG_BPF_EVENTS`), an x86_64 or 64-bit Arm (little
+endian) machine, a kernel not locked down in `confidentiality` mode, and a
+daemon running as root (`CAP_BPF` and `CAP_PERFMON`, or `CAP_SYS_ADMIN`).
+Distribution kernels have had BTF since about 2020.
+
 ## Usage
 
 ```
@@ -204,6 +217,9 @@ Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's
   certificate must then be valid for `localhost`.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
+- `ProcMonitorMethod`: `proc` (default) or `ebpf`. A change applies at once;
+  if the eBPF probes cannot be loaded, the daemon says why (log and GUI
+  alert) and uses `proc`.
 - `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
   which leaves the system firewall alone. In that case you must queue traffic
   to `FwOptions.QueueNum` yourself.
@@ -224,6 +240,9 @@ sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd iptables
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables
 cargo build -p sentryd -p sentry-ui-core --examples
 sudo unshare --net --fork scripts/e2e-gui.sh target/debug   # real daemon + GUI core
+# the eBPF process monitor against the running kernel (root: kprobes)
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p sentryd --test ebpf -- --ignored
+sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables ebpf
 ```
 
 The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI
@@ -242,6 +261,16 @@ rejecting a connection leaves another one with the same ports alone. In
 `nftables` mode it also checks that a chain someone else added to a table the
 daemon created survives the daemon. The script can run without root in a user
 namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
+With `ebpf` as last argument, the daemon uses the eBPF process monitor and
+the script checks that the probes found the processes. That needs real root:
+the probes are the kernel's, not the namespace's.
+
+`crates/sentryd/tests/ebpf.rs` loads the probes and checks what they record
+for TCP and UDP, IPv4, IPv6 and IPv4-mapped connections, `sendto` and
+connected sockets, a thread and another process. It needs root, so a plain
+`cargo test` skips it. Without root, the unit tests check the BTF reader
+against the running kernel's type information, the assembler's encodings,
+and that the probes can be built for the running kernel.
 
 The firewall tests check the generated nft scripts and iptables commands. They
 don't need root and never touch the live ruleset.

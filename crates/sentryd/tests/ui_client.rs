@@ -309,16 +309,17 @@ async fn client_talks_to_gui() {
     assert!(std::fs::read_to_string(&cfg_file).unwrap().contains("until restart"));
     assert_eq!(client.default_duration(), "until restart");
 
-    // An unsupported process monitor method (eBPF, as in upstream's
-    // default-config.json) is a warning: the configuration is still applied
-    // and saved, also when the method is left unchanged.
+    // An unsupported process monitor method (audit) is a warning: the
+    // configuration is still applied and saved, also when the method is
+    // left unchanged. (So is "ebpf" when its probes cannot be loaded, as
+    // without root.)
     let change_config = |id: u64, find: &str, replace: &str| pb::Notification {
         id,
         r#type: pb::Action::ChangeConfig as i32,
         data: std::fs::read_to_string(&cfg_file).unwrap().replace(find, replace),
         ..Default::default()
     };
-    for (id, find, replace) in [(16, "\"proc\"", "\"ebpf\""), (17, "\"until restart\"", "\"once\"")] {
+    for (id, find, replace) in [(16, "\"proc\"", "\"audit\""), (17, "\"until restart\"", "\"once\"")] {
         tx.send(Ok(change_config(id, find, replace))).await.unwrap();
         wait_for("change config reply", || {
             ui.state.lock().unwrap().replies.iter().any(|r| r.id == id)
@@ -334,7 +335,7 @@ async fn client_talks_to_gui() {
         assert!(ok, "CHANGE_CONFIG {id} refused");
     }
     let saved = std::fs::read_to_string(&cfg_file).unwrap();
-    assert!(saved.contains("\"ebpf\"") && saved.contains("\"once\""), "{saved}");
+    assert!(saved.contains("\"audit\"") && saved.contains("\"once\""), "{saved}");
     assert_eq!(client.default_duration(), "once");
     // The GUI has the configurations it sent: saving them does not subscribe
     // again (an OpenSnitch GUI would re-add the node each time). An edit of
@@ -352,7 +353,7 @@ async fn client_talks_to_gui() {
     assert_eq!(ui.state.lock().unwrap().subscriptions, 2);
     wait_for("monitor method warning", || {
         ui.state.lock().unwrap().alerts.iter().any(|a| match &a.data {
-            Some(pb::alert::Data::Text(t)) => t.contains("ebpf"),
+            Some(pb::alert::Data::Text(t)) => t.contains("audit"),
             _ => false,
         })
     })

@@ -90,7 +90,8 @@ pub struct StatsConfig {
     pub workers: usize,
 }
 
-/// eBPF options are accepted for compatibility but unused.
+/// eBPF options are accepted for compatibility but unused: the probes of
+/// the `ebpf` process monitor are built in, there are no modules to load.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct EbpfConfig {

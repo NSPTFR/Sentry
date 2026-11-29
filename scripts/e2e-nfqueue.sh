@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end check of the packet path against the real kernel, run inside a
 # throw-away network namespace (needs root there):
-#   cargo build && sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd [none|iptables|nftables]
-#   (without root, in a user namespace: unshare -Urn scripts/e2e-nfqueue.sh ...)
+#   cargo build && sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd [none|iptables|nftables] [proc|ebpf]
+#   (without root, in a user namespace: unshare -Urn scripts/e2e-nfqueue.sh ...;
+#   the ebpf process monitor needs real root: its probes are the kernel's)
 # A rule denies python -> udp/9998; udp/9997 gets the default action (allow).
 # With "none" the NFQUEUE rule is added by this script; with "iptables" or
 # "nftables" the daemon installs (and on exit removes) its own interception
 # rules, and the script also checks that:
+#  - (ebpf) the processes were found by the eBPF probes;
 #  - what the firewall drops is dropped whatever its source port (the daemon
 #    queues what comes from port 53, to learn names from the DNS answers);
 #  - a DNS answer is delivered, and a rule on the name it gave then applies;
@@ -14,15 +16,16 @@
 #  - (nftables) a chain someone else added to a table the daemon created is
 #    still there after the daemon exits.
 set -euo pipefail
-BIN=$(realpath "${1:?usage: $0 <path to sentryd> [none|iptables|nftables]}")
+BIN=$(realpath "${1:?usage: $0 <path to sentryd> [none|iptables|nftables] [proc|ebpf]}")
 FW=${2:-none}
+METHOD=${3:-proc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir "$WORK/rules"
 cat > "$WORK/config.json" <<JSON
 {"Server":{"Address":"unix://$WORK/no-gui.sock"},"DefaultAction":"allow","DefaultDuration":"once",
- "ProcMonitorMethod":"proc","LogLevel":0,"Firewall":"$FW","Rules":{"Path":"$WORK/rules"},
+ "ProcMonitorMethod":"$METHOD","LogLevel":0,"Firewall":"$FW","Rules":{"Path":"$WORK/rules"},
  "FwOptions":{"ConfigPath":"$WORK/system-fw.json","MonitorInterval":"1s","QueueNum":0,"QueueBypass":true}}
 JSON
 cat > "$WORK/rules/001-deny-9998.json" <<'JSON'
@@ -99,6 +102,12 @@ if [[ "$FW" == nftables ]]; then
     nft delete table inet opensnitch
     sleep 3
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+fi
+if [[ "$METHOD" == ebpf ]]; then
+    grep -q '\[ebpf\] process monitor started' "$WORK/daemon.log" || FAILED+=("the eBPF process monitor did not start")
+    FOUND=$(grep -c '\[ebpf\] PID found' "$WORK/daemon.log" || true)
+    echo "processes found by the eBPF probes: $FOUND"
+    [[ "$FOUND" -ge 2 ]] || FAILED+=("the eBPF probes found $FOUND processes")
 fi
 INSTALLED=$(daemon_rules)
 kill -TERM $DAEMON; wait $DAEMON || true

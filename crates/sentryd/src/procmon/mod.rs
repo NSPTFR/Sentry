@@ -1,10 +1,14 @@
 //! Process inspection through `/proc` (port of `daemon/procmon`).
 //!
-//! Only the `proc` monitor method is implemented: the connection's socket
-//! inode is resolved through sock_diag / `/proc/net`, then matched against
-//! `/proc/<pid>/fd/*`.
+//! Two monitor methods find the process of a connection: `proc` resolves
+//! the connection's socket inode through sock_diag / `/proc/net`, then
+//! matches it against `/proc/<pid>/fd/*`; `ebpf` reads what kprobes
+//! recorded when the connection was opened (see [`ebpf`]), and falls back
+//! to `proc` for the connections they did not see. Either way, the details
+//! of the process are read from /proc.
 
 pub mod cache;
+pub mod ebpf;
 pub mod find;
 
 use md5::Md5;
@@ -35,16 +39,25 @@ pub fn monitor_method() -> String {
     }
 }
 
-/// Selects the process monitor method. Only `proc` is available in this
-/// implementation; other values fall back to it with an error.
+/// Selects the process monitor method: `proc`, or `ebpf` when its probes
+/// can be loaded. Otherwise (`audit` is not implemented) the method is
+/// `proc`, and the error tells why.
 pub fn set_monitor_method(method: &str) -> Result<(), String> {
-    *MONITOR_METHOD.write() = METHOD_PROC.to_string();
-    if method.is_empty() || method == METHOD_PROC {
-        return Ok(());
+    let mut current = MONITOR_METHOD.write();
+    let result = match method {
+        METHOD_EBPF => ebpf::start().map_err(|e| {
+            format!("process monitor method \"{method}\" is not available ({e}), using \"{METHOD_PROC}\"")
+        }),
+        "" | METHOD_PROC => Ok(()),
+        _ => Err(format!(
+            "process monitor method \"{method}\" is not supported by this daemon, using \"{METHOD_PROC}\""
+        )),
+    };
+    if method != METHOD_EBPF || result.is_err() {
+        ebpf::stop();
     }
-    Err(format!(
-        "process monitor method \"{method}\" is not supported by this daemon, using \"{METHOD_PROC}\""
-    ))
+    *current = if ebpf::running() { METHOD_EBPF } else { METHOD_PROC }.to_string();
+    result
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -592,7 +605,7 @@ mod tests {
     #[test]
     fn unsupported_methods_fall_back() {
         assert!(set_monitor_method("proc").is_ok());
-        assert!(set_monitor_method("ebpf").is_err());
+        assert!(set_monitor_method("audit").unwrap_err().contains("audit"));
         assert_eq!(monitor_method(), METHOD_PROC);
     }
 }

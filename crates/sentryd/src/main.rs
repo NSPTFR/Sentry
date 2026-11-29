@@ -21,7 +21,7 @@ struct Args {
     /// Check system requirements for incompatibilities.
     #[arg(long)]
     check_requirements: bool,
-    /// Process monitor method. Only "proc" is supported.
+    /// Process monitor method: "proc" or "ebpf".
     #[arg(long, default_value = "")]
     process_monitor_method: String,
     /// UI gRPC service address (unix:///path, unix-abstract:name, unix:@name or host:port).
