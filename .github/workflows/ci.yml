@@ -6,14 +6,21 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Rust that builds, lints and tests: a fixed release, so that a new one
+  # (and its new lints) breaks nothing by surprise. To move to a newer one,
+  # change it here and fix what its clippy reports. The oldest Rust the
+  # crates build with is their rust-version (Cargo.toml), checked by the
+  # msrv job and at the end of the gui job.
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -55,12 +62,29 @@ jobs:
           test ! -e /etc/systemd/system/sentryd.service
           test -f /etc/opensnitchd/default-config.json
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The oldest Rust the crates declare (rust-version)
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      # default-members; the GUI is checked in the gui job, which has Qt
+      - run: cargo check --locked --all-targets
+
   gui:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -102,6 +126,17 @@ jobs:
             ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/osui.sock"
           kill $DEMO
+      - name: The oldest Rust the crates declare (rust-version)
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: The GUI builds with it
+        run: |
+          source /opt/qt6/env.sh
+          # (out of target/: not for the cache)
+          CARGO_TARGET_DIR="$RUNNER_TEMP/msrv" cargo +${{ steps.msrv.outputs.version }} check --locked -p sentry-ui --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
         with:
