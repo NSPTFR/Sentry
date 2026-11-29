@@ -269,6 +269,11 @@ write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
 offers in its settings when the directory exists). A GUI on another machine
 can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
 
+Even a trusted GUI doesn't choose where the daemon writes as root: it can't
+change `Rules.Path` or `FwOptions.ConfigPath`, and sends the log
+(`Server.LogFile`) only to `/dev/stdout` or a `.log` file of `/var/log`.
+Those are set in the configuration file.
+
 ### The service's sandbox
 
 The daemon runs as root and reads what the network and every process send
@@ -369,7 +374,8 @@ except `FwOptions.QueueNum`: the daemon listens on its queue from start to
 exit, and its rules keep sending the packets there (a warning says so).
 The rules are read again only when their directory changes: that drops the
 temporary ones. `--queue-num`, `--rules-path` and `--fw-config-file` stay
-over the file's values.
+over the file's values. A GUI can't change the paths the daemon writes to
+(see [The GUI's address](#the-guis-address)).
 
 ## Testing
 

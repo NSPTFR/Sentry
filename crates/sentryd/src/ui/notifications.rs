@@ -33,6 +33,43 @@ async fn send(tx: &Replies, id: u64, err: Option<String>) {
     let _ = tx.send(reply(id, String::new(), err)).await;
 }
 
+/// The files the daemon writes as root stay where its configuration file
+/// puts them: a GUI (any program of a user trusted to be one) cannot move
+/// them, it would write anywhere (a rule in /etc/cron.d, a log line in
+/// /etc/ld.so.preload). It may send the log to the standard output, or to
+/// a .log file of /var/log (not wtmp, lastlog...).
+fn gui_may_change(old: &Config, new: &Config, config_file: &str) -> Result<(), String> {
+    let log_file = &new.server.log_file;
+    let refused = if new.rules.path != old.rules.path {
+        Some(("Rules.Path", &new.rules.path))
+    } else if new.fw_options.config_path != old.fw_options.config_path {
+        Some(("FwOptions.ConfigPath", &new.fw_options.config_path))
+    } else if *log_file != old.server.log_file && !log_file_for_gui(log_file) {
+        Some(("Server.LogFile", log_file))
+    } else {
+        None
+    };
+    match refused {
+        Some((key, path)) => Err(format!(
+            "{key} cannot be set to {path:?} from a GUI{}: edit {config_file} for that",
+            if key == "Server.LogFile" {
+                " (but to /dev/stdout or a .log file of /var/log)"
+            } else {
+                ""
+            }
+        )),
+        None => Ok(()),
+    }
+}
+
+fn log_file_for_gui(path: &str) -> bool {
+    path.is_empty()
+        || path == crate::log::STDOUT_FILE
+        || path
+            .strip_prefix("/var/log/")
+            .is_some_and(|name| name.ends_with(".log") && !name.contains('/') && !name.starts_with('.'))
+}
+
 impl Client {
     fn current_generation(&self) -> u64 {
         *self.generation.lock()
@@ -204,6 +241,10 @@ impl Client {
                     Ok(c) => c,
                     Err(e) => return Some(e.to_string()),
                 };
+                if let Err(e) = gui_may_change(&self.config.read(), &cfg, &self.config_file) {
+                    crate::warning!("[notification] {}", e);
+                    return Some(e);
+                }
                 if let Err(e) = self.apply_configuration(true, cfg) {
                     return Some(e);
                 }
@@ -299,5 +340,49 @@ impl Client {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_cannot_move_the_daemons_files() {
+        let mut old = Config::default();
+        old.rules.path = "/etc/opensnitchd/rules".into();
+        old.fw_options.config_path = "/etc/opensnitchd/system-fw.json".into();
+        old.server.log_file = "/srv/custom/sentryd.log".into();
+        let file = "/etc/opensnitchd/default-config.json";
+        let change = |f: &dyn Fn(&mut Config)| {
+            let mut new = old.clone();
+            f(&mut new);
+            gui_may_change(&old, &new, file)
+        };
+        // the paths as they are (also one a GUI could not choose)
+        assert!(change(&|c| c.default_action = "deny".into()).is_ok());
+        let e = change(&|c| c.rules.path = "/etc/cron.d".into()).unwrap_err();
+        assert!(
+            e.starts_with("Rules.Path cannot be set to \"/etc/cron.d\" from a GUI") && e.contains(file),
+            "{e}"
+        );
+        assert!(change(&|c| c.fw_options.config_path = "/etc/profile.d/x.sh".into()).is_err());
+        for ok in ["", "/dev/stdout", "/var/log/opensnitchd.log", "/var/log/sentryd.log"] {
+            assert!(change(&|c| c.server.log_file = ok.into()).is_ok(), "{ok}");
+        }
+        for refused in [
+            "/etc/ld.so.preload",
+            "/var/log/../../etc/ld.so.preload",
+            "/var/log/",
+            "/var/log/..",
+            "/var/log/apt/history.log",
+            "/var/log/wtmp",
+            "/var/log/.log",
+            "/dev/sda",
+            "var/log/x.log",
+        ] {
+            let e = change(&|c| c.server.log_file = refused.into()).unwrap_err();
+            assert!(e.contains("/dev/stdout or a .log file of /var/log"), "{refused}: {e}");
+        }
     }
 }

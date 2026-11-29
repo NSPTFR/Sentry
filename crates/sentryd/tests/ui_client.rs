@@ -340,6 +340,38 @@ async fn client_talks_to_gui() {
     let saved = std::fs::read_to_string(&cfg_file).unwrap();
     assert!(saved.contains("\"audit\"") && saved.contains("\"once\""), "{saved}");
     assert_eq!(client.default_duration(), "once");
+
+    // A GUI cannot move the files the daemon writes: refused, not saved.
+    let elsewhere = dir.path().join("elsewhere");
+    let moved = |id: u64, key: &str, path: &str| {
+        let mut cfg: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let (section, key) = key.split_once('.').unwrap();
+        cfg[section][key] = path.into();
+        cfg["DefaultDuration"] = "always".into();
+        pb::Notification {
+            id,
+            r#type: pb::Action::ChangeConfig as i32,
+            data: cfg.to_string(),
+            ..Default::default()
+        }
+    };
+    for (id, key, path) in [
+        (18, "Rules.Path", elsewhere.to_str().unwrap()),
+        (19, "Server.LogFile", elsewhere.join("ld.so.preload").to_str().unwrap()),
+    ] {
+        tx.send(Ok(moved(id, key, path))).await.unwrap();
+        wait_for("change config reply", || {
+            ui.state.lock().unwrap().replies.iter().any(|r| r.id == id)
+        })
+        .await;
+        let s = ui.state.lock().unwrap();
+        let r = s.replies.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(r.code, pb::NotificationReplyCode::Error as i32, "{key} moved");
+        assert!(r.data.contains(key), "{}", r.data);
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), saved);
+    assert_eq!(client.default_duration(), "once");
+    assert!(!elsewhere.exists());
     // The GUI has the configurations it sent: saving them does not subscribe
     // again (an OpenSnitch GUI would re-add the node each time). An edit of
     // the file does, once, so the GUI edits a current copy.
