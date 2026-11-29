@@ -46,17 +46,32 @@ fn nfqueue(queue_num: u16, bypass: bool) -> Vec<String> {
     v
 }
 
-/// `-t mangle -I INPUT -p udp --sport 53 -j NFQUEUE --queue-num N [--queue-bypass]`
-///
-/// In the mangle table: a packet the daemon accepts goes on with the next
-/// table of the hook, so queued from `filter` it would skip the rules (and
-/// the policy) of the filter INPUT chain.
-pub fn dns_rule(queue_num: u16, bypass: bool) -> IptRule {
+/// Where DNS answers are queued from: the INPUT chain of the security
+/// table, which comes after filter's, so only the answers the firewall let
+/// in are seen. (Not from filter itself: a packet the daemon accepts goes
+/// on with the next table of the hook, so it would skip the rest of filter
+/// INPUT, and its policy.)
+pub const DNS_TABLE: &str = "security";
+/// Without a security table (iptable_security), before the filter rules.
+pub const DNS_TABLE_FALLBACK: &str = "mangle";
+
+/// `-t <table> -I INPUT -p udp --sport 53 -m conntrack --ctstate ESTABLISHED
+/// --ctdir REPLY -j NFQUEUE --queue-num N [--queue-bypass]`: answers to the
+/// queries of this host only.
+pub fn dns_rule(table: &str, queue_num: u16, bypass: bool) -> IptRule {
     let mut spec = strings(&["-p", "udp", "--sport", "53"]);
+    spec.extend(strings(&[
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "ESTABLISHED",
+        "--ctdir",
+        "REPLY",
+    ]));
     spec.extend(comment(INTERCEPTION_KEY));
     spec.extend(nfqueue(queue_num, bypass));
     IptRule {
-        table: "mangle".to_string(),
+        table: table.to_string(),
         chain: "INPUT".to_string(),
         spec,
     }
@@ -175,6 +190,8 @@ pub struct Ipt {
     pub queue_num: u16,
     pub bypass: bool,
     intercepting: bool,
+    /// The table DNS answers are queued from.
+    dns_table: &'static str,
     /// System rules currently loaded.
     system: Option<Vec<IptRule>>,
 }
@@ -191,6 +208,7 @@ impl Ipt {
             queue_num,
             bypass,
             intercepting: false,
+            dns_table: DNS_TABLE,
             system: None,
         }
     }
@@ -233,7 +251,18 @@ impl Ipt {
             self.system = Some(rules);
         }
         if intercept && !self.intercepting {
-            let mut errs = self.run("-I", &dns_rule(self.queue_num, self.bypass));
+            self.dns_table = DNS_TABLE;
+            let mut errs = self.run("-I", &dns_rule(DNS_TABLE, self.queue_num, self.bypass));
+            if !errs.is_empty() {
+                self.sweep(Some(INTERCEPTION_KEY));
+                crate::warning!(
+                    "iptables: DNS answers queued from the {} table, before the filter rules ({})",
+                    DNS_TABLE_FALLBACK,
+                    errs.join("; ")
+                );
+                self.dns_table = DNS_TABLE_FALLBACK;
+                errs = self.run("-I", &dns_rule(DNS_TABLE_FALLBACK, self.queue_num, self.bypass));
+            }
             errs.extend(self.run("-A", &conn_rule(self.queue_num, self.bypass)));
             if !errs.is_empty() {
                 self.sweep(Some(INTERCEPTION_KEY));
@@ -262,7 +291,7 @@ impl Ipt {
 
     pub fn interception_loaded(&self) -> bool {
         let rules = [
-            dns_rule(self.queue_num, self.bypass),
+            dns_rule(self.dns_table, self.queue_num, self.bypass),
             conn_rule(self.queue_num, self.bypass),
         ];
         rules.iter().all(|r| self.run("-C", r).is_empty())
@@ -283,10 +312,11 @@ mod tests {
     #[test]
     fn interception_rules() {
         assert_eq!(
-            join(&dns_rule(0, true).args("-I")),
-            "-t mangle -I INPUT -p udp --sport 53 -m comment --comment opensnitch-key-interception \
-             -j NFQUEUE --queue-num 0 --queue-bypass"
+            join(&dns_rule(DNS_TABLE, 0, true).args("-I")),
+            "-t security -I INPUT -p udp --sport 53 -m conntrack --ctstate ESTABLISHED --ctdir REPLY \
+             -m comment --comment opensnitch-key-interception -j NFQUEUE --queue-num 0 --queue-bypass"
         );
+        assert_eq!(dns_rule(DNS_TABLE_FALLBACK, 0, true).table, "mangle");
         assert_eq!(
             join(&conn_rule(2, false).args("-A")),
             "-t mangle -A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment opensnitch-key-interception \

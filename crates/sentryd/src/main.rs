@@ -144,16 +144,16 @@ impl Daemon {
             self.apply_default_action(&mut pkt, None);
             return;
         };
-        if dns::track_answers(&pkt.data, &parsed) {
-            pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
-            self.stats.on_dns_response();
-            return;
-        }
         // Inbound packets from the DNS port are queued only to learn names
         // from the responses: whatever else comes from that port is the
         // firewall's to filter (in the chains after the queue), not an
-        // outgoing connection to match with the rules.
+        // outgoing connection to match with the rules. (On the way out, a
+        // packet from port 53 is a connection like any other.)
         if pkt.hook == netfilter::HOOK_LOCAL_IN && dns::from_dns_port(&parsed) {
+            let replier = pkt.ct.replier(parsed.src);
+            if dns::track_answers(&pkt.data, &parsed, replier) {
+                self.stats.on_dns_response();
+            }
             pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
             return;
         }

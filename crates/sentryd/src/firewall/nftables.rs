@@ -20,8 +20,12 @@ pub const NAME: &str = "nftables";
 pub const TABLE: &str = "opensnitch";
 pub const CHAIN_DNS_INPUT: &str = "dns_input";
 pub const CHAIN_MANGLE_OUTPUT: &str = "mangle_output";
-/// Right after the chains of priority `filter` (0).
-const DNS_INPUT_PRIORITY: i32 = 1;
+/// After the chains of priority `filter` (0), firewalld's (`filter + 10`)
+/// and `security` (50), before those of source NAT (100), so that the order
+/// with them is known.
+const DNS_INPUT_PRIORITY: i32 = 75;
+/// Replies in connections this host started: answers to its queries.
+const DNS_ANSWERS: &str = "udp sport 53 ct state established ct direction reply";
 
 const FAMILIES: &[&str] = &["inet", "ip", "ip6", "bridge", "arp", "netdev"];
 const PRIORITY_NAMES: &[&str] = &["raw", "mangle", "dstnat", "filter", "security", "srcnat", "out"];
@@ -221,8 +225,8 @@ impl Plan {
     /// DNS responses are queued from a chain of their own: a packet the
     /// daemon accepts goes on with the next chain of the hook, so in a chain
     /// holding other rules it would skip them (and the chain's policy). That
-    /// chain comes after the ones of priority `filter`: only the responses
-    /// the firewall let in are seen. New connections are queued after the
+    /// chain comes after the filter chains: only the responses the firewall
+    /// let in are seen, and of those, only answers to this host's queries. New connections are queued after the
     /// system rules of mangle_output, so they can exclude traffic.
     fn add_interception(&mut self, num: u16, bypass: bool) {
         let queue = format!("queue num {num}{}", if bypass { " bypass" } else { "" });
@@ -241,7 +245,7 @@ impl Plan {
             Some(BaseChain::new("filter", "input", DNS_INPUT_PRIORITY)),
         );
         input.intercept = true;
-        input.rules.insert(0, rule(dns, format!("udp sport 53 {queue}")));
+        input.rules.insert(0, rule(dns, format!("{DNS_ANSWERS} {queue}")));
 
         let output = self.chain(
             &table,
@@ -954,8 +958,8 @@ mod tests {
 delete table inet opensnitch
 table inet opensnitch {
 \tchain dns_input {
-\t\ttype filter hook input priority 1; policy accept;
-\t\tudp sport 53 queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\ttype filter hook input priority 75; policy accept;
+\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"opensnitch-key-interception\"
 \t}
 \tchain mangle_output {
 \t\ttype route hook output priority -150; policy accept;
@@ -976,7 +980,9 @@ table inet opensnitch {
 
         let plan = Plan::new(None, Some((3, false)));
         let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
-        assert!(s.text.contains("udp sport 53 queue num 3 comment"));
+        assert!(s
+            .text
+            .contains("udp sport 53 ct state established ct direction reply queue num 3 comment"));
         assert!(!s.text.contains("bypass"));
     }
 
@@ -1050,8 +1056,8 @@ table inet opensnitch {
 ";
         assert!(s.text.contains(expected_input), "{}", s.text);
         let expected_dns = "\tchain dns_input {
-\t\ttype filter hook input priority 1; policy accept;
-\t\tudp sport 53 queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\ttype filter hook input priority 75; policy accept;
+\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"opensnitch-key-interception\"
 \t}
 ";
         assert!(s.text.contains(expected_dns), "{}", s.text);
@@ -1220,8 +1226,8 @@ table inet opensnitch { # handle 2
 		tcp dport 22 accept comment "opensnitch-key-system" # handle 5
 	}
 	chain dns_input { # handle 3
-		type filter hook input priority filter + 1; policy accept;
-		udp sport 53 queue flags bypass to 0 comment "opensnitch-key-interception" # handle 4
+		type filter hook input priority filter + 75; policy accept;
+		udp sport 53 ct state established ct direction reply queue flags bypass to 0 comment "opensnitch-key-interception" # handle 4
 	}
 	chain mangle_output { # handle 2
 		type route hook output priority mangle; policy accept;
@@ -1268,7 +1274,8 @@ table ip filter { # handle 3
     fn interception_checks() {
         assert!(!interception_ok(&Ruleset::default()));
         // DNS rule not first
-        let dns = "\t\tudp sport 53 queue flags bypass to 0 comment \"opensnitch-key-interception\" # handle 4\n";
+        let dns = "\t\tudp sport 53 ct state established ct direction reply queue flags bypass to 0 \
+                   comment \"opensnitch-key-interception\" # handle 4\n";
         let moved = LISTING.replace(dns, &format!("\t\taccept # handle 12\n{dns}"));
         assert_ne!(moved, LISTING);
         assert!(!interception_ok(&Ruleset::parse(&moved)));
@@ -1411,7 +1418,9 @@ delete table ip nat
         let plan = Plan::new(Some(&config(vec![c, other])), Some((0, false)));
         let b = plan.chains().flat_map(|c| &c.rules).find(|r| r.id == "b").unwrap().n;
         let s = Nft::default().script(&plan, &Ruleset::default(), &|c| c.name == "filter_input", &|r| r.n == b);
-        assert!(s.text.contains("udp sport 53 queue num 0 comment"));
+        assert!(s
+            .text
+            .contains("udp sport 53 ct state established ct direction reply queue num 0 comment"));
         assert!(s.text.contains("tcp dport 2 accept"));
         assert!(!s.text.contains("tcp dport 1 accept"));
         assert!(!s.text.contains("chain other"));

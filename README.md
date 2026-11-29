@@ -19,7 +19,7 @@ keep working.
 | Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. With Linux 5.8, other probes track execs and forks, and the daemon reads each program as it starts: a connection is given to the program that sent it even when its process exits or runs another program right after (see `ProcMonitorMethod` in [Configuration](#configuration)). The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
-| DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. The answers are queued from a chain of their own, after the firewall's input chains: what the firewall drops is dropped whatever its source port. |
+| DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
 | System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet opensnitch`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
@@ -36,7 +36,8 @@ keep working.
   and don't see ICMP, SCTP and raw sockets, whose processes are looked up in
   `/proc`.
 - **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
-  intercepted DNS responses only, as in upstream's default path.
+  intercepted DNS answers only (of the system's resolvers: see DNS in
+  [Features](#features)), as in upstream's default path.
 - Profiling flags (`-cpu-profile`, `-mem-profile`, `-trace-file`).
 - The downloader and IOC-scanner tasks: they're recognized in the tasks file
   but skipped with a warning.
@@ -61,6 +62,19 @@ keep working.
   the capabilities it uses, on a read-only system except its configuration
   and `/var/log` (see [The service's sandbox](#the-services-sandbox)).
   OpenSnitch's unit runs it as unrestricted root.
+- **Which DNS answers name addresses:** OpenSnitch believes any DNS
+  answer it sees, from any host, asked for or not, before the input
+  firewall: one datagram from port 53 can give any address the name an
+  allow rule trusts. Sentry believes only the system's resolvers, answering
+  this host (see DNS in [Features](#features)). Hence:
+  - a program that asks another DNS server than the system's (`dig
+    @9.9.9.9 ...`) does not name the addresses it gets for the others;
+  - a query to another server is matched as a connection to that server,
+    not to the name it asks (in a datagram to any address, a question
+    names nothing): a rule made from a prompt about such a query sees the
+    address;
+  - a datagram from port 53 on its way out is matched like any connection
+    (OpenSnitch accepts it, unseen, if it looks like a DNS answer).
 
 ## The GUI: `sentry-ui`
 
@@ -331,7 +345,14 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   on the machine (some 10% of a core at 1000 execs per second).
 - `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
   which leaves the system firewall alone. In that case you must queue traffic
-  to `FwOptions.QueueNum` yourself.
+  to `FwOptions.QueueNum` yourself: new outgoing connections, and for names,
+  DNS answers after your input filter chains (`udp sport 53 ct state
+  established ct direction reply`).
+  A redirection of DNS queries (a DNAT of port 53, to a local resolver for
+  instance) must come after the daemon's output chain, whose priority is
+  -150: `dstnat` (-100) does. The daemon then judges the address a query
+  was sent to, and still learns the names from the resolver's answers. With
+  the same priority, which of the two comes first is undefined.
 - `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
   `MonitorInterval`.
 - `Rules.Path`, `Rules.EnableChecksums`, `Stats`, `Server.Loggers`,
@@ -376,11 +397,18 @@ queues UDP traffic with iptables and checks that a deny rule matched on the
 process path really drops packets, while other traffic gets the default action.
 In `iptables` and `nftables` modes the daemon installs its own interception
 rules, and the script also checks that they're removed when it exits, that a
-packet the firewall drops is dropped whatever its source port, that a DNS
-answer is delivered and the name it gives then matches rules, and that
-rejecting a connection leaves another one with the same ports alone. In
-every mode, a datagram sent from a raw socket, which no process's socket
-sent, must get the default action and a warning in the daemon's log. In
+packet the firewall drops is dropped whatever its source port, and that
+rejecting a connection leaves another one with the same ports alone. For
+DNS, `scripts/dns_test.py` plays the system's resolver (the first IPv4
+nameserver of `/etc/resolv.conf`): its answer is delivered and the name it
+gives then matches rules; an answer nobody asked for, one from another
+server and one the input firewall drops name nothing; a query is named after
+its question only toward the resolver; and a query redirected to the
+resolver after the daemon (DNAT) is judged on the address it was sent to,
+while its answer still names the address. In every mode, a datagram sent
+from a raw socket, which no process's socket sent, must get the default
+action and a warning in the daemon's log, and one from port 53 that looks
+like a DNS answer must go through the rules. In
 `nftables` mode it also checks that a chain someone else added to a table the
 daemon created survives the daemon. The script can run without root in a user
 namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
