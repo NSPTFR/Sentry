@@ -2,6 +2,7 @@
 # daemon they test, which logs to $WORK/daemon.log.
 #   start_daemon <sentryd command line>   sets DAEMON (its pid)
 #   stop_daemon
+#   crash_daemon                          kills it (SIGKILL): no clean stop
 #   cleanup_daemon                        in the script's EXIT trap
 #   as_user <command>                     runs a test client
 # Problems found are added to DAEMON_PROBLEMS.
@@ -13,8 +14,8 @@
 # it. Then:
 #  - the clients run as nobody: the daemon must see another user's processes;
 #  - the service must have fewer capabilities than root, be able to write
-#    the configuration directory, /var/log and $WORK, and not /usr, /etc or
-#    the homes;
+#    the configuration directory, /var/log, /run/sentryd and $WORK, and not
+#    /usr, /etc or the homes;
 #  - it must still be running when it is stopped, and its log must have no
 #    permission error.
 # The unit's ConfigurationDirectory is created if it is not there (and then
@@ -69,7 +70,7 @@ EOF
     mine=$(awk '/^CapBnd:/ {print $2}' /proc/self/status)
     echo "the service's capabilities: $bounding (root's: $mine)"
     [[ "$bounding" != "$mine" ]] || DAEMON_PROBLEMS+=("the service has all of root's capabilities")
-    for path in /etc/opensnitchd /etc/opensnitchd/rules /var/log "$WORK"; do
+    for path in /etc/opensnitchd /etc/opensnitchd/rules /var/log /run/sentryd "$WORK"; do
         [[ "$(mount_of "$path")" == rw ]] || DAEMON_PROBLEMS+=("the service cannot write $path ($(mount_of "$path"))")
     done
     for path in /usr /etc /home /root; do
@@ -98,6 +99,21 @@ stop_daemon() {
     if [[ ${#DAEMON_PROBLEMS[@]} -ne 0 ]]; then
         journalctl -u "$DAEMON_UNIT" --no-pager -n 30 || true
     fi
+}
+
+crash_daemon() {
+    if [[ -z "$DAEMON_UNIT" ]]; then
+        kill -KILL "$DAEMON"
+        wait "$DAEMON" 2> /dev/null || true
+        return
+    fi
+    systemctl kill -s KILL "$DAEMON_UNIT"
+    local i
+    for i in $(seq 50); do
+        [[ "$(systemctl show -P ActiveState "$DAEMON_UNIT")" == active ]] || break
+        sleep 0.1
+    done
+    systemctl reset-failed "$DAEMON_UNIT" 2> /dev/null || true
 }
 
 cleanup_daemon() {

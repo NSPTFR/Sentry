@@ -33,7 +33,9 @@
 #  - (nftables) a chain someone else added to a table the daemon created is
 #    still there after the daemon exits;
 #  - (nftables) a system rule whose counter nft refuses (named "icmp") is
-#    left out alone: interception and the other rules stay.
+#    left out alone: interception and the other rules stay;
+#  - (nftables, as real root) after a crash, the daemon started next removes
+#    on exit the chain the crashed one created.
 set -euo pipefail
 BIN=$(realpath "${1:?usage: $0 <path to sentryd> [none|iptables|nftables] [proc|ebpf]}")
 FW=${2:-none}
@@ -153,7 +155,8 @@ dns_checks() {
     expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
 }
 
-start_daemon "$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug
+DAEMON_ARGS=("$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug)
+start_daemon "${DAEMON_ARGS[@]}"
 sleep 1.5
 # (the client runs as nobody with a unit: as_user)
 expect "$(as_user python3 -I - 9997 < "$HERE/udp_test.py")" DELIVERED
@@ -185,6 +188,15 @@ if [[ "$FW" == nftables ]]; then
     nft delete table inet opensnitch
     sleep 3
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    # the daemon crashes, and starts again (as systemd restarts it). (What
+    # it added is kept in /run/sentryd: not in a user namespace, where /run
+    # is not root's)
+    if [[ -w /run ]]; then
+        crash_daemon
+        start_daemon "${DAEMON_ARGS[@]}"
+        sleep 1.5
+        expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    fi
     # a counter named like an nft keyword: that rule fails, alone (it is
     # reported under the id the daemon gives it)
     python3 -I - "$WORK/system-fw.json" <<'PY'
@@ -233,6 +245,10 @@ if [[ "$FW" == nftables ]]; then
     AFTER=$(nft list ruleset)
     [[ "$AFTER" == *"tcp dport 8443 drop"* ]] || FAILED+=("the chain added to 'inet filter' was removed with the daemon's")
     [[ "$AFTER" != *"table inet opensnitch"* ]] || FAILED+=("the daemon's table was left behind")
+    # (created by the daemon that crashed, from system-fw.json)
+    if nft list chain inet filter input > /dev/null 2>&1; then
+        FAILED+=("the chain the crashed daemon created was left behind")
+    fi
 fi
 if [[ ${#FAILED[@]} -eq 0 ]]; then
     echo "e2e: OK"

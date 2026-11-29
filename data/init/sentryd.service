@@ -44,6 +44,11 @@ LimitMEMLOCK=infinity
 ProtectSystem=strict
 ConfigurationDirectory=opensnitchd opensnitchd/rules
 ReadWritePaths=/etc/opensnitchd /var/log
+# What the daemon added to the nftables ruleset, for the next one after a
+# crash: kept as long as the ruleset, until the system restarts
+RuntimeDirectory=sentryd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ProtectHome=read-only
 PrivateDevices=yes
 ProtectKernelTunables=yes
