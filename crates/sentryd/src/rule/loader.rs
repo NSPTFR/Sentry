@@ -205,23 +205,23 @@ impl Loader {
         let handler = move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             let Some(loader) = me.upgrade() else { return };
+            if !matches!(
+                ev.kind,
+                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+            ) {
+                return;
+            }
+            // Whatever the event, the file as it is now: a file removed
+            // may be back already (`install` and `rm && cp` unlink, then
+            // create), and one created may be gone.
             for p in ev.paths.iter().filter(|p| p.extension().is_some_and(|e| e == "json")) {
-                match ev.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) => {
-                        if p.exists() {
-                            crate::important!("Ruleset changed due to {}, reloading ...", p.display());
-                            if let Err(e) = loader.load_rule(p) {
-                                crate::warning!("{}", e);
-                            }
-                        } else {
-                            loader.delete_rule_file(p);
-                        }
+                if p.exists() {
+                    crate::important!("Ruleset changed due to {}, reloading ...", p.display());
+                    if let Err(e) = loader.load_rule(p) {
+                        crate::warning!("{}", e);
                     }
-                    EventKind::Remove(_) => {
-                        crate::important!("Rule deleted {}", p.display());
-                        loader.delete_rule_file(p);
-                    }
-                    _ => {}
+                } else {
+                    loader.forget_rule_file(p);
                 }
             }
         };
@@ -237,13 +237,18 @@ impl Loader {
         }
     }
 
-    fn delete_rule_file(&self, p: &Path) {
+    /// The rule of a file that is gone (removed, or renamed away) is gone
+    /// too. Only from memory: whoever removed the file removed it, and
+    /// another one may already be in its place.
+    fn forget_rule_file(&self, p: &Path) {
         let Some(name) = p.file_stem().and_then(|s| s.to_str()) else {
             return;
         };
-        let is_always = self.get(name).is_some_and(|r| r.duration == ALWAYS);
-        if is_always {
-            let _ = self.delete(name);
+        let mut inner = self.inner.write();
+        if inner.rules.get(name).is_some_and(|r| r.duration == ALWAYS) {
+            crate::important!("Rule deleted {}", p.display());
+            inner.rules.remove(name);
+            self.sort(&inner);
         }
     }
 
@@ -632,5 +637,34 @@ mod tests {
             }
         }
         panic!("rule not live-deleted");
+    }
+
+    /// A rule file replaced by unlinking it, then creating the new one
+    /// (`install`, `rm && cp`): the new file and its rule stay.
+    #[test]
+    fn live_reload_of_a_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("live.json");
+        Loader::save(&rule("live", ALLOW, false, OP_DST_PORT, "1"), &file).unwrap();
+        let l = Loader::new(true);
+        l.load(dir.path().to_str().unwrap()).unwrap();
+        for port in 2..12 {
+            std::fs::remove_file(&file).unwrap();
+            Loader::save(&rule("live", ALLOW, false, OP_DST_PORT, &port.to_string()), &file).unwrap();
+            let mut seen = false;
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if l.find_first_match(&con("/x", port)).is_some() {
+                    seen = true;
+                    break;
+                }
+            }
+            assert!(seen, "rule for port {port} not live-loaded");
+        }
+        // the last events are handled too
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(file.exists(), "the new rule file was deleted");
+        assert_eq!(l.num_rules(), 1);
+        assert!(l.find_first_match(&con("/x", 11)).is_some());
     }
 }
