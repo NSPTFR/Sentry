@@ -4,10 +4,23 @@ use crate::netfilter::Packet;
 use crate::packet::ParsedPacket;
 use crate::procmon::{self, Process};
 use crate::{dns, netlink, netstat};
+use parking_lot::Mutex;
 use sentry_proto::protocol as pb;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Why a packet is not a connection to match with the rules.
+#[derive(Debug)]
+pub enum Unmatched {
+    /// Not an outgoing connection this daemon handles.
+    NotHandled,
+    /// An outgoing connection whose process was not found, and the pid of
+    /// its sender if one was (-1: not even its socket was).
+    NoProcess(Box<Connection>, i64),
+}
 
 #[derive(Debug, Clone)]
 pub struct Connection {
@@ -44,13 +57,11 @@ impl Connection {
     }
 
     /// Parses an intercepted packet and resolves which process originated it.
-    /// Returns `None` when the packet is not an outgoing connection we handle
-    /// or when its process can't be found.
-    pub fn parse(pkt: &Packet, parsed: &ParsedPacket, intercept_unknown: bool) -> Option<Connection> {
+    pub fn parse(pkt: &Packet, parsed: &ParsedPacket, intercept_unknown: bool) -> Result<Connection, Unmatched> {
         if parsed.version == 6 && !crate::core::ipv6_enabled() {
-            return None;
+            return Err(Unmatched::NotHandled);
         }
-        let protocol = parsed.proto_name()?;
+        let protocol = parsed.proto_name().ok_or(Unmatched::NotHandled)?;
         let mut dst_host = dns::host_or(&parsed.dst, "");
         if parsed.dst_port == 53 && (protocol.starts_with("udp") || protocol.starts_with("tcp")) {
             if let Some(q) = dns::questions(&pkt.data, parsed).pop() {
@@ -99,7 +110,7 @@ impl Connection {
 
         if pid == std::process::id() as i64 {
             con.process = Arc::new(Process::empty(pid, ""));
-            return Some(con);
+            return Ok(con);
         }
 
         let found = match &owner {
@@ -109,11 +120,11 @@ impl Connection {
         match found {
             Some(p) => {
                 con.process = p;
-                Some(con)
+                Ok(con)
             }
             None => {
                 crate::debug!("Could not find process by its pid {} for: {}", pid, con);
-                None
+                Err(Unmatched::NoProcess(Box::new(con), pid))
             }
         }
     }
@@ -192,5 +203,110 @@ impl fmt::Display for Connection {
             self.protocol,
             self.user_id
         )
+    }
+}
+
+/// Warnings about connections of unknown processes, which get the default
+/// action without anyone being asked: one per destination per minute, and
+/// so many a minute at most (a flood of them is no flood of the log).
+#[derive(Default)]
+struct Warnings {
+    /// When each destination was last told about.
+    told: HashMap<String, Instant>,
+    /// Start of the current minute, and the warnings in it.
+    minute: Option<Instant>,
+    count: u32,
+    /// Connections not told about since the last warning.
+    untold: u64,
+}
+
+const WARNING_PERIOD: Duration = Duration::from_secs(60);
+const WARNINGS_PER_PERIOD: u32 = 20;
+
+impl Warnings {
+    /// Whether to tell about a connection to `dest` now, with how many were
+    /// not told about before it.
+    fn tell(&mut self, dest: &str, now: Instant) -> Option<u64> {
+        if self.minute.is_none_or(|m| now.duration_since(m) >= WARNING_PERIOD) {
+            self.minute = Some(now);
+            self.count = 0;
+        }
+        let recent = self
+            .told
+            .get(dest)
+            .is_some_and(|t| now.duration_since(*t) < WARNING_PERIOD);
+        if recent || self.count >= WARNINGS_PER_PERIOD {
+            self.untold += 1;
+            return None;
+        }
+        self.told.retain(|_, t| now.duration_since(*t) < WARNING_PERIOD);
+        self.told.insert(dest.to_string(), now);
+        self.count += 1;
+        Some(std::mem::take(&mut self.untold))
+    }
+}
+
+static WARNINGS: std::sync::LazyLock<Mutex<Warnings>> = std::sync::LazyLock::new(Mutex::default);
+
+/// Logs that `con`, whose process was not found (`pid` from
+/// [`Unmatched::NoProcess`]), got the default `action`.
+pub fn warn_unknown(con: &Connection, pid: i64, action: &str) {
+    let dest = format!("{} {}:{}", con.protocol, con.to(), con.dst_port);
+    let Some(untold) = WARNINGS.lock().tell(&dest, Instant::now()) else {
+        return;
+    };
+    let why = if pid < 0 {
+        "no process had its socket (closed already, or not sent from one)".to_string()
+    } else {
+        format!("its process {pid} had exited, or run another program, before it could be read")
+    };
+    let more = match untold {
+        0 => String::new(),
+        n => format!(" ({n} more connection(s) of unknown processes since the last warning)"),
+    };
+    crate::warning!(
+        "Connection of an unknown process, {} from port {} (uid {}): {}; default action: {}{}",
+        dest,
+        con.src_port,
+        con.user_id,
+        why,
+        action,
+        more
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_are_limited() {
+        let mut w = Warnings::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert_eq!(w.tell("udp 1.1.1.1:53", at(0)), Some(0));
+        assert_eq!(
+            w.tell("udp 1.1.1.1:53", at(1)),
+            None,
+            "the same destination, within the minute"
+        );
+        assert_eq!(
+            w.tell("udp 9.9.9.9:53", at(2)),
+            Some(1),
+            "another one, and the one not told"
+        );
+        assert_eq!(w.tell("udp 1.1.1.1:53", at(61)), Some(0), "a minute later");
+        // so many destinations a minute at most
+        for i in 0..WARNINGS_PER_PERIOD - 1 {
+            assert!(w.tell(&format!("tcp 10.0.0.{i}:443"), at(62)).is_some());
+        }
+        assert_eq!(w.tell("tcp 10.0.1.1:443", at(63)), None);
+        assert_eq!(w.tell("tcp 10.0.1.2:443", at(64)), None);
+        assert_eq!(
+            w.tell("tcp 10.0.1.1:443", at(122)),
+            Some(2),
+            "the next minute: with the two not told"
+        );
+        assert!(w.told.len() <= WARNINGS_PER_PERIOD as usize, "{}", w.told.len());
     }
 }
