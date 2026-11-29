@@ -10,6 +10,9 @@ pub struct Entry {
     pub src_port: u16,
     pub dst_ip: IpAddr,
     pub dst_port: u16,
+    /// The TCP state (as `netlink::sock::TCP_STATES`); for UDP, 1 when
+    /// connected, 7 otherwise.
+    pub state: u8,
     pub user_id: i64,
     pub inode: i64,
 }
@@ -50,6 +53,7 @@ pub fn parse_line(proto: &str, line: &str) -> Option<Entry> {
         src_port,
         dst_ip,
         dst_port,
+        state: u8::from_str_radix(f[3], 16).ok()?,
         user_id: f[7].parse().ok()?,
         inode: f[9].parse().ok()?,
     })
@@ -114,12 +118,12 @@ mod tests {
         let e = parse_content("tcp", TCP);
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].src_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(e[0].src_port, 631);
+        assert_eq!((e[0].src_port, e[0].state), (631, 10));
         assert_eq!(e[1].src_ip, "10.0.2.15".parse::<IpAddr>().unwrap());
         assert_eq!(e[1].dst_ip, "1.1.1.1".parse::<IpAddr>().unwrap());
         assert_eq!(
-            (e[1].src_port, e[1].dst_port, e[1].user_id, e[1].inode),
-            (40000, 443, 1000, 98765)
+            (e[1].src_port, e[1].dst_port, e[1].state, e[1].user_id, e[1].inode),
+            (40000, 443, 1, 1000, 98765)
         );
     }
 

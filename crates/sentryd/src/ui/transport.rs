@@ -129,13 +129,19 @@ fn check_unix(stream: &tokio::net::UnixStream, address: &str, trust: &Trust) -> 
 const SERVER_SOCKET_WAIT: Duration = Duration::from_millis(200);
 
 /// A TCP connection to this machine: the user that listens is the owner of
-/// the server's end (from sock_diag, else /proc/net/tcp).
+/// the server's end, once established (from sock_diag, else
+/// /proc/net/tcp). Until the listener takes the connection (later with
+/// TCP_DEFER_ACCEPT, which any listener may set: when data arrives), that
+/// end is a request socket, which sock_diag gives uid 0, root, and
+/// /proc/net/tcp the listener's uid.
 async fn check_tcp(local: SocketAddr, peer: SocketAddr, address: &str, trust: &Trust) -> std::io::Result<()> {
+    use crate::netlink::sock::{self, TCP_ESTABLISHED, TCP_SYN_RECV};
     let started = std::time::Instant::now();
     let uid = loop {
         let (ip, port) = (peer.ip(), peer.port());
-        let owner = crate::netlink::sock::tcp_owner(&ip, port, &local.ip(), local.port()).or_else(|| {
+        let owner = sock::tcp_owner(&ip, port, &local.ip(), local.port()).or_else(|| {
             crate::netstat::find_entry("tcp", &ip, port, &local.ip(), local.port())
+                .filter(|e| e.state == TCP_ESTABLISHED || e.state == TCP_SYN_RECV)
                 .and_then(|e| u32::try_from(e.user_id).ok())
         });
         if owner.is_some() || started.elapsed() > SERVER_SOCKET_WAIT {
@@ -295,6 +301,36 @@ mod tests {
             .unwrap()
             .uid
             .is_none());
+    }
+
+    /// A listener with TCP_DEFER_ACCEPT takes a connection only once data
+    /// arrives: until then the server's end is a request socket, which is
+    /// its listener's, not root's.
+    #[tokio::test]
+    async fn deferred_accept() {
+        use std::os::fd::AsRawFd;
+        let gui = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let secs: libc::c_int = 30;
+        // SAFETY: a valid socket, and an option value of the size given.
+        let set = unsafe {
+            libc::setsockopt(
+                gui.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_DEFER_ACCEPT,
+                (&secs as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let stream = tokio::net::TcpStream::connect(gui.local_addr().unwrap()).await.unwrap();
+        let (local, peer) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
+        assert!(check_tcp(local, peer, "tcp", &trust(true)).await.is_ok());
+        if me() == 0 {
+            return;
+        }
+        let e = check_tcp(local, peer, "tcp", &trust(false)).await.unwrap_err();
+        let refused = e.get_ref().and_then(|e| e.downcast_ref::<Untrusted>()).unwrap();
+        assert_eq!(refused.uid, Some(me()), "the listener's user");
     }
 
     /// The refusal is told apart from other failures through tonic's errors.

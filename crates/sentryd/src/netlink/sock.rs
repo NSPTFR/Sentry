@@ -30,6 +30,9 @@ pub fn tcp_state_name(state: u8) -> &'static str {
     TCP_STATES.get(state as usize).copied().unwrap_or("unknown")
 }
 
+pub const TCP_ESTABLISHED: u8 = 1;
+pub const TCP_SYN_RECV: u8 = 3;
+
 /// All TCP states (same mask as upstream).
 pub const TCP_ALL: u32 = 0xfff | 0x2001;
 
@@ -270,9 +273,12 @@ fn is_connection(s: &Socket, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port
         && (same_ip(&s.src, src) || s.src.is_unspecified())
 }
 
-/// The uid of the TCP socket of exactly `src:src_port -> dst:dst_port` in
-/// this network namespace: e.g. the server's end of a local connection
-/// (its uid is that of the listening socket). None if there is none.
+/// The uid of the established TCP socket of exactly `src:src_port ->
+/// dst:dst_port` in this network namespace: e.g. the server's end of a local
+/// connection (its uid is that of the listening socket). None if there is
+/// none, or if it is not established yet (a request socket, until the
+/// listener takes the connection) or any more (time-wait): sock_diag gives
+/// those uid 0, as if root owned them.
 pub fn tcp_owner(src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) -> Option<u32> {
     let mut families = vec![libc::AF_INET6 as u8];
     // IPv4 traffic of dual-stack (AF_INET6) sockets is only listed there.
@@ -285,7 +291,7 @@ pub fn tcp_owner(src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) -> Op
             .into_iter()
             .find(|s| s.src_port == src_port && s.dst_port == dst_port && same_ip(&s.src, src) && same_ip(&s.dst, dst))
             // (u32::MAX: no uid given)
-            .and_then(|s| (s.uid != u32::MAX).then_some(s.uid))
+            .and_then(|s| (s.state == TCP_ESTABLISHED && s.uid != u32::MAX).then_some(s.uid))
     })
 }
 
