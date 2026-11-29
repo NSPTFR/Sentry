@@ -287,6 +287,9 @@ rule names, but where a rule would match more than the user chose:
 - "from this command line" also requires the executable (OpenSnitch adds it
   only when `argv[0]` is relative): a program chooses its command line, any
   can show another's.
+- An AppImage's rule also requires the user (its mount point is in `/tmp`,
+  where any user can make one of that name), and its regexp the program's
+  name after a `/` (`.../evil-firefox` is not `firefox`).
 
 Conditions that would add nothing are left out (one
 repeating the main target, the port of a port-less connection, an unknown

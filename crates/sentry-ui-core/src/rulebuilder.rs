@@ -552,8 +552,9 @@ fn packaged_target(c: &pb::Connection) -> Option<Target> {
             format!("from {stem}*/{}", basename(path)),
             "regexp",
             "process.path",
+            // (the file name, not the end of another one)
             format!(
-                "^{}[0-9A-Za-z]+\\/.*{}$",
+                "^{}[0-9A-Za-z]+\\/(.*\\/)?{}$",
                 escape_regexp(&stem),
                 escape_regexp(basename(path))
             ),
@@ -819,7 +820,11 @@ fn build_named(
     let main_key = a.target.clone();
     let main = target_operator(&main_key, c).expect("normalize resolves the target");
 
-    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum;
+    // An AppImage is mounted in /tmp, where any user can make a directory
+    // of that name, with a program of that name: the rule is for this
+    // user's.
+    let pin_user = main_key == "appimage_path";
+    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum || pin_user;
     let base = slugify(&format!(
         "{} {} {}",
         slugify(&format!("{action} {duration}")),
@@ -849,7 +854,7 @@ fn build_named(
         list.push(op("simple", "dest.port", &c.dst_port.to_string()));
         name = slugify(&format!("{name} {}", c.dst_port));
     }
-    if a.check_uid && main_key != "user_id" {
+    if (a.check_uid || pin_user) && main_key != "user_id" {
         list.push(op("simple", "user.id", &c.user_id.to_string()));
         name = slugify(&format!("{name} {}", c.user_id));
     }
@@ -1185,6 +1190,15 @@ mod tests {
         assert_eq!(t.label, "from /tmp/.mount_Firefo*/firefox");
         let re = regex::Regex::new(&t.data).unwrap();
         assert!(re.is_match("/tmp/.mount_FirefoAb34/usr/lib/firefox"));
+        assert!(re.is_match("/tmp/.mount_FirefoAb34/firefox"));
+        assert!(!re.is_match("/tmp/.mount_FirefoAb34/usr/lib/evil-firefox"));
+        // another user can make such a mount point in /tmp: the rule is
+        // for this user's
+        let r = build(&c, &ans("allow", "always", "appimage_path"), &BTreeMap::new());
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.r#type, "list");
+        let operands: Vec<_> = o.list.iter().map(|o| (o.operand.as_str(), o.data.as_str())).collect();
+        assert_eq!(operands, [("user.id", "1000"), ("process.path", t.data.as_str())]);
         c.process_path = "/snap/firefox/4567/usr/lib/firefox/firefox".into();
         let t = targets(&c).into_iter().find(|t| t.key == "snap_path").unwrap();
         assert_eq!(t.label, "from /snap/firefox/*/usr/lib/firefox/firefox");
