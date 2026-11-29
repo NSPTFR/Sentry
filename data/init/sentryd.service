@@ -5,13 +5,60 @@ Wants=network.target
 After=network.target
 
 [Service]
-Type=simple
-PermissionsStartOnly=true
-ExecStartPre=/bin/mkdir -p /etc/opensnitchd/rules
+# (exec: started once the daemon runs, in its sandbox; a failure to start it
+# is reported by systemctl start)
+Type=exec
 ExecStart=/usr/local/bin/sentryd --rules-path /etc/opensnitchd/rules
 Restart=always
 RestartSec=30
 TimeoutStopSec=10
+
+# The sandbox (README: "The service's sandbox"). To loosen it, add a drop-in
+# with `systemctl edit sentryd` rather than editing this file.
+#
+# Root, with only the capabilities the daemon uses:
+#   CAP_NET_ADMIN        netfilter: the packet queue, nftables or iptables
+#                        rules, conntrack, closing sockets (reject)
+#   CAP_NET_RAW          iptables
+#   CAP_SYS_PTRACE       /proc/<pid>/exe, fd, cwd and environ of the
+#                        processes of other users
+#   CAP_DAC_OVERRIDE     their /proc/<pid>/fd, the executables to hash, the
+#                        GUI's socket (its user's, mode 0600)
+#   CAP_BPF CAP_PERFMON  the ebpf process monitor (Linux 5.8 or later; before,
+#                        it needs CAP_SYS_ADMIN, else the daemon uses /proc)
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+# (CAP_SYS_PTRACE for /proc only: the system calls that read or change
+# another process's memory or descriptors are refused)
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd
+SystemCallFilter=~@clock @cpu-emulation @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# Before Linux 5.11, eBPF maps count against it
+LimitMEMLOCK=infinity
+
+# A read-only system, but for the configuration (and the rules: Rules.Path,
+# Server.LogFile and the other files the daemon writes must be in those
+# directories). /tmp is the system's (no PrivateTmp): the default GUI address
+# is /tmp/osui.sock.
+ProtectSystem=strict
+ConfigurationDirectory=opensnitchd opensnitchd/rules
+ReadWritePaths=/etc/opensnitchd /var/log
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# The log tells which connections the machine makes: for root only
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

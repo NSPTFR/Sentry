@@ -57,6 +57,10 @@ keep working.
   address only if the user that listens there is trusted (see
   [The GUI's address](#the-guis-address)). OpenSnitch's daemon connects to
   whatever listens.
+- **The service is sandboxed:** `sentryd.service` runs the daemon with only
+  the capabilities it uses, on a read-only system except its configuration
+  and `/var/log` (see [The service's sandbox](#the-services-sandbox)).
+  OpenSnitch's unit runs it as unrestricted root.
 
 ## The GUI: `sentry-ui`
 
@@ -144,6 +148,8 @@ crates/sentry-ui            GUI: Qt 6 / Kirigami app (cxx-qt bridge + QML)
 data/                       default config, system firewall config, aliases, rules, systemd unit
 scripts/e2e-nfqueue.sh      end-to-end test against the real kernel in a network namespace
 scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (headless GUI core)
+scripts/e2e-daemon.sh       how both run the daemon: directly, or as a service in the unit's sandbox
+scripts/e2e-service.sh      checks that the installed service runs in its sandbox
 scripts/install.sh          builds and installs the daemon and the GUI, or removes them
 ```
 
@@ -173,7 +179,9 @@ default rules only to a machine without a rules directory, and leaves
 `sentryd` stopped while the OpenSnitch daemon is running or enabled (the two
 cannot share the packet queue). A new configuration gets your uid in
 `Server.AllowedUIDs`: the daemon then connects to your GUI only (and to
-root's). `scripts/install.sh --help` lists the options.
+root's). The service runs the daemon in a sandbox (see
+[The service's sandbox](#the-services-sandbox)). `scripts/install.sh --help`
+lists the options.
 
 The same by hand, for the daemon (these `cp` replace an existing
 configuration):
@@ -200,7 +208,11 @@ The `ebpf` process monitor also needs Linux 5.4 or newer with kernel BTF
 (`CONFIG_KPROBES`, `CONFIG_BPF_EVENTS`), an x86_64 or 64-bit Arm (little
 endian) machine, a kernel not locked down in `confidentiality` mode, and a
 daemon running as root (`CAP_BPF` and `CAP_PERFMON`, or `CAP_SYS_ADMIN`).
-Distribution kernels have had BTF since about 2020.
+Distribution kernels have had BTF since about 2020. The service gives the
+daemon `CAP_BPF` and `CAP_PERFMON`, which Linux has had since 5.8. Before
+5.8, the probes need `CAP_SYS_ADMIN`, which the service doesn't give (see
+[The service's sandbox](#the-services-sandbox)). Without it, the daemon
+logs that `ebpf` is not available and uses `/proc`.
 
 ## Usage
 
@@ -240,6 +252,48 @@ On a machine where other people have accounts, list yours in
 write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
 offers in its settings when the directory exists). A GUI on another machine
 can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
+
+### The service's sandbox
+
+The daemon runs as root and reads what the network and every process send
+it, so `sentryd.service` limits what a flaw in it could do:
+
+- **Capabilities:** only the ones the daemon uses:
+  - `CAP_NET_ADMIN` for the packet queue, the firewall rules, conntrack, and
+    closing sockets;
+  - `CAP_NET_RAW` for iptables-legacy;
+  - `CAP_SYS_PTRACE` and `CAP_DAC_OVERRIDE` to read the `/proc` of other
+    users' processes and to connect to the GUI's socket;
+  - `CAP_BPF` and `CAP_PERFMON` for the `ebpf` process monitor.
+
+  The system calls that would use `CAP_SYS_PTRACE` beyond `/proc`, such as
+  `ptrace` or `process_vm_readv`, are refused.
+- **Files:** the system is read-only, except `/etc/opensnitchd` (created if
+  needed) and `/var/log`. Homes are read-only and devices hidden. The files
+  the daemon creates, its log among them, are readable by root only.
+- **The rest:** kernel tunables are read-only. The daemon can't load
+  kernel modules, read the kernel log or set the clock. It gets no new
+  privileges, and no sockets other than unix, IP and netlink.
+
+So `Rules.Path`, `Server.LogFile` and the firewall configuration have to stay
+in `/etc/opensnitchd` or `/var/log`. Elsewhere, the daemon can't write them.
+`/tmp` is the system's, for the GUI's default address
+(`unix:///tmp/osui.sock`).
+
+To loosen it, add a drop-in rather than editing the unit:
+`sudo systemctl edit sentryd`, then for example:
+
+```ini
+[Service]
+# eBPF on a kernel older than 5.8
+CapabilityBoundingSet=CAP_SYS_ADMIN
+# a log file elsewhere
+ReadWritePaths=/srv/log
+```
+
+A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
+`systemd-analyze security sentryd` rates the result: the unit scores 3.2
+("OK"), against 9.4 ("UNSAFE") without the sandbox.
 
 ### Configuration
 
@@ -288,6 +342,11 @@ sudo unshare --net --fork scripts/e2e-gui.sh target/debug   # real daemon + GUI 
 # the eBPF process monitor against the running kernel (root: kprobes)
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p sentryd --test ebpf -- --ignored
 sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables ebpf
+# the same, the daemon run by systemd in the unit's sandbox (see below)
+sudo env SENTRYD_UNIT=data/init/sentryd.service unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables
+sudo env SENTRYD_UNIT=data/init/sentryd.service unshare --net --fork scripts/e2e-gui.sh target/debug
+# the installed service (scripts/install.sh --no-start first)
+sudo scripts/e2e-service.sh
 ```
 
 The integration test (`crates/sentryd/tests/ui_client.rs`) runs a fake GUI
@@ -309,6 +368,25 @@ namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
 With `ebpf` as last argument, the daemon uses the eBPF process monitor and
 the script checks that the probes found the processes. That needs real root:
 the probes are the kernel's, not the namespace's.
+
+With `SENTRYD_UNIT=<unit file>`, both e2e scripts run the daemon as a
+systemd service made from that unit (`scripts/e2e-daemon.sh`). The service
+is in the script's network namespace and can also write the script's work
+directory; the rest of the unit is unchanged. The test programs, and the
+GUI in `e2e-gui.sh`, then run as `nobody`. That way the daemon has to see
+another user's processes and connect to another user's socket (mode 0600),
+which is the case its capabilities are for. The scripts also check that:
+- the service has fewer capabilities than root;
+- it can write its configuration directory and `/var/log`, but not `/usr`,
+  `/etc` or the homes;
+- it is still running at the end;
+- its log has no permission error.
+
+`scripts/e2e-service.sh` starts the installed `sentryd.service`, in a
+network namespace of its own so the machine's traffic isn't intercepted,
+and checks that it runs with the installed configuration: its log is
+written and readable by root only, it has no permission error, its
+nftables rules are installed, and it stops cleanly.
 
 `crates/sentryd/tests/ebpf.rs` loads the probes and checks what they record
 for TCP and UDP, IPv4, IPv6 and IPv4-mapped connections, `sendto` and
