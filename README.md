@@ -355,10 +355,16 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   the same priority, which of the two comes first is undefined.
 - `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
   `MonitorInterval`.
-- `Rules.Path`, `Rules.EnableChecksums`, `Stats`, `Server.Loggers`,
-  `Internal.FlushConnsOnStart`, `Tasks.ConfigPath`.
+- `Rules.Path` (`/etc/opensnitchd/rules` if empty), `Rules.EnableChecksums`,
+  `Stats`, `Server.Loggers`, `Internal.FlushConnsOnStart`,
+  `Tasks.ConfigPath`.
 
-Edits to the file are picked up live, and so are changes the GUI pushes.
+Edits to the file are picked up live, and so are changes the GUI pushes,
+except `FwOptions.QueueNum`: the daemon listens on its queue from start to
+exit, and its rules keep sending the packets there (a warning says so).
+The rules are read again only when their directory changes: that drops the
+temporary ones. `--queue-num`, `--rules-path` and `--fw-config-file` stay
+over the file's values.
 
 ## Testing
 
@@ -397,8 +403,10 @@ queues UDP traffic with iptables and checks that a deny rule matched on the
 process path really drops packets, while other traffic gets the default action.
 In `iptables` and `nftables` modes the daemon installs its own interception
 rules, and the script also checks that they're removed when it exits, that a
-packet the firewall drops is dropped whatever its source port, and that
-rejecting a connection leaves another one with the same ports alone. For
+packet the firewall drops is dropped whatever its source port, that
+rejecting a connection leaves another one with the same ports alone, and
+that a `QueueNum` changed in the configuration does not move the rules off
+the queue the daemon listens on. For
 DNS, `scripts/dns_test.py` plays the system's resolver (the first IPv4
 nameserver of `/etc/resolv.conf`): its answer is delivered and the name it
 gives then matches rules; an answer nobody asked for, one from another

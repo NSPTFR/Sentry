@@ -158,22 +158,17 @@ impl Loader {
         }
     }
 
-    /// Drops every rule and loads the ones found in `path`.
+    /// Replaces every rule with the ones found in `path` (the default
+    /// directory if empty).
     pub fn reload(&self, path: &str) -> anyhow::Result<()> {
         let path = if path.is_empty() { super::DEFAULT_PATH } else { path };
         crate::info!("rules.Loader.Reload(): {}", path);
-        if !Path::new(path).exists() {
-            anyhow::bail!("The new path '{}' does not exist", path);
-        }
-        *self.watcher.lock() = None;
-        {
-            let mut inner = self.inner.write();
-            inner.rules.clear();
-            self.sort(&inner);
-        }
         self.load(path)
     }
 
+    /// Replaces every rule with the ones found in `path`, in one step: the
+    /// rules in force stay until the new ones are all read, and stay if
+    /// `path` cannot be read.
     pub fn load(&self, path: &str) -> anyhow::Result<()> {
         if !Path::new(path).exists() {
             anyhow::bail!(
@@ -182,17 +177,36 @@ impl Loader {
             );
         }
         let path = crate::core::expand_path(path)?;
-        self.inner.write().path = path.clone();
         let mut files: Vec<PathBuf> = std::fs::read_dir(&path)?
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .collect();
         files.sort();
+        let mut rules = HashMap::new();
         for f in files {
-            if let Err(e) = self.load_rule(&f) {
-                crate::warning!("{}", e);
+            match Self::read_rule(&f) {
+                Ok(rule) => {
+                    rules.insert(rule.name.clone(), Arc::new(rule));
+                }
+                Err(e) => crate::warning!("{}", e),
             }
+        }
+        let temporary: Vec<Arc<Rule>> = rules
+            .values()
+            .filter(|r| r.enabled && r.is_temporary())
+            .cloned()
+            .collect();
+        // (the files of another directory no longer change the rules)
+        *self.watcher.lock() = None;
+        {
+            let mut inner = self.inner.write();
+            inner.path = path.clone();
+            inner.rules = rules;
+            self.sort(&inner);
+        }
+        for rule in temporary {
+            self.schedule_temporary(rule);
         }
         if self.live_reload {
             self.start_live_reload(&path);
@@ -266,14 +280,18 @@ impl Loader {
         Ok(())
     }
 
-    pub fn load_rule(&self, file: &Path) -> anyhow::Result<()> {
+    fn read_rule(file: &Path) -> anyhow::Result<Rule> {
         let raw = std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("Error while reading {}: {}", file.display(), e))?;
         let mut rule: Rule = serde_json::from_str(&raw)
             .map_err(|e| anyhow::anyhow!("Error parsing rule from {}: {}", file.display(), e))?;
         Self::prepare(&mut rule).map_err(|e| anyhow::anyhow!("{} ({})", e, file.display()))?;
         crate::debug!("Loaded rule from {}: {}", file.display(), rule);
-        self.insert(rule);
+        Ok(rule)
+    }
+
+    pub fn load_rule(&self, file: &Path) -> anyhow::Result<()> {
+        self.insert(Self::read_rule(file)?);
         Ok(())
     }
 
@@ -637,6 +655,34 @@ mod tests {
             }
         }
         panic!("rule not live-deleted");
+    }
+
+    /// A reload replaces the rules in one step, and only once the new
+    /// directory is read: one that can't be read changes nothing.
+    #[test]
+    fn reload_keeps_the_rules_it_cannot_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        Loader::save(&rule("in-a", ALLOW, false, OP_DST_PORT, "1"), &a.join("in-a.json")).unwrap();
+        Loader::save(&rule("in-b", ALLOW, false, OP_DST_PORT, "2"), &b.join("in-b.json")).unwrap();
+        let l = Loader::new(false);
+        l.reload(a.to_str().unwrap()).unwrap();
+        let mut temp = rule("temp", ALLOW, false, OP_DST_PORT, "3");
+        temp.duration = "1h".into();
+        l.replace(temp, false).unwrap();
+        let names = || l.get_all().iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(), ["in-a", "temp"]);
+        let file = a.join("in-a.json");
+        for bad in [dir.path().join("missing"), file] {
+            assert!(l.reload(bad.to_str().unwrap()).is_err());
+            assert_eq!(names(), ["in-a", "temp"]);
+            assert_eq!(l.path(), std::fs::canonicalize(&a).unwrap().to_str().unwrap());
+        }
+        l.reload(b.to_str().unwrap()).unwrap();
+        assert_eq!(names(), ["in-b"]);
+        assert_eq!(l.path(), std::fs::canonicalize(&b).unwrap().to_str().unwrap());
     }
 
     /// A rule file replaced by unlinking it, then creating the new one

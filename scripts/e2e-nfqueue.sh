@@ -28,6 +28,8 @@
 #    address it was sent to, and its answer still names the address;
 #  - (iptables, nftables) rejecting a connection leaves another one with the
 #    same ports alone;
+#  - (iptables, nftables) FwOptions.QueueNum changed while the daemon runs
+#    does not move the rules off the queue it listens on;
 #  - (nftables) a chain someone else added to a table the daemon created is
 #    still there after the daemon exits.
 set -euo pipefail
@@ -166,6 +168,12 @@ if [[ "$FW" != none ]]; then
         dns_checks
     fi
     expect "$(python3 "$HERE/tcp_reject_test.py")" "reject: OK"
+    # nobody reads queue 1: with QueueBypass, all would pass
+    sed -i 's/"QueueNum":0/"QueueNum":1/' "$WORK/config.json"
+    sleep 2
+    expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    grep -q 'FwOptions.QueueNum is now 1: the daemon listens on queue 0' "$WORK/daemon.log" ||
+        FAILED+=("no warning about the changed QueueNum")
 fi
 if [[ "$FW" == nftables ]]; then
     nft add chain inet filter admin_input '{ type filter hook input priority 10; policy accept; }'

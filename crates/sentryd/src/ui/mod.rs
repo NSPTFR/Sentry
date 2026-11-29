@@ -41,10 +41,23 @@ struct Defaults {
     connected_action: String,
 }
 
+/// What is set once, at start, over the configuration's values.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    /// The queue the daemon listens on: the firewall rules send the packets
+    /// there, whatever FwOptions.QueueNum becomes.
+    pub queue_num: u16,
+    /// The command line's system firewall file, if any.
+    pub fw_config_file: String,
+    /// The command line's rules directory, if any.
+    pub rules_path: String,
+}
+
 pub struct Client {
     me: Weak<Client>,
     rt: tokio::runtime::Handle,
     config_file: String,
+    start: StartOptions,
     config: RwLock<Config>,
     address: RwLock<String>,
     rules: Arc<Loader>,
@@ -82,6 +95,7 @@ impl Client {
     pub fn new(
         rt: tokio::runtime::Handle,
         socket_path: &str,
+        start: StartOptions,
         config_file: &str,
         stats: Arc<Statistics>,
         rules: Arc<Loader>,
@@ -100,6 +114,7 @@ impl Client {
             } else {
                 config_file.into()
             },
+            start,
             config: RwLock::new(cfg),
             address: RwLock::new(String::new()),
             rules,
@@ -515,9 +530,17 @@ impl Client {
         }
 
         self.rules.enable_checksums(new.rules.enable_checksums);
-        if new.rules.path.is_empty() || old.rules.path != new.rules.path || !reload {
-            if let Err(e) = self.rules.reload(&new.rules.path) {
-                crate::error!("[config] error loading rules from {}: {}", new.rules.path, e);
+        // The command line's directory, or the configuration's, or the
+        // default one. A reload replaces every rule, the GUI's temporary
+        // ones too: only when the directory changes.
+        let rules_path = [&self.start.rules_path, &new.rules.path]
+            .into_iter()
+            .find(|p| !p.is_empty())
+            .map_or(crate::rule::DEFAULT_PATH, |p| p.as_str());
+        let same_rules_path = crate::core::expand_path(rules_path).is_ok_and(|p| p == self.rules.path());
+        if !reload || !same_rules_path {
+            if let Err(e) = self.rules.reload(rules_path) {
+                crate::error!("[config] error loading rules from {}: {}", rules_path, e);
             }
         }
 
@@ -538,9 +561,30 @@ impl Client {
         } else {
             old.firewall.as_str()
         };
+        // The rules send the packets to the queue the daemon listens on, not
+        // to a QueueNum changed since (no one would read them: with
+        // QueueBypass, all would pass).
+        let fw_options = |c: &Config| {
+            let mut o = c.fw_options.clone();
+            o.queue_num = self.start.queue_num;
+            if !self.start.fw_config_file.is_empty() {
+                o.config_path = self.start.fw_config_file.clone();
+            }
+            o
+        };
+        let queue_num = new.fw_options.queue_num;
+        if reload && queue_num != old.fw_options.queue_num && queue_num != self.start.queue_num {
+            let msg = format!(
+                "FwOptions.QueueNum is now {}: the daemon listens on queue {} until it restarts",
+                queue_num, self.start.queue_num
+            );
+            crate::warning!("{}", msg);
+            self.send_warning_alert(&msg);
+        }
+        let new_fw = fw_options(&new);
         let fw_disabled = new.firewall == FIREWALL_NONE;
         let reload_fw =
-            !fw_disabled && (!firewall::is_running() || old_fw != new.firewall || new.fw_options != old.fw_options);
+            !fw_disabled && (!firewall::is_running() || old_fw != new.firewall || new_fw != fw_options(&old));
         if fw_disabled && firewall::is_running() {
             firewall::stop();
         }
@@ -548,10 +592,10 @@ impl Client {
             crate::debug!("[config] reloading config.firewall");
             if let Err(e) = firewall::reload(
                 &new.firewall,
-                &new.fw_options.config_path,
-                &new.fw_options.monitor_interval,
-                new.fw_options.queue_bypass,
-                new.fw_options.queue_num,
+                &new_fw.config_path,
+                &new_fw.monitor_interval,
+                new_fw.queue_bypass,
+                new_fw.queue_num,
             ) {
                 crate::error!("[config] firewall reload error: {}", e);
                 err = Some(format!("firewall error: {e}"));
