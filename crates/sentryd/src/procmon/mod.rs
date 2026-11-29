@@ -171,6 +171,9 @@ impl Process {
         self.read_uid();
         self.read_cmdline();
         self.read_path();
+        if self.path.is_empty() {
+            return Err("the process exited before its program could be read".into());
+        }
         self.read_cwd();
         self.read_env();
         self.build_tree();
@@ -251,20 +254,20 @@ impl Process {
         }
         match std::fs::read_link(proc_path(self.pid, "exe")) {
             Ok(link) => self.set_path(&link.to_string_lossy()),
-            Err(_) => {
-                // Kernel threads have no exe link and empty maps.
-                if std::fs::read(proc_path(self.pid, "maps"))
-                    .map(|d| d.is_empty())
-                    .unwrap_or(false)
-                {
+            // No exe link: no memory, or no right to read the link. Kernel
+            // threads never had memory; a process loses its own early in its
+            // exit, before its sockets: what it ran can't be read any more,
+            // the path stays empty (an unknown process).
+            Err(_) => match Stat::read(self.pid) {
+                Some(stat) if stat.kernel_thread() => {
                     self.path = KERNEL_CONNECTION.into();
                     if self.args.is_empty() {
                         self.args.push(self.comm.clone());
                     }
-                } else if self.path.is_empty() {
-                    self.path = self.comm.clone();
                 }
-            }
+                Some(stat) if !stat.exiting() && self.path.is_empty() => self.path = self.comm.clone(),
+                _ => {}
+            },
         }
         if let Some(first) = self.args.first_mut() {
             if first == PROC_SELF_EXE {
@@ -401,11 +404,29 @@ impl Process {
 struct Stat {
     ppid: i64,
     start_time: u64,
+    /// The PF_* flags of the task.
+    flags: u64,
     /// start_stack, arg_start, env_end (0 for kernel threads).
     layout: [u64; 3],
 }
 
+/// PF_* flags of include/linux/sched.h. PF_EXITING is set when do_exit
+/// starts, before the task releases its memory, then its files (so its
+/// sockets), and stays until the task is reaped.
+const PF_EXITING: u64 = 0x0000_0004;
+const PF_KTHREAD: u64 = 0x0020_0000;
+
 impl Stat {
+    fn kernel_thread(&self) -> bool {
+        self.flags & PF_KTHREAD != 0
+    }
+
+    /// Exiting or a zombie; also when the main thread alone has exited,
+    /// the other threads running on.
+    fn exiting(&self) -> bool {
+        self.flags & PF_EXITING != 0
+    }
+
     fn read(pid: i64) -> Option<Stat> {
         Stat::parse(&std::fs::read_to_string(proc_path(pid, "stat")).ok()?)
     }
@@ -414,13 +435,14 @@ impl Stat {
         // comm may contain spaces and parens: parse after the last ')'.
         let rest = &data[data.rfind(')')? + 1..];
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        // fields[0]=state, [1]=ppid, ..., [19]=starttime, [25]=startstack,
-        // [45]=arg_start, [48]=env_end
-        let addr = |i: usize| fields.get(i).and_then(|f| f.parse().ok()).unwrap_or(0);
+        // fields[0]=state, [1]=ppid, ..., [6]=flags, ..., [19]=starttime,
+        // [25]=startstack, [45]=arg_start, [48]=env_end
+        let number = |i: usize| fields.get(i).and_then(|f| f.parse().ok()).unwrap_or(0);
         Some(Stat {
             ppid: fields.get(1)?.parse().ok()?,
             start_time: fields.get(19)?.parse().ok()?,
-            layout: [addr(25), addr(45), addr(48)],
+            flags: number(6),
+            layout: [number(25), number(45), number(48)],
         })
     }
 }
@@ -460,13 +482,13 @@ fn hash_file(path: &str, algo: &str) -> Option<String> {
     }
 }
 
-/// Returns the process owning `pid`, from the cache when possible.
+/// Returns the process owning `pid`, from the cache when possible. A
+/// process that is not known (no pid, or one gone before its details could
+/// be read) is None, or an empty process when unknown ones are intercepted.
 pub fn find_process(pid: i64, intercept_unknown: bool) -> Option<Arc<Process>> {
-    if intercept_unknown && pid < 0 {
-        return Some(Arc::new(Process::empty(0, "")));
-    }
+    let unknown = || intercept_unknown.then(|| Arc::new(Process::empty(0, "")));
     if pid < 0 {
-        return None;
+        return unknown();
     }
     if let Some(p) = cache::get(pid) {
         return Some(p);
@@ -479,7 +501,7 @@ pub fn find_process(pid: i64, intercept_unknown: bool) -> Option<Arc<Process>> {
         }
         Err(e) => {
             crate::debug!("[{}] find_process() error: {}", pid, e);
-            None
+            unknown()
         }
     }
 }
@@ -519,6 +541,48 @@ mod tests {
         let s = Stat::parse(&format!("1 (x) {}", f[..20].join(" "))).unwrap();
         assert_eq!((s.ppid, s.start_time, s.layout), (4, 22, [0; 3]));
         assert!(Stat::parse("garbage").is_none());
+        // the flags of kthreadd, then of a zombie, on Linux 7.0
+        f[6] = 0x208040.to_string();
+        let s = Stat::parse(&format!("2 (kthreadd) {}", f.join(" "))).unwrap();
+        assert!(s.kernel_thread() && !s.exiting());
+        f[6] = 0x40804c.to_string();
+        let s = Stat::parse(&format!("3 (python3) {}", f.join(" "))).unwrap();
+        assert!(s.exiting() && !s.kernel_thread());
+    }
+
+    #[test]
+    fn kernel_thread_is_a_kernel_connection() {
+        // (kthreadd is pid 2, except in a pid namespace of its own)
+        if std::fs::read_to_string("/proc/2/comm").map_or(true, |c| c.trim() != "kthreadd") {
+            eprintln!("skipped: kthreadd is not pid 2 here");
+            return;
+        }
+        let p = Process::from_pid(2).unwrap();
+        assert_eq!(
+            (p.path.as_str(), p.args.as_slice()),
+            (KERNEL_CONNECTION, ["kthreadd".to_string()].as_slice())
+        );
+    }
+
+    /// A process found only once it is exiting (its sockets are among the
+    /// last things it releases), when its memory and so its exe link are
+    /// gone already, is unknown: neither a kernel thread nor its comm.
+    #[test]
+    fn exited_process_is_unknown() {
+        let mut child = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let pid = child.id() as i64;
+        let _ = child.kill();
+        // not waited for yet: a zombie
+        wait_for("the zombie", || std::fs::read_link(proc_path(pid, "exe")).is_err());
+        let found = find_process(pid, false).map(|p| p.path.clone());
+        let intercepted = find_process(pid, true).map(|p| (p.pid, p.path.clone()));
+        let _ = child.wait();
+        assert_eq!(found, None);
+        assert_eq!(
+            intercepted,
+            Some((0, String::new())),
+            "as unknown as a connection without pid"
+        );
     }
 
     fn wait_for(what: &str, cond: impl Fn() -> bool) {
