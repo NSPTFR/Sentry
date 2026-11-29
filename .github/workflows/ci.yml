@@ -40,6 +40,9 @@ jobs:
           scripts/install.sh --no-gui --no-start --bin-dir target/debug
           test -x /usr/local/bin/sentryd
           test -f /etc/opensnitchd/rules/000-allow-localhost.json
+          # the daemon trusts the GUI of the user who installed it
+          grep -q "\"AllowedUIDs\": \[$(id -u)\]" /etc/opensnitchd/default-config.json
+          python3 -m json.tool /etc/opensnitchd/default-config.json > /dev/null
           # a second run leaves the configuration and the rules as they are
           echo '{"DefaultAction":"deny"}' | sudo tee /etc/opensnitchd/default-config.json > /dev/null
           sudo rm /etc/opensnitchd/rules/000-allow-localhost.json

@@ -20,6 +20,8 @@
 # unit to /etc/systemd/system.
 #  - A configuration file that is already there is never replaced, and the
 #    default rules are only given to a machine without a rules directory.
+#  - The daemon of a new configuration trusts the GUI of the user who runs
+#    this script (Server.AllowedUIDs), besides root.
 #  - Uninstalling keeps the configuration and the rules.
 #  - While the OpenSnitch daemon is running or enabled, sentryd is installed
 #    but not started: the two cannot share the packet queue.
@@ -152,6 +154,25 @@ opensnitch_unit() {
 
 STATUS=0
 
+# The default configuration, whose daemon trusts the GUI of the user who
+# called sudo (and root): not another local user that would listen on the
+# GUI's address. Run as root or for a package (DESTDIR), there is no such
+# user: the daemon then trusts the user accounts.
+install_config() {
+    local uid=${SUDO_UID:-0}
+    if [[ -n $DESTDIR || $uid == 0 ]]; then
+        put 644 data/default-config.json "$ETC/default-config.json"
+        return
+    fi
+    local conf
+    conf=$(mktemp)
+    sed "s|^\( *\"Address\":.*,\)\$|\1\n        \"AllowedUIDs\": [$uid],|" data/default-config.json > "$conf"
+    grep -q "\"AllowedUIDs\": \[$uid\]" "$conf" || { rm -f "$conf"; die "unable to set Server.AllowedUIDs in the configuration"; }
+    put 644 "$conf" "$ETC/default-config.json"
+    rm -f "$conf"
+    echo "    (the daemon trusts the GUI of uid $uid, and root: Server.AllowedUIDs)"
+}
+
 install_daemon() {
     echo "==> Installing the daemon"
     put 755 "$BIN_DIR/sentryd" "$BIN/sentryd"
@@ -165,6 +186,8 @@ install_daemon() {
     for file in default-config.json system-fw.json network_aliases.json; do
         if [[ -e $ETC/$file || -L $ETC/$file ]]; then
             echo "    $ETC/$file (kept: already there)"
+        elif [[ $file == default-config.json ]]; then
+            install_config
         else
             put 644 "data/$file" "$ETC/$file"
         fi

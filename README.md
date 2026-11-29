@@ -53,6 +53,10 @@ keep working.
 - **`stop` verdict:** `nft` can't express it, so rules using it are reported as
   errors.
 - **pid-monitor:** the task ends with an error when the process exits.
+- **The GUI's user is checked:** the daemon connects to a GUI on a local
+  address only if the user that listens there is trusted (see
+  [The GUI's address](#the-guis-address)). OpenSnitch's daemon connects to
+  whatever listens.
 
 ## The GUI: `sentry-ui`
 
@@ -166,7 +170,9 @@ Run it as yourself. The programs go to `/usr/local`, the configuration to
 script never replaces a configuration file that is already there, gives the
 default rules only to a machine without a rules directory, and leaves
 `sentryd` stopped while the OpenSnitch daemon is running or enabled (the two
-cannot share the packet queue). `scripts/install.sh --help` lists the options.
+cannot share the packet queue). A new configuration gets your uid in
+`Server.AllowedUIDs`: the daemon then connects to your GUI only (and to
+root's). `scripts/install.sh --help` lists the options.
 
 The same by hand, for the daemon (these `cp` replace an existing
 configuration):
@@ -207,11 +213,42 @@ sentryd [--config-file /etc/opensnitchd/default-config.json] [--rules-path DIR]
 
 Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 
+### The GUI's address
+
+The daemon is the client of the GUI: it connects to `Server.Address`, every
+second while it isn't connected. The default address, `/tmp/osui.sock`, is
+in a directory every user can write to, and so is an abstract socket or a
+port of `127.0.0.1`: while your GUI isn't running, another local user can
+listen there. Whoever answers the daemon sees every connection of the
+machine, decides which are allowed, and can change the daemon's rules and
+configuration, which it applies as root.
+
+So on a local address, the daemon checks which user listens (the socket's
+credentials, or for TCP the owner of the server's socket) and connects only
+to root, its own user, and the users of `Server.AllowedUIDs` (or, without
+that list, the user accounts, not the system accounts of services, `nobody`
+or systemd's dynamic users). A refused GUI is logged once, with the uid to
+add if it is yours:
+
+```
+not connecting to the GUI on unix:///tmp/osui.sock: uid 1001 listens there, and only root and Server.AllowedUIDs (1000) are trusted. If that GUI is yours, add 1001 to "AllowedUIDs" in the "Server" section of the configuration
+```
+
+On a machine where other people have accounts, list yours in
+`Server.AllowedUIDs`, or give the GUI an address in a directory only you can
+write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
+offers in its settings when the directory exists). A GUI on another machine
+can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
+
 ### Configuration
 
 `default-config.json` uses the same schema as OpenSnitch. Notable keys:
 
 - `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` (also `unix:@name`) or `host:port`.
+- `Server.AllowedUIDs`: the users whose GUI the daemon connects to on a local
+  address (unix or abstract socket, TCP to this machine), besides root. When the list is absent or empty, the daemon trusts the user accounts
+  (`UID_MIN` to `UID_MAX` of `/etc/login.defs`, 1000 to 60000 by default) and
+  refuses the system accounts. See [The GUI's address](#the-guis-address).
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's

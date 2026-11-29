@@ -270,6 +270,25 @@ fn is_connection(s: &Socket, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port
         && (same_ip(&s.src, src) || s.src.is_unspecified())
 }
 
+/// The uid of the TCP socket of exactly `src:src_port -> dst:dst_port` in
+/// this network namespace: e.g. the server's end of a local connection
+/// (its uid is that of the listening socket). None if there is none.
+pub fn tcp_owner(src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) -> Option<u32> {
+    let mut families = vec![libc::AF_INET6 as u8];
+    // IPv4 traffic of dual-stack (AF_INET6) sockets is only listed there.
+    if to_canonical(dst).is_ipv4() {
+        families.insert(0, libc::AF_INET as u8);
+    }
+    families.into_iter().find_map(|family| {
+        get(family, libc::IPPROTO_TCP as u8, src_port)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.src_port == src_port && s.dst_port == dst_port && same_ip(&s.src, src) && same_ip(&s.dst, dst))
+            // (u32::MAX: no uid given)
+            .and_then(|s| (s.uid != u32::MAX).then_some(s.uid))
+    })
+}
+
 /// Destroys the socket of a connection, used for `reject` verdicts.
 pub fn kill_socket(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) {
     let (family, ipproto) = proto_params(proto);
