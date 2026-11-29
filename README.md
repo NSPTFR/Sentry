@@ -321,6 +321,10 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   address (unix or abstract socket, TCP to this machine), besides root. When the list is absent or empty, the daemon trusts the user accounts
   (`UID_MIN` to `UID_MAX` of `/etc/login.defs`, 1000 to 60000 by default) and
   refuses the system accounts. See [The GUI's address](#the-guis-address).
+- `Server.LogFile`: the daemon's log (the standard output if empty). It has
+  one line per message: control characters, from a program's path for
+  instance, are escaped. A symbolic link in place of the file isn't followed
+  (but those of `/dev`, such as `/dev/stderr`).
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's

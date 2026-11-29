@@ -4,8 +4,10 @@
 //! because the GUI sends and displays them as integers.
 
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 pub const TRACE: i32 = -1;
@@ -66,14 +68,21 @@ pub fn enabled(level: i32) -> bool {
 }
 
 /// Redirects the output to `path`. `/dev/stdout` keeps colors, any other
-/// file disables them.
+/// file disables them. A symbolic link is not followed (but those of /dev,
+/// as /dev/stderr): one put in /var/log, which a group may write, would
+/// make root write where it points.
 pub fn open_file(path: &str) -> std::io::Result<()> {
     if path.is_empty() || path == STDOUT_FILE {
         WITH_COLORS.store(true, Ordering::Relaxed);
         *OUTPUT.write() = Some(Sink::Stdout);
         return Ok(());
     }
-    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    if !path.starts_with("/dev/") {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = options.open(path)?;
     WITH_COLORS.store(false, Ordering::Relaxed);
     *OUTPUT.write() = Some(Sink::File(f));
     Ok(())
@@ -150,12 +159,53 @@ pub fn raw(msg: &str) {
     write_raw(msg);
 }
 
+/// The length of the color (SGR) escape `s` starts with, if it does.
+fn color_escape(s: &str) -> Option<usize> {
+    let codes = s.strip_prefix("\x1b[")?;
+    let end = codes.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+    codes[end..].starts_with('m').then_some(2 + end + 1)
+}
+
+/// A message is one line: its control characters (a program chooses its
+/// path and its arguments, a new line would start a forged message) are
+/// written the way they are typed, but tabs and the colors of [`bold`],
+/// [`red`]...
+fn one_line(msg: &str) -> Cow<'_, str> {
+    if !msg.contains(|c: char| c.is_control() && c != '\t') {
+        return msg.into();
+    }
+    let mut out = String::with_capacity(msg.len() + 8);
+    let mut i = 0;
+    while let Some(c) = msg[i..].chars().next() {
+        if let Some(n) = color_escape(&msg[i..]) {
+            out.push_str(&msg[i..i + n]);
+            i += n;
+            continue;
+        }
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push(c),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+        i += c.len_utf8();
+    }
+    out.into()
+}
+
 pub fn log(level: i32, msg: std::fmt::Arguments<'_>) {
     if !enabled(level) {
         return;
     }
     let (lbl, color) = label(level);
-    let line = format!("[{}] {} {}\n", timestamp(), wrap(&format!(" {lbl} "), &color), msg);
+    let msg = msg.to_string();
+    let line = format!(
+        "[{}] {} {}\n",
+        timestamp(),
+        wrap(&format!(" {lbl} "), &color),
+        one_line(&msg)
+    );
     write_raw(&line);
 }
 
@@ -189,4 +239,35 @@ macro_rules! fatal {
         $crate::log::log($crate::log::FATAL, format_args!($($arg)*));
         std::process::exit(1)
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_per_message() {
+        assert_eq!(
+            one_line("/tmp/x\n[2026-01-01 00:00:00]  ERR  forged"),
+            "/tmp/x\\n[2026-01-01 00:00:00]  ERR  forged"
+        );
+        assert_eq!(one_line("a\rb\u{7}c\td\u{85}é"), "a\\rb\\u{7}c\td\\u{85}é");
+        // the daemon's colors stay, other escapes are shown
+        let colored = format!("{BOLD}{RED}x{RESET} {FG_WHITE}{BG_RED}y{RESET}");
+        assert_eq!(one_line(&colored), colored);
+        assert_eq!(one_line("\x1b]0;title\x07"), "\\u{1b}]0;title\\u{7}");
+        assert_eq!(one_line("\x1b[2J\x1b[1"), "\\u{1b}[2J\\u{1b}[1");
+        assert!(matches!(one_line("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn log_file_is_not_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ld.so.preload");
+        let link = dir.path().join("opensnitchd.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let e = open_file(link.to_str().unwrap()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+        assert!(!target.exists());
+    }
 }
