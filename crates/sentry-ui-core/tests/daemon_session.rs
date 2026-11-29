@@ -312,12 +312,12 @@ async fn full_daemon_session() {
     assert!(res["error"].as_str().unwrap().contains("no such rule"));
 
     // Invalid rules are refused before reaching the daemon.
-    assert!(core.call("rules.save", json!({"node": node, "rule": {"name": "x", "action": "allow", "duration": "once", "operator": {"type": "regexp", "operand": "dest.host", "data": "("}}})).is_err());
+    assert!(core.call("rules.save", json!({"node": node, "rule": {"name": "x", "action": "allow", "duration": "always", "operator": {"type": "regexp", "operand": "dest.host", "data": "("}}})).is_err());
     // The editor validates as it goes, with the daemon's (RE2) regexp syntax.
     let check = |op: Value| {
         core.call(
             "rules.validate",
-            json!({"rule": {"name": "x", "action": "allow", "duration": "once", "operator": op}}),
+            json!({"rule": {"name": "x", "action": "allow", "duration": "always", "operator": op}}),
         )
         .unwrap()
     };

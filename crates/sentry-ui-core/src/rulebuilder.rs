@@ -266,6 +266,10 @@ pub fn validate(r: &pb::Rule) -> Result<(), String> {
     if !DURATIONS.contains(&r.duration.as_str()) && go_duration(&r.duration).is_none() {
         return Err(format!("invalid duration \"{}\"", r.duration));
     }
+    if r.duration == "once" {
+        // (the daemons would apply it until they restart, or refuse it)
+        return Err("a \"once\" rule applies to the connection asked about only: choose another duration".into());
+    }
     validate_op(r.operator.as_ref().ok_or("the rule has no condition")?, 0)
 }
 
@@ -1463,6 +1467,9 @@ mod tests {
         assert_eq!(rule_from_json(&rule_to_json(&r)).unwrap(), r);
         assert!(validate(&r).is_ok());
         let mut bad = r.clone();
+        bad.duration = "once".into();
+        assert!(validate(&bad).unwrap_err().contains("\"once\""));
+        bad = r.clone();
         bad.operator = Some(op("regexp", "dest.host", "("));
         assert!(validate(&bad).is_err());
         bad.operator = Some(op("range", "dest.port", "9-1"));
