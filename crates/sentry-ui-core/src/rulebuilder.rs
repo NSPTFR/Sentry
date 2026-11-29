@@ -860,13 +860,11 @@ fn build_named(
         }
     }
     let mut is_list = checked;
+    // A program chooses its command line (`exec -a /usr/bin/firefox ...`):
+    // any can show this one. The executable is a condition too.
     if main.operand == "process.command" {
-        let argv0 = c.process_args.join(" ");
-        let argv0 = argv0.split(' ').next().unwrap_or("");
-        if !argv0.starts_with('/') || argv0.starts_with("/proc") {
-            is_list = true;
-            list.push(op("simple", "process.path", &c.process_path));
-        }
+        is_list = true;
+        list.push(op("simple", "process.path", &c.process_path));
     }
     let operator = if is_list || alias_selected {
         list.push(main.clone());
@@ -1085,7 +1083,18 @@ mod tests {
             ("regexp".into(), "dest.host".into(), "^(|.*\\.)google\\.com$".into())
         );
 
-        // relative argv0: the path is added and the rule becomes a list
+        // the command line: the path is added and the rule becomes a list,
+        // also with an absolute argv0 (any program can show it)
+        let mut absolute = conn();
+        absolute.process_args[0] = "/usr/bin/curl".into();
+        let r = build(&absolute, &ans("allow", "always", "process_args"), &none);
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.r#type, "list");
+        assert_eq!(
+            (o.list[0].operand.as_str(), o.list[0].data.as_str()),
+            ("process.path", "/usr/bin/curl")
+        );
+        assert_eq!(o.list[1].data, "/usr/bin/curl https://www.google.com");
         let r = build(&conn(), &ans("deny", "until restart", "process_args"), &none);
         assert_eq!(r.name, "deny-until-restart-simple-curl-https-www-google-com");
         let o = r.operator.as_ref().unwrap();

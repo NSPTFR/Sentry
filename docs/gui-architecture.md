@@ -281,8 +281,14 @@ An answer is:
 {id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkUid, checkSum}
 ```
 
-Rule construction mirrors OpenSnitch exactly: same targets, same operators,
-same rule names. Conditions that would add nothing are left out (one
+Rule construction mirrors OpenSnitch: same targets, same operators, same
+rule names, but where a rule would match more than the user chose:
+
+- "from this command line" also requires the executable (OpenSnitch adds it
+  only when `argv[0]` is relative): a program chooses its command line, any
+  can show another's.
+
+Conditions that would add nothing are left out (one
 repeating the main target, the port of a port-less connection, an unknown
 checksum), a target with nothing to match falls back to the port, and an
 unidentified process (pid 0) has no "from this PID" target. The countdown is
