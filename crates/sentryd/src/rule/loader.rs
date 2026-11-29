@@ -530,6 +530,11 @@ mod tests {
         r.duration = RESTART.into();
         l.replace(r, false).unwrap();
         assert_eq!(l.num_rules(), 1);
+        // too long for a duration: no panic, it lasts until restart
+        let mut r = rule("forever", ALLOW, false, OP_DST_PORT, "1");
+        r.duration = "99999999999999999999h".into();
+        l.replace(r, false).unwrap();
+        assert_eq!(l.num_rules(), 2);
     }
 
     /// One timer serves every temporary rule, whatever the order they

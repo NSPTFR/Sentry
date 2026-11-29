@@ -67,6 +67,15 @@ pub struct Client {
     last_config: Mutex<String>,
 }
 
+/// The GUI is being asked about a connection while this lives.
+pub struct Asking<'a>(&'a Client);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.is_asking.store(false, Ordering::Release);
+    }
+}
+
 impl Client {
     /// Creates the client and applies the on-disk configuration (which also
     /// initializes the firewall), like upstream's `ui.NewClient`.
@@ -163,15 +172,14 @@ impl Client {
         self.is_asking.load(Ordering::Relaxed)
     }
 
-    /// Marks the client as busy asking; returns false if it already was.
-    pub fn try_start_asking(&self) -> bool {
+    /// Marks the client as busy asking, until the returned guard is
+    /// dropped (even by a panic: otherwise the GUI would never be asked
+    /// again); None if it already was.
+    pub fn try_start_asking(&self) -> Option<Asking<'_>> {
         self.is_asking
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    pub fn stop_asking(&self) {
-        self.is_asking.store(false, Ordering::Release);
+            .ok()
+            .map(|_| Asking(self))
     }
 
     /// Starts the background connection poller.

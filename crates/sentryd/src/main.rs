@@ -215,7 +215,8 @@ impl Daemon {
         let r = match self.rules.find_first_match(con) {
             Some(r) => r,
             None => {
-                if !self.ui.connected() || !self.ui.try_start_asking() {
+                let asking = self.ui.connected().then(|| self.ui.try_start_asking()).flatten();
+                let Some(asking) = asking else {
                     debug!(
                         "UI is not running or busy, connected: {}, asking: {}",
                         self.ui.connected(),
@@ -223,9 +224,9 @@ impl Daemon {
                     );
                     self.apply_default_action(pkt, Some(con));
                     return None;
-                }
+                };
                 let answer = self.ask(con);
-                self.ui.stop_asking();
+                drop(asking);
                 match answer {
                     Some(r) => r,
                     None => {

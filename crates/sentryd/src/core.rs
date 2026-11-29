@@ -166,7 +166,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         total += value * mult;
         rest = &rest[unit_end..];
     }
-    Some(Duration::from_secs_f64(total))
+    // too long for a Duration ("99999999999999999999h"): not a duration
+    Duration::try_from_secs_f64(total).ok()
 }
 
 /// Expands a leading `~` to `$HOME` and canonicalizes the path.
@@ -314,6 +315,8 @@ mod tests {
         assert_eq!(parse_duration("1.5h"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
         assert_eq!(parse_duration("0s"), Some(Duration::ZERO));
+        assert_eq!(parse_duration("99999999999999999999h"), None);
+        assert_eq!(parse_duration(&"9".repeat(400)), None);
         assert_eq!(parse_duration("once"), None);
         assert_eq!(parse_duration("until restart"), None);
         assert_eq!(parse_duration(""), None);
