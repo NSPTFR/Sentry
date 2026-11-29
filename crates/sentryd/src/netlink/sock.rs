@@ -178,17 +178,6 @@ pub fn proto_params(proto: &str) -> (u8, u8) {
     (family, ipproto)
 }
 
-fn is_global_unicast(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !(v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() || v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            !(v6.is_unspecified() || v6.is_multicast() || v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
 fn same_ip(a: &IpAddr, b: &IpAddr) -> bool {
     a == b || to_canonical(a) == to_canonical(b)
 }
@@ -200,11 +189,36 @@ fn to_canonical(ip: &IpAddr) -> IpAddr {
     }
 }
 
-/// Finds the uid and candidate socket inodes for an outgoing connection.
-pub fn get_socket_info(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16) -> (i64, Vec<u32>) {
+/// What sock_diag tells of the socket an outgoing packet was sent from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sender {
+    /// That socket: its uid (u32::MAX if not given) and inode.
+    Found {
+        uid: u32,
+        inode: u32,
+    },
+    /// So many sockets could have sent it: which one did is unknown.
+    Several(usize),
+    NotFound,
+}
+
+/// The socket that sent `src:src_port -> dst:dst_port`, among those on its
+/// source port: the one connected to that destination, else one not
+/// connected, bound to that source (or to any address). `uid`, when the
+/// kernel gives it (the queue does), is the user of the sending socket:
+/// another user's socket did not send it. Nothing tells apart those that
+/// remain: any user may share a UDP port (SO_REUSEADDR), and a datagram
+/// sent from a socket not connected looks the same from each of them.
+/// Taking one (the oldest, once) gave the packet the rules of its program.
+pub fn get_socket_info(
+    proto: &str,
+    src: &IpAddr,
+    src_port: u16,
+    dst: &IpAddr,
+    dst_port: u16,
+    uid: Option<u32>,
+) -> Sender {
     let (family, ipproto) = proto_params(proto);
-    let mut uid: i64 = -1;
-    let mut inodes = Vec::new();
     let mut socks = match get(family, ipproto, src_port) {
         Ok(s) => s,
         Err(e) => {
@@ -216,34 +230,44 @@ pub fn get_socket_info(proto: &str, src: &IpAddr, src_port: u16, dst: &IpAddr, d
                 dst,
                 dst_port
             );
-            return (uid, inodes);
+            return Sender::NotFound;
         }
     };
     // IPv4 traffic of dual-stack (AF_INET6) sockets is only listed there.
     if socks.is_empty() && family == libc::AF_INET as u8 && crate::core::ipv6_enabled() {
         socks = get(libc::AF_INET6 as u8, ipproto, src_port).unwrap_or_default();
     }
-    for s in &socks {
-        if s.uid != u32::MAX {
-            uid = s.uid as i64;
-        }
-        if s.src_port == src_port
-            && same_ip(&s.src, src)
-            && s.dst_port == dst_port
-            && (is_global_unicast(&s.dst) || s.dst.is_loopback())
-            && same_ip(&s.dst, dst)
-        {
-            inodes.insert(0, s.inode);
-        }
+    sender(&socks, src, src_port, dst, dst_port, uid)
+}
+
+fn sender(socks: &[Socket], src: &IpAddr, src_port: u16, dst: &IpAddr, dst_port: u16, uid: Option<u32>) -> Sender {
+    let bound_to_src = |s: &Socket| same_ip(&s.src, src) || s.src.is_unspecified();
+    let candidates = |connected: bool| -> Vec<&Socket> {
+        socks
+            .iter()
+            // (no inode: no process's, e.g. time-wait)
+            .filter(|s| s.src_port == src_port && s.inode != 0 && uid.is_none_or(|u| s.uid == u))
+            .filter(|s| {
+                if connected {
+                    !s.dst.is_unspecified() && s.dst_port == dst_port && same_ip(&s.dst, dst) && bound_to_src(s)
+                } else {
+                    s.dst.is_unspecified() && bound_to_src(s)
+                }
+            })
+            .collect()
+    };
+    let mut found = candidates(true);
+    if found.is_empty() {
+        found = candidates(false);
     }
-    if inodes.is_empty() {
-        for s in &socks {
-            if s.dst.is_unspecified() || (s.src_port == src_port && same_ip(&s.src, src) && s.dst_port == dst_port) {
-                inodes.insert(0, s.inode);
-            }
-        }
+    match found.as_slice() {
+        [] => Sender::NotFound,
+        [s] => Sender::Found {
+            uid: s.uid,
+            inode: s.inode,
+        },
+        several => Sender::Several(several.len()),
     }
-    (uid, inodes)
 }
 
 /// Looks for the socket with the given inode among TCP/UDP v4/v6 sockets.
@@ -409,6 +433,98 @@ mod tests {
         assert!(!is(&socket("::ffff:10.0.0.2", 40000, "::ffff:198.51.100.9", 443)));
         // listening / unconnected sockets are never the connection
         assert!(!is(&socket("0.0.0.0", 40000, "0.0.0.0", 0)));
+    }
+
+    /// The sender is the socket connected to the destination, else one not
+    /// connected, of the packet's user; it is unknown when several remain.
+    #[test]
+    fn the_sender_of_a_packet() {
+        let (src, dst): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "203.0.113.7".parse().unwrap());
+        let of = |uid: u32, inode: u32, s: Socket| Socket { uid, inode, ..s };
+        let connected = of(1000, 10, socket("10.0.0.2", 5353, "203.0.113.7", 9998));
+        let other_peer = of(1000, 11, socket("10.0.0.2", 5353, "198.51.100.9", 9998));
+        let avahi = of(107, 12, socket("0.0.0.0", 5353, "0.0.0.0", 0));
+        let mine = of(1000, 13, socket("0.0.0.0", 5353, "0.0.0.0", 0));
+        let elsewhere = of(1000, 14, socket("10.0.0.3", 5353, "0.0.0.0", 0));
+        let find = |socks: &[Socket], uid: Option<u32>| sender(socks, &src, 5353, &dst, 9998, uid);
+        let found = |inode: u32, uid: u32| Sender::Found { uid, inode };
+        // connected to the destination: it, whatever else shares the port
+        let all = [avahi.clone(), mine.clone(), other_peer.clone(), connected.clone()];
+        assert_eq!(find(&all, Some(1000)), found(10, 1000));
+        assert_eq!(find(&all, None), found(10, 1000));
+        // not connected: the socket of the packet's user, not the oldest
+        assert_eq!(find(&[avahi.clone(), mine.clone()], Some(1000)), found(13, 1000));
+        assert_eq!(find(&[avahi.clone(), mine.clone()], Some(107)), found(12, 107));
+        assert_eq!(find(&[avahi.clone(), mine.clone()], None), Sender::Several(2));
+        assert_eq!(
+            find(&[mine.clone(), of(1000, 15, mine.clone())], Some(1000)),
+            Sender::Several(2)
+        );
+        // another user's socket alone did not send it
+        assert_eq!(find(std::slice::from_ref(&avahi), Some(1000)), Sender::NotFound);
+        // connected to another destination, or bound to another address
+        assert_eq!(find(&[other_peer, elsewhere], Some(1000)), Sender::NotFound);
+        // no inode: no process's
+        assert_eq!(find(&[of(1000, 0, connected)], Some(1000)), Sender::NotFound);
+    }
+
+    /// Two sockets of this user share a UDP port: which one sent from it is
+    /// unknown; one alone is found, by its inode.
+    #[test]
+    fn shared_udp_port() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (fam, udp) = (libc::AF_INET as u8, libc::IPPROTO_UDP as u8);
+        if dump(fam, udp).is_err() {
+            return; // no inet_diag here (restricted sandbox)
+        }
+        // a UDP socket with SO_REUSEADDR, bound to `ip:port`
+        let bind = |ip: [u8; 4], port: u16| {
+            // SAFETY: plain socket calls on a socket of our own, with
+            // buffers of the sizes given.
+            unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                assert!(fd >= 0);
+                let fd = OwnedFd::from_raw_fd(fd);
+                let one: libc::c_int = 1;
+                let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let set = libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    size,
+                );
+                assert_eq!(set, 0);
+                let mut sa: libc::sockaddr_in = std::mem::zeroed();
+                sa.sin_family = libc::AF_INET as libc::sa_family_t;
+                sa.sin_port = port.to_be();
+                sa.sin_addr.s_addr = u32::from_ne_bytes(ip);
+                let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                assert_eq!(
+                    libc::bind(fd.as_raw_fd(), (&sa as *const libc::sockaddr_in).cast(), len),
+                    0
+                );
+                let mut st: libc::stat = std::mem::zeroed();
+                assert_eq!(libc::fstat(fd.as_raw_fd(), &mut st), 0);
+                assert_eq!(
+                    libc::getsockname(fd.as_raw_fd(), (&mut sa as *mut libc::sockaddr_in).cast(), &mut { len }),
+                    0
+                );
+                (fd, u16::from_be(sa.sin_port), st.st_ino as u32)
+            }
+        };
+        // SAFETY: getuid() cannot fail.
+        let me = unsafe { libc::getuid() };
+        let (_first, port, inode) = bind([0, 0, 0, 0], 0);
+        let (src, dst): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap());
+        let find = || get_socket_info("udp", &src, port, &dst, 9, Some(me));
+        assert_eq!(find(), Sender::Found { uid: me, inode });
+        let _second = bind([127, 0, 0, 1], port);
+        assert_eq!(find(), Sender::Several(2));
+        assert_eq!(
+            get_socket_info("udp", &src, port, &dst, 9, Some(me.wrapping_add(1))),
+            Sender::NotFound
+        );
     }
 
     /// `get` asks the kernel for one source port and returns the same

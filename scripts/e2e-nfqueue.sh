@@ -14,6 +14,9 @@
 #    the default action, and the daemon warns about it;
 #  - a datagram from port 53 that looks like a DNS answer is a connection
 #    like any other on its way out;
+#  - (as real root) a datagram sent from a UDP port another user's program
+#    also holds (SO_REUSEADDR, as avahi-daemon on 5353) is its sender's, not
+#    that program's;
 #  - (ebpf) the processes were found by the eBPF probes, which track execs,
 #    and the rule applies to a sender that exits or execs right after sending;
 #  - (iptables, nftables) what the firewall drops is dropped whatever its
@@ -165,6 +168,19 @@ expect "$(as_user python3 -I - 9998 < "$HERE/udp_test.py")" BLOCKED
 expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 53 dnsanswer)" BLOCKED
 # no process sent it: the rule on python can't apply
 expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 0 raw)" DELIVERED
+# perl, as nobody, holds the port python sends from: the datagram is
+# python's (rule 001), not perl's (users have no uid 65534 in a user
+# namespace)
+if setpriv --reuid=65534 --regid=65534 --clear-groups true 2> /dev/null; then
+    setpriv --reuid=65534 --regid=65534 --clear-groups perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "0.0.0.0", LocalPort => 5353, Proto => "udp", ReuseAddr => 1)
+            or die "binding 5353: $!";
+        sleep 30' &
+    HOLDER=$!
+    sleep 0.5
+    expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 5353 shared)" BLOCKED
+    kill "$HOLDER" 2> /dev/null || true
+fi
 if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 53)" BLOCKED

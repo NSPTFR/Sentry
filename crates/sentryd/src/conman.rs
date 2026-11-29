@@ -18,9 +18,14 @@ pub enum Unmatched {
     /// Not an outgoing connection this daemon handles.
     NotHandled,
     /// An outgoing connection whose process was not found, and the pid of
-    /// its sender if one was (-1: not even its socket was).
+    /// its sender if one was (-1: not even its socket was;
+    /// [`SEVERAL_SENDERS`]).
     NoProcess(Box<Connection>, i64),
 }
+
+/// The pid of a connection that several sockets could have sent (they share
+/// its port): its process is unknown.
+pub const SEVERAL_SENDERS: i64 = -2;
 
 #[derive(Debug, Clone)]
 pub struct Connection {
@@ -106,7 +111,7 @@ impl Connection {
                 crate::debug!("[ebpf] PID found {} (uid {}, {:?})", o.pid, o.uid, o.image);
                 (o.pid as i64, o.uid as i64)
             }
-            None => con.find_socket_owner(),
+            None => con.find_socket_owner(pkt.uid),
         };
 
         if let Some(pkt_uid) = pkt.uid {
@@ -136,36 +141,54 @@ impl Connection {
     }
 
     /// (pid, uid) of the socket of the connection, through its inode
-    /// (sock_diag, /proc/net and /proc/<pid>/fd): -1 for what is not found.
-    fn find_socket_owner(&mut self) -> (i64, i64) {
-        let (uid, mut inodes) =
-            netlink::sock::get_socket_info(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port);
-        let mut uid = uid;
-        if inodes.is_empty() {
-            if let Some(e) =
-                netstat::find_entry(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port)
-            {
-                if e.inode > 0 {
-                    inodes.insert(0, e.inode as u32);
-                }
-                if uid < 0 {
-                    uid = e.user_id;
+    /// (sock_diag, /proc/net and /proc/<pid>/fd): -1 for what is not found,
+    /// and the pid [`SEVERAL_SENDERS`] when several sockets could have sent
+    /// it. `sender_uid` is the user of the sending socket, when the kernel
+    /// gives it.
+    fn find_socket_owner(&mut self, sender_uid: Option<u32>) -> (i64, i64) {
+        use netlink::sock::Sender;
+        let (inode, uid) = match netlink::sock::get_socket_info(
+            &self.protocol,
+            &self.src_ip,
+            self.src_port,
+            &self.dst_ip,
+            self.dst_port,
+            sender_uid,
+        ) {
+            Sender::Found { uid, inode } => (inode, if uid == u32::MAX { -1 } else { uid as i64 }),
+            Sender::Several(n) => {
+                crate::debug!(
+                    "{} sockets could have sent {} {}:{} -> {}:{}: its process is unknown",
+                    n,
+                    self.protocol,
+                    self.src_ip,
+                    self.src_port,
+                    self.dst_ip,
+                    self.dst_port
+                );
+                return (SEVERAL_SENDERS, -1);
+            }
+            Sender::NotFound => {
+                // (the connected socket of that 4-tuple, of the sender's user)
+                match netstat::find_entry(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port)
+                    .filter(|e| sender_uid.is_none_or(|u| e.user_id == i64::from(u)))
+                {
+                    Some(e) if e.inode > 0 => (e.inode as u32, e.user_id),
+                    Some(e) => return (-1, e.user_id),
+                    None => return (-1, -1),
                 }
             }
+        };
+        let key = format!(
+            "{}{}{}{}{}",
+            inode, self.src_ip, self.src_port, self.dst_ip, self.dst_port
+        );
+        let pid = procmon::find::pid_from_inode(inode, &key);
+        if pid != -1 {
+            crate::debug!("PID found {} [{}]", pid, inode);
+            self.inode = inode as i64;
         }
-        for inode in inodes {
-            let key = format!(
-                "{}{}{}{}{}",
-                inode, self.src_ip, self.src_port, self.dst_ip, self.dst_port
-            );
-            let pid = procmon::find::pid_from_inode(inode, &key);
-            if pid != -1 {
-                crate::debug!("PID found {} [{}]", pid, inode);
-                self.inode = inode as i64;
-                return (pid, uid);
-            }
-        }
-        (-1, uid)
+        (pid, uid)
     }
 
     pub fn to(&self) -> String {
@@ -261,7 +284,9 @@ pub fn warn_unknown(con: &Connection, pid: i64, action: &str) {
     let Some(untold) = WARNINGS.lock().tell(&dest, Instant::now()) else {
         return;
     };
-    let why = if pid < 0 {
+    let why = if pid == SEVERAL_SENDERS {
+        "several sockets share its port (SO_REUSEADDR), which one sent it is not known".to_string()
+    } else if pid < 0 {
         "no process had its socket (closed already, or not sent from one)".to_string()
     } else {
         format!("its process {pid} had exited, or run another program, before it could be read")
