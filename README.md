@@ -311,14 +311,18 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's
   certificate must then be valid for `localhost`.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
+- `InterceptUnknown`: when the process of a connection can't be found,
+  `false` (default) applies the default action, which no rule on the
+  process can then override, and logs a warning (at most one a minute per
+  destination, 20 a minute); `true` asks the GUI, which then shows no
+  program.
 - `ProcMonitorMethod`: `proc` (default) or `ebpf`. A change applies at once;
   if the eBPF probes cannot be loaded, the daemon says why (log and GUI
   alert) and uses `proc`. `proc` looks for the socket of a connection when
   its first packet is queued: a program that sends a datagram and exits, or
   runs another program, at once is not found (or, if the other program
   inherited the socket, mistaken for it), and its connection gets the
-  default action without the GUI being asked (`InterceptUnknown` asks
-  instead). `ebpf` records the sender as it sends and, with exec tracking,
+  default action without the GUI being asked (see `InterceptUnknown`). `ebpf` records the sender as it sends and, with exec tracking,
   reads each program as it starts. In a test (40 senders of each kind, on a
   4-core machine), it found all the Python senders that exited or exec'd
   right after sending (`proc`: almost none), and about 80% of the C ones,
@@ -375,6 +379,8 @@ rules, and the script also checks that they're removed when it exits, that a
 packet the firewall drops is dropped whatever its source port, that a DNS
 answer is delivered and the name it gives then matches rules, and that
 rejecting a connection leaves another one with the same ports alone. In
+every mode, a datagram sent from a raw socket, which no process's socket
+sent, must get the default action and a warning in the daemon's log. In
 `nftables` mode it also checks that a chain someone else added to a table the
 daemon created survives the daemon. The script can run without root in a user
 namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.

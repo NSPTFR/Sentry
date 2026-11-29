@@ -1,6 +1,6 @@
 use clap::Parser;
 use sentryd::config::{self, Config};
-use sentryd::conman::Connection;
+use sentryd::conman::{self, Connection, Unmatched};
 use sentryd::loggers::LoggerManager;
 use sentryd::netfilter::{self, Packet, Verdict};
 use sentryd::rule::{self, Loader, Rule};
@@ -123,11 +123,12 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn apply_default_action(&self, pkt: &mut Packet, con: Option<&Connection>) {
+    /// Applies the default action to a packet, and returns it.
+    fn apply_default_action(&self, pkt: &mut Packet, con: Option<&Connection>) -> String {
         let action = self.ui.default_action();
         if action == rule::ALLOW {
             pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
-            return;
+            return action;
         }
         if action == rule::REJECT {
             if let Some(c) = con {
@@ -135,6 +136,7 @@ impl Daemon {
             }
         }
         pkt.set_verdict(Verdict::Drop);
+        action
     }
 
     fn on_packet(&self, mut pkt: Packet) {
@@ -155,9 +157,19 @@ impl Daemon {
             pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
             return;
         }
-        let Some(mut con) = Connection::parse(&pkt, &parsed, self.ui.intercept_unknown()) else {
-            self.apply_default_action(&mut pkt, None);
-            return;
+        let mut con = match Connection::parse(&pkt, &parsed, self.ui.intercept_unknown()) {
+            Ok(con) => con,
+            Err(Unmatched::NoProcess(con, pid)) => {
+                // (no one asked: tell it; a program that exec'd may still
+                // hold the socket, for reject to close)
+                let action = self.apply_default_action(&mut pkt, Some(&con));
+                conman::warn_unknown(&con, pid, &action);
+                return;
+            }
+            Err(Unmatched::NotHandled) => {
+                self.apply_default_action(&mut pkt, None);
+                return;
+            }
         };
         if con.process.pid == self.pid {
             pkt.set_verdict(Verdict::Accept);

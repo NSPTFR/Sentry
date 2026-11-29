@@ -9,13 +9,18 @@
 # A rule denies python -> udp/9998; udp/9997 gets the default action (allow).
 # With "none" the NFQUEUE rule is added by this script; with "iptables" or
 # "nftables" the daemon installs (and on exit removes) its own interception
-# rules, and the script also checks that:
+# rules. The script also checks that:
+#  - a datagram whose sender can't be found (sent from a raw socket) gets
+#    the default action, and the daemon warns about it;
 #  - (ebpf) the processes were found by the eBPF probes, which track execs,
 #    and the rule applies to a sender that exits or execs right after sending;
-#  - what the firewall drops is dropped whatever its source port (the daemon
-#    queues what comes from port 53, to learn names from the DNS answers);
-#  - a DNS answer is delivered, and a rule on the name it gave then applies;
-#  - rejecting a connection leaves another one with the same ports alone;
+#  - (iptables, nftables) what the firewall drops is dropped whatever its
+#    source port (the daemon queues what comes from port 53, to learn names
+#    from the DNS answers);
+#  - (iptables, nftables) a DNS answer is delivered, and a rule on the name
+#    it gave then applies;
+#  - (iptables, nftables) rejecting a connection leaves another one with the
+#    same ports alone;
 #  - (nftables) a chain someone else added to a table the daemon created is
 #    still there after the daemon exits.
 set -euo pipefail
@@ -90,6 +95,8 @@ sleep 1.5
 # (the client runs as nobody with a unit: as_user)
 expect "$(as_user python3 -I - 9997 < "$HERE/udp_test.py")" DELIVERED
 expect "$(as_user python3 -I - 9998 < "$HERE/udp_test.py")" BLOCKED
+# no process sent it: the rule on python can't apply
+expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 0 raw)" DELIVERED
 if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 53)" BLOCKED
@@ -120,6 +127,8 @@ fi
 INSTALLED=$(daemon_rules)
 stop_daemon
 FAILED+=("${DAEMON_PROBLEMS[@]}")
+grep -q 'Connection of an unknown process, udp 127.0.0.1:9998 from port 40999 .*default action: allow' "$WORK/daemon.log" ||
+    FAILED+=("no warning about the connection of an unknown process")
 LEFT=$(daemon_rules)
 echo "daemon rules while running: $INSTALLED, after exit: $LEFT"
 if [[ "$FW" != none ]]; then
