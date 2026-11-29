@@ -49,6 +49,14 @@ pub struct ServerConfig {
     pub log_file: String,
     #[serde(deserialize_with = "null_default")]
     pub loggers: Vec<LoggerConfig>,
+    /// Who may be the GUI on a local socket, besides root and the daemon's
+    /// own user; when empty, the user accounts (see `ui::trust`).
+    #[serde(
+        rename = "AllowedUIDs",
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allowed_uids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -188,9 +196,18 @@ mod tests {
 
     #[test]
     fn tolerates_nulls_and_unknown_fields() {
-        let c = Config::parse(r#"{"Server":{"Loggers":null},"Unknown":1,"LogLevel":null}"#).unwrap();
+        let c = Config::parse(r#"{"Server":{"Loggers":null,"AllowedUIDs":null},"Unknown":1,"LogLevel":null}"#).unwrap();
         assert!(c.server.loggers.is_empty());
+        assert!(c.server.allowed_uids.is_empty());
         assert_eq!(c.log_level, None);
+    }
+
+    #[test]
+    fn allowed_uids() {
+        let c = Config::parse(r#"{"Server":{"AllowedUIDs":[1000,1001]}}"#).unwrap();
+        assert_eq!(c.server.allowed_uids, [1000, 1001]);
+        assert!(Config::parse(r#"{"Server":{"AllowedUIDs":[-1]}}"#).is_err());
+        assert!(Config::parse(r#"{"Server":{"AllowedUIDs":"1000"}}"#).is_err());
     }
 
     #[test]

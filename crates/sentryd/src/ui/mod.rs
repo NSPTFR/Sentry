@@ -6,6 +6,7 @@
 mod alerts;
 mod notifications;
 pub mod transport;
+pub mod trust;
 
 use crate::config::{self, Config};
 use crate::conman::Connection;
@@ -189,6 +190,8 @@ impl Client {
     async fn poller(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
         crate::debug!("UI service poller started for socket {}", self.address.read());
+        // The last refusal of an untrusted GUI, logged once.
+        let mut refused: Option<String> = None;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -199,9 +202,16 @@ impl Client {
                 break;
             }
             if !self.connected() {
-                let auth = self.config.read().server.authentication.clone();
-                match transport::connect(&address, &auth).await {
+                let (auth, trust) = {
+                    let c = self.config.read();
+                    (
+                        c.server.authentication.clone(),
+                        trust::Trust::new(&c.server.allowed_uids),
+                    )
+                };
+                match transport::connect(&address, &auth, &trust).await {
                     Ok(ch) => {
+                        refused = None;
                         *self.grpc.write() =
                             Some(UiClient::new(ch).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
                         if self.ping().await.is_ok() {
@@ -210,7 +220,17 @@ impl Client {
                             *self.grpc.write() = None;
                         }
                     }
-                    Err(e) => crate::debug!("Error while connecting to UI service: {}", e),
+                    Err(e) => match transport::untrusted(&e).map(|u| u.to_string()) {
+                        Some(why) if refused.as_deref() != Some(why.as_str()) => {
+                            crate::warning!("{}", why);
+                            refused = Some(why);
+                        }
+                        Some(_) => {}
+                        None => {
+                            refused = None;
+                            crate::debug!("Error while connecting to UI service: {}", e)
+                        }
+                    },
                 }
             } else if let Err(e) = self.ping().await {
                 crate::debug!("Error while pinging UI service: {}", e);
@@ -460,7 +480,9 @@ impl Client {
             self.stats.set_limits(&new.stats);
         }
 
-        let auth_changed = new.server.authentication != old.server.authentication;
+        // (the GUI is checked again: its certificate, or the user it runs as)
+        let auth_changed = new.server.authentication != old.server.authentication
+            || new.server.allowed_uids != old.server.allowed_uids;
         if new.server.address.is_empty() {
             self.address.write().clear();
         } else if new.server.address != old.server.address || auth_changed {

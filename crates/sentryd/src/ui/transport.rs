@@ -1,8 +1,12 @@
 //! Builds the gRPC channel to the GUI: `unix:///path`, `unix-abstract:name`
-//! (also upstream's `unix:@name`) or `host:port`, optionally over TLS.
+//! (also upstream's `unix:@name`) or `host:port`, optionally over TLS. On a
+//! local socket (unix, abstract, or TCP to this machine), the user that
+//! listens must be trusted (see [`super::trust`]).
 
+use super::trust::Trust;
 use crate::config::ServerAuth;
 use hyper_util::rt::TokioIo;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
 
@@ -55,8 +59,97 @@ fn tls_config(auth: &ServerAuth) -> anyhow::Result<Option<ClientTlsConfig>> {
     Ok(Some(tls))
 }
 
-pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel> {
+/// The GUI's address is served by a user the daemon does not trust.
+#[derive(Debug)]
+pub struct Untrusted {
+    pub address: String,
+    /// None when the owner of a local TCP socket could not be found.
+    pub uid: Option<u32>,
+    pub trusted: String,
+}
+
+impl std::fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.uid {
+            Some(uid) => write!(
+                f,
+                "not connecting to the GUI on {}: uid {uid} listens there, and only {} are trusted. \
+                 If that GUI is yours, add {uid} to \"AllowedUIDs\" in the \"Server\" section of the configuration",
+                self.address, self.trusted
+            ),
+            None => write!(
+                f,
+                "not connecting to the GUI on {}: the user that listens there is unknown",
+                self.address
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Untrusted {}
+
+impl Untrusted {
+    fn error(address: &str, uid: Option<u32>, trust: &Trust) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            Untrusted {
+                address: address.to_string(),
+                uid,
+                trusted: trust.describe(),
+            },
+        )
+    }
+}
+
+/// The refusal behind a failed [`connect`], if that is why it failed.
+pub fn untrusted(e: &anyhow::Error) -> Option<&Untrusted> {
+    e.chain().find_map(|c| {
+        c.downcast_ref::<Untrusted>().or_else(|| {
+            c.downcast_ref::<std::io::Error>()?
+                .get_ref()?
+                .downcast_ref::<Untrusted>()
+        })
+    })
+}
+
+fn check_uid(address: &str, uid: Option<u32>, trust: &Trust) -> std::io::Result<()> {
+    match uid {
+        Some(uid) if trust.trusts(uid) => Ok(()),
+        _ => Err(Untrusted::error(address, uid, trust)),
+    }
+}
+
+/// The user that listens on a unix socket is the one its credentials give.
+fn check_unix(stream: &tokio::net::UnixStream, address: &str, trust: &Trust) -> std::io::Result<()> {
+    check_uid(address, Some(stream.peer_cred()?.uid()), trust)
+}
+
+/// How long the server's end of a local TCP connection may take to show up
+/// (the kernel makes it when our ACK arrives, maybe after connect returns).
+const SERVER_SOCKET_WAIT: Duration = Duration::from_millis(200);
+
+/// A TCP connection to this machine: the user that listens is the owner of
+/// the server's end (from sock_diag, else /proc/net/tcp).
+async fn check_tcp(local: SocketAddr, peer: SocketAddr, address: &str, trust: &Trust) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    let uid = loop {
+        let (ip, port) = (peer.ip(), peer.port());
+        let owner = crate::netlink::sock::tcp_owner(&ip, port, &local.ip(), local.port()).or_else(|| {
+            crate::netstat::find_entry("tcp", &ip, port, &local.ip(), local.port())
+                .and_then(|e| u32::try_from(e.user_id).ok())
+        });
+        if owner.is_some() || started.elapsed() > SERVER_SOCKET_WAIT {
+            break owner;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    check_uid(address, uid, trust)
+}
+
+pub async fn connect(address: &str, auth: &ServerAuth, trust: &Trust) -> anyhow::Result<Channel> {
     let tls = tls_config(auth)?;
+    let trust = trust.clone();
+    let checked_as = address.to_string();
     match parse_address(address) {
         Address::Tcp(hostport) => {
             let scheme = if tls.is_some() { "https" } else { "http" };
@@ -68,7 +161,25 @@ pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel
             if let Some(tls) = tls {
                 ep = ep.tls_config(tls)?;
             }
-            Ok(ep.connect().await?)
+            let ch = ep
+                .connect_with_connector(tower::service_fn(move |_: Uri| {
+                    let (hostport, address, trust) = (hostport.clone(), checked_as.clone(), trust.clone());
+                    async move {
+                        let stream = tokio::net::TcpStream::connect(hostport.as_str()).await?;
+                        stream.set_nodelay(true)?;
+                        let (local, peer) = (stream.local_addr()?, stream.peer_addr()?);
+                        // This machine: a loopback address, or one of its own
+                        // (then the source too). A GUI on another machine is
+                        // authenticated by TLS, if at all.
+                        let (to, from) = (peer.ip().to_canonical(), local.ip().to_canonical());
+                        if to.is_loopback() || to == from {
+                            check_tcp(local, peer, &address, &trust).await?;
+                        }
+                        Ok::<_, std::io::Error>(TokioIo::new(stream))
+                    }
+                }))
+                .await?;
+            Ok(ch)
         }
         addr => {
             // TLS applies to local sockets too (as OpenSnitch): the server
@@ -89,6 +200,7 @@ pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel
                         Address::Abstract(p) => Address::Abstract(p.clone()),
                         Address::Tcp(p) => Address::Tcp(p.clone()),
                     };
+                    let (address, trust) = (checked_as.clone(), trust.clone());
                     async move {
                         let stream = match addr {
                             Address::Unix(p) => tokio::net::UnixStream::connect(p).await?,
@@ -101,6 +213,7 @@ pub async fn connect(address: &str, auth: &ServerAuth) -> anyhow::Result<Channel
                             }
                             Address::Tcp(_) => unreachable!(),
                         };
+                        check_unix(&stream, &address, &trust)?;
                         Ok::<_, std::io::Error>(TokioIo::new(stream))
                     }
                 }))
@@ -127,5 +240,99 @@ mod tests {
         assert_eq!(parse_address("unix-abstract:osui"), Address::Abstract("osui".into()));
         assert_eq!(parse_address("unix:@osui"), Address::Abstract("osui".into()));
         assert_eq!(parse_address("127.0.0.1:50051"), Address::Tcp("127.0.0.1:50051".into()));
+    }
+
+    fn me() -> u32 {
+        // SAFETY: getuid() cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    /// Trusts this user, or only root (and a daemon of another uid).
+    fn trust(me_too: bool) -> Trust {
+        let users = if me_too { me()..=me() } else { 0..=0 };
+        Trust::with(&[], me().wrapping_add(1), users)
+    }
+
+    #[tokio::test]
+    async fn unix_peer_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.sock");
+        let _gui = tokio::net::UnixListener::bind(&path).unwrap();
+        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        assert!(check_unix(&stream, "unix", &trust(true)).is_ok());
+        if me() == 0 {
+            return; // root is always trusted
+        }
+        let e = check_unix(&stream, "unix", &trust(false)).unwrap_err();
+        let refused = e.get_ref().and_then(|e| e.downcast_ref::<Untrusted>()).unwrap();
+        assert_eq!(refused.uid, Some(me()));
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("add {} to \"AllowedUIDs\"", me())),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_tcp_owner() {
+        let gui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(gui.local_addr().unwrap()).await.unwrap();
+        let (local, peer) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
+        assert!(check_tcp(local, peer, "tcp", &trust(true)).await.is_ok());
+        if me() == 0 {
+            return;
+        }
+        let e = check_tcp(local, peer, "tcp", &trust(false)).await.unwrap_err();
+        let refused = e.get_ref().and_then(|e| e.downcast_ref::<Untrusted>()).unwrap();
+        assert_eq!(refused.uid, Some(me()), "the owner of the GUI's end");
+        // no such connection: no owner, refused
+        let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let e = check_tcp(local, nowhere, "tcp", &trust(true)).await.unwrap_err();
+        assert!(e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Untrusted>())
+            .unwrap()
+            .uid
+            .is_none());
+    }
+
+    /// The refusal is told apart from other failures through tonic's errors.
+    #[tokio::test]
+    async fn refusal_through_connect() {
+        if me() == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.sock");
+        let _gui = tokio::net::UnixListener::bind(&path).unwrap();
+        let address = format!("unix://{}", path.display());
+        let e = connect(&address, &ServerAuth::default(), &trust(false))
+            .await
+            .unwrap_err();
+        let refused = untrusted(&e).unwrap_or_else(|| panic!("not a refusal: {e:?}"));
+        assert_eq!((refused.address.as_str(), refused.uid), (address.as_str(), Some(me())));
+        let gui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = gui.local_addr().unwrap().to_string();
+        let e = connect(&address, &ServerAuth::default(), &trust(false))
+            .await
+            .unwrap_err();
+        assert_eq!(untrusted(&e).map(|r| r.uid), Some(Some(me())), "{e:?}");
+        // an address of this machine that is not a loopback one, if it has
+        // one (the source a route gives; nothing is sent)
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let own = probe.connect("192.0.2.1:9").and_then(|_| probe.local_addr());
+        if let Some(ip) = own.ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified()) {
+            let gui = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+            let address = gui.local_addr().unwrap().to_string();
+            let e = connect(&address, &ServerAuth::default(), &trust(false))
+                .await
+                .unwrap_err();
+            assert_eq!(untrusted(&e).map(|r| r.uid), Some(Some(me())), "{address}: {e:?}");
+        }
+        let gone = connect("unix:///nonexistent/gui.sock", &ServerAuth::default(), &trust(true))
+            .await
+            .unwrap_err();
+        assert!(untrusted(&gone).is_none());
     }
 }
