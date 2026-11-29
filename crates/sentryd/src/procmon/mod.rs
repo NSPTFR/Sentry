@@ -70,6 +70,15 @@ pub struct IoStats {
     pub write_bytes: u64,
 }
 
+/// The arguments in a /proc/<pid>/cmdline.
+fn args_of(cmdline: &[u8]) -> Vec<String> {
+    cmdline
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct Process {
     pub pid: i64,
@@ -133,6 +142,27 @@ fn proc_path(pid: i64, what: &str) -> String {
     format!("/proc/{pid}/{what}")
 }
 
+impl Clone for Process {
+    fn clone(&self) -> Process {
+        Process {
+            pid: self.pid,
+            ppid: self.ppid,
+            uid: self.uid,
+            comm: self.comm.clone(),
+            path: self.path.clone(),
+            real_path: self.real_path.clone(),
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            tree: self.tree.clone(),
+            start_time: self.start_time,
+            image: self.image.clone(),
+            checksums: RwLock::new(self.checksums.read().clone()),
+        }
+    }
+}
+
 impl Process {
     pub fn empty(pid: i64, comm: &str) -> Process {
         Process {
@@ -140,6 +170,46 @@ impl Process {
             comm: comm.to_string(),
             ..Default::default()
         }
+    }
+
+    /// A process forked from this one, gone before it could be read: it ran
+    /// the same program (its parent is taken to be this one).
+    pub fn fork_of(&self, pid: i64) -> Process {
+        let mut tree = vec![(self.path.clone(), pid as u32)];
+        tree.extend(self.tree.iter().cloned());
+        Process {
+            pid,
+            ppid: self.pid,
+            tree,
+            start_time: 0,
+            ..self.clone()
+        }
+    }
+
+    /// What tells the program `pid` runs, read quickly (at its exec, to be
+    /// done before a short-lived process is gone): its path and arguments,
+    /// with its parent, start time, cwd and comm; not its environment, user
+    /// and tree (see [`Process::read_details`]).
+    pub fn read_image(pid: i64) -> Result<Process, String> {
+        let stat = Stat::read(pid).ok_or("the process is gone")?;
+        let exe = std::fs::read_link(proc_path(pid, "exe")).map_err(|e| format!("no program to read: {e}"))?;
+        let cmdline = std::fs::read(proc_path(pid, "cmdline")).unwrap_or_default();
+        let mut p = Process::empty(pid, "");
+        p.ppid = stat.ppid;
+        p.start_time = stat.start_time;
+        p.args = args_of(&cmdline);
+        p.set_path(&exe.to_string_lossy());
+        if let Some(first) = p.args.first_mut().filter(|a| *a == PROC_SELF_EXE) {
+            first.clone_from(&p.path);
+        }
+        p.image = Image {
+            layout: stat.layout,
+            exe: Some(exe),
+            cmdline,
+        };
+        p.read_comm();
+        p.read_cwd();
+        Ok(p)
     }
 
     /// Reads every detail about `pid` from /proc.
@@ -211,11 +281,7 @@ impl Process {
             return;
         }
         if let Ok(data) = std::fs::read(proc_path(self.pid, "cmdline")) {
-            self.args = data
-                .split(|b| *b == 0)
-                .map(|a| String::from_utf8_lossy(a).trim().to_string())
-                .filter(|a| !a.is_empty())
-                .collect();
+            self.args = args_of(&data);
         }
     }
 
@@ -482,11 +548,17 @@ fn hash_file(path: &str, algo: &str) -> Option<String> {
     }
 }
 
+/// A process that is not known: None, or an empty process when unknown
+/// ones are intercepted.
+fn unknown(intercept_unknown: bool) -> Option<Arc<Process>> {
+    intercept_unknown.then(|| Arc::new(Process::empty(0, "")))
+}
+
 /// Returns the process owning `pid`, from the cache when possible. A
 /// process that is not known (no pid, or one gone before its details could
-/// be read) is None, or an empty process when unknown ones are intercepted.
+/// be read) is [`unknown`].
 pub fn find_process(pid: i64, intercept_unknown: bool) -> Option<Arc<Process>> {
-    let unknown = || intercept_unknown.then(|| Arc::new(Process::empty(0, "")));
+    let unknown = || unknown(intercept_unknown);
     if pid < 0 {
         return unknown();
     }
@@ -502,6 +574,30 @@ pub fn find_process(pid: i64, intercept_unknown: bool) -> Option<Arc<Process>> {
         Err(e) => {
             crate::debug!("[{}] find_process() error: {}", pid, e);
             unknown()
+        }
+    }
+}
+
+/// Returns the process the eBPF probes saw sending as `owner`: as it was
+/// then, when execs are tracked; else as /proc shows it, unless it has
+/// exec'd since (/proc would show another program).
+pub fn find_owner(owner: &ebpf::Owner, intercept_unknown: bool) -> Option<Arc<Process>> {
+    match ebpf::sender(owner) {
+        ebpf::Sender::Known(p) => {
+            cache::maybe_checksum(&p);
+            Some(p)
+        }
+        ebpf::Sender::Untracked => {
+            let p = find_process(i64::from(owner.pid), intercept_unknown);
+            if ebpf::exec_since(owner.pid) {
+                crate::debug!("[{}] find_owner(): it has exec'd since it sent", owner.pid);
+                return unknown(intercept_unknown);
+            }
+            p
+        }
+        ebpf::Sender::Unknown => {
+            crate::debug!("[{}] find_owner(): the program that sent is gone", owner.pid);
+            unknown(intercept_unknown)
         }
     }
 }
@@ -664,6 +760,48 @@ mod tests {
         let _ = child.wait();
         assert!(Arc::ptr_eq(&before, &zombie));
         assert!(cache::get(pid).is_none(), "gone once reaped");
+    }
+
+    /// The quick read: what tells the program, the same as the full read's.
+    #[test]
+    fn read_image() {
+        let mut child = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let pid = child.id() as i64;
+        wait_for("sleep", || {
+            std::fs::read(proc_path(pid, "cmdline")).is_ok_and(|c| c.starts_with(b"sleep"))
+        });
+        let quick = Process::read_image(pid).unwrap();
+        let full = Process::from_pid(pid).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(quick.path, full.path);
+        assert_eq!(quick.args, ["sleep", "300"]);
+        assert_eq!((quick.ppid, quick.start_time), (full.ppid, full.start_time));
+        assert_eq!(
+            (&quick.comm, &quick.cwd, &quick.root),
+            (&full.comm, &full.cwd, &full.root)
+        );
+        assert_eq!(quick.image, full.image);
+        assert!(quick.env.is_empty() && quick.tree.is_empty());
+        assert!(Process::read_image(pid).is_err(), "gone");
+    }
+
+    #[test]
+    fn fork_of() {
+        let mut parent = Process::empty(100, "a");
+        parent.path = "/bin/a".into();
+        parent.args = vec!["a".into(), "-x".into()];
+        parent.tree = vec![(parent.path.clone(), 100), ("/sbin/init".into(), 1)];
+        parent.checksums.write().insert(HASH_MD5.into(), "x".into());
+        let child = parent.fork_of(101);
+        assert_eq!((child.pid, child.ppid, child.path.as_str()), (101, 100, "/bin/a"));
+        assert_eq!(
+            (child.comm.as_str(), child.args.as_slice()),
+            ("a", parent.args.as_slice())
+        );
+        let pids: Vec<u32> = child.tree.iter().map(|(_, p)| *p).collect();
+        assert_eq!(pids, [101, 100, 1]);
+        assert_eq!(child.checksum(HASH_MD5).as_deref(), Some("x"));
     }
 
     #[test]

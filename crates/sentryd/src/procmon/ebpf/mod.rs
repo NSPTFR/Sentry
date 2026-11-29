@@ -4,6 +4,10 @@
 //! Unlike the `/proc` scan, it costs one map lookup and also finds the
 //! processes that are gone by then, or whose socket is.
 //!
+//! Other programs track execs (Linux 5.8), so that the process found is the
+//! program that sent, also when it has exited or exec'd since (see
+//! [`execs`]).
+//!
 //! The probes are assembled here and fitted to the running kernel with its
 //! BTF, so the daemon needs no BPF compiler nor object files. A connection
 //! the probes did not see (opened before the daemon started, of another
@@ -11,14 +15,19 @@
 
 mod asm;
 pub mod btf;
+mod execs;
 mod progs;
 mod sys;
 
+pub use execs::{Image, Sender};
 use parking_lot::RwLock;
-use progs::{AF_INET, AF_INET6, KEY_SIZE, K_DADDR, K_DPORT, K_FAMILY, K_NETNS, K_PROTO, K_SADDR, K_SPORT, VALUE_SIZE};
+use progs::{
+    AF_INET, AF_INET6, KEY_SIZE, K_DADDR, K_DPORT, K_FAMILY, K_NETNS, K_PROTO, K_SADDR, K_SPORT, VALUE_SIZE, V_IMAGE,
+};
 use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 
 /// Connections recorded at once; the least recently used go first.
 const MAX_ENTRIES: u32 = 16384;
@@ -29,6 +38,8 @@ const LOCKDOWN: &str = "/sys/kernel/security/lockdown";
 pub struct Owner {
     pub pid: u32,
     pub uid: u32,
+    /// The program it ran (zeroes when execs are not tracked).
+    pub image: Image,
 }
 
 pub struct Monitor {
@@ -38,6 +49,8 @@ pub struct Monitor {
     /// Inode of this daemon's network namespace, as the probes record it
     /// (0 if the kernel has no namespaces).
     netns: u32,
+    /// Or why execs are not tracked.
+    execs: Result<execs::Tracking, String>,
 }
 
 /// `LINUX_VERSION_CODE` of the running kernel, and whether it has
@@ -88,7 +101,17 @@ impl Monitor {
         } else {
             progs::PROBE_READ
         };
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&map);
+        let execs = execs::Tracking::start(&layout, read, kern_version);
+        if let Err(e) = &execs {
+            crate::warning!(
+                "[ebpf] execs are not tracked ({}): a process that exits or execs right after sending may not be found",
+                e
+            );
+        }
+        let maps = progs::Maps {
+            conns: std::os::fd::AsRawFd::as_raw_fd(&map),
+            images: execs.as_ref().ok().map(execs::Tracking::images_fd),
+        };
         let mut probes = Vec::new();
         let list: [(&str, &str, progs::Program); 3] = [
             ("sentry_tcp", "tcp_connect", progs::tcp_connect),
@@ -100,8 +123,9 @@ impl Monitor {
                 crate::debug!("[ebpf] the kernel has no IPv6: {} not probed", func);
                 continue;
             }
-            let attached = program(&layout, fd, read, args).and_then(|insns| {
-                let prog = sys::load_kprobe(name, &insns, kern_version).map_err(|e| format!("not loaded: {e}"))?;
+            let attached = program(&layout, maps, read, args).and_then(|insns| {
+                let prog = sys::load_program(name, sys::ProgType::Kprobe, &insns, kern_version)
+                    .map_err(|e| format!("not loaded: {e}"))?;
                 let event = sys::attach_kprobe(&prog, func).map_err(|e| format!("not attached: {e}"))?;
                 Ok((prog, event))
             });
@@ -118,12 +142,37 @@ impl Monitor {
                 Err(e) => return Err(format!("probe of {func}: {e}")),
             }
         }
-        crate::debug!("[ebpf] {} probes attached", probes.len());
+        crate::debug!(
+            "[ebpf] {} probes attached, execs {}tracked",
+            probes.len(),
+            if execs.is_ok() { "" } else { "not " }
+        );
         Ok(Monitor {
             map,
             _probes: probes,
             netns,
+            execs,
         })
+    }
+
+    /// Whether the programs that track execs are loaded, or why not.
+    pub fn tracks_execs(&self) -> Result<(), &str> {
+        self.execs.as_ref().map(|_| ()).map_err(String::as_str)
+    }
+
+    fn tracker(&self) -> Option<Arc<execs::Tracker>> {
+        self.execs.as_ref().ok().map(execs::Tracking::tracker)
+    }
+
+    /// The process that sent as `owner` (from [`Monitor::lookup`]), as it was
+    /// then.
+    pub fn sender(&self, owner: &Owner) -> Sender {
+        self.tracker().map_or(Sender::Untracked, |t| t.sender(owner))
+    }
+
+    /// Whether `pid` has begun an exec since the probes were loaded.
+    pub fn exec_since(&self, pid: u32) -> bool {
+        self.tracker().is_some_and(|t| t.exec_since(pid))
     }
 
     /// The task that sent the first packet of a connection, as the probes
@@ -158,6 +207,7 @@ impl Monitor {
                     return Some(Owner {
                         pid: u32::from_ne_bytes(value[0..4].try_into().ok()?),
                         uid: u32::from_ne_bytes(value[4..8].try_into().ok()?),
+                        image: Image::parse(&value[V_IMAGE..])?,
                     })
                 }
                 Ok(false) => {}
@@ -206,6 +256,19 @@ pub fn lookup(protocol: &str, src: &IpAddr, sport: u16, dst: &IpAddr, dport: u16
     MONITOR.read().as_ref()?.lookup(proto, src, sport, dst, dport)
 }
 
+/// The process that sent as `owner` (from [`lookup`]), as it was then.
+pub fn sender(owner: &Owner) -> Sender {
+    // (not under the lock: it may read /proc)
+    let tracker = MONITOR.read().as_ref().and_then(Monitor::tracker);
+    tracker.map_or(Sender::Untracked, |t| t.sender(owner))
+}
+
+/// Whether `pid` has begun an exec since the probes were loaded.
+pub fn exec_since(pid: u32) -> bool {
+    let tracker = MONITOR.read().as_ref().and_then(Monitor::tracker);
+    tracker.is_some_and(|t| t.exec_since(pid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,10 +280,21 @@ mod tests {
             return;
         };
         let layout = progs::Layout::from_btf(&b).unwrap();
+        assert!(layout.task.is_some(), "task_struct.pid and tgid");
         let args = progs::ARGS.unwrap_or([0, 8]);
-        for program in [progs::tcp_connect, progs::udp_sendmsg, progs::udpv6_sendmsg] as [progs::Program; 3] {
-            let insns = program(&layout, 3, progs::PROBE_READ_KERNEL, args).unwrap();
-            assert!(insns.len() < 200, "{}", insns.len());
+        for images in [None, Some(4)] {
+            let maps = progs::Maps { conns: 3, images };
+            for program in [progs::tcp_connect, progs::udp_sendmsg, progs::udpv6_sendmsg] as [progs::Program; 3] {
+                let insns = program(&layout, maps, progs::PROBE_READ_KERNEL, args).unwrap();
+                assert!(insns.len() < 200, "{}", insns.len());
+            }
+        }
+        for insns in [
+            progs::exec_begins(4),
+            progs::exec_done(4, 5),
+            progs::forked(&layout, 4, progs::PROBE_READ_KERNEL),
+        ] {
+            assert!(insns.unwrap().len() < 100);
         }
     }
 

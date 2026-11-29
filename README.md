@@ -16,7 +16,7 @@ keep working.
 | Area | Status |
 | --- | --- |
 | NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
-| Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
+| Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. With Linux 5.8, other probes track execs and forks, and the daemon reads each program as it starts: a connection is given to the program that sent it even when its process exits or runs another program right after (see `ProcMonitorMethod` in [Configuration](#configuration)). The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Tracks DNS answers (A/AAAA/CNAME, including CNAME chains) to match connections by hostname. The answers are queued from a chain of their own, after the firewall's input chains: what the firewall drops is dropped whatever its source port. |
@@ -32,8 +32,8 @@ keep working.
   falls back to `proc`. It does the same for `ebpf` when the probes cannot be
   loaded (see the requirements in [Installing](#installing)).
 - **eBPF process monitor, upstream's modules**: Sentry's probes are its own
-  (`Ebpf.ModulesPath` is ignored). They don't watch process executions and
-  exits, nor the ICMP, SCTP and raw sockets, whose processes are looked up in
+  (`Ebpf.ModulesPath` is ignored). They track execs and forks, not exits,
+  and don't see ICMP, SCTP and raw sockets, whose processes are looked up in
   `/proc`.
 - **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
   intercepted DNS responses only, as in upstream's default path.
@@ -131,7 +131,7 @@ crates/sentryd              the daemon (library + `sentryd` binary)
   src/netstat.rs            /proc/net parser (fallback of the socket lookups)
   src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
   src/procmon               /proc inspection, inode -> pid lookup, process cache
-    ebpf/                   eBPF monitor: BPF assembler, kernel BTF reader, probes, bpf(2) calls
+    ebpf/                   eBPF monitor: BPF assembler, kernel BTF reader, probes, exec tracking, bpf(2) calls
   src/conman.rs             connection = packet + process
   src/rule                  operators, lists, aliases, loader (live reload)
   src/firewall              nftables / iptables management, system-fw.json
@@ -208,6 +208,8 @@ The `ebpf` process monitor also needs Linux 5.4 or newer with kernel BTF
 (`CONFIG_KPROBES`, `CONFIG_BPF_EVENTS`), an x86_64 or 64-bit Arm (little
 endian) machine, a kernel not locked down in `confidentiality` mode, and a
 daemon running as root (`CAP_BPF` and `CAP_PERFMON`, or `CAP_SYS_ADMIN`).
+Its tracking of execs needs Linux 5.8 (BPF ring buffers); without it, the
+monitor works without tracking, and the daemon logs why.
 Distribution kernels have had BTF since about 2020. The service gives the
 daemon `CAP_BPF` and `CAP_PERFMON`, which Linux has had since 5.8. Before
 5.8, the probes need `CAP_SYS_ADMIN`, which the service doesn't give (see
@@ -311,7 +313,18 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
 - `ProcMonitorMethod`: `proc` (default) or `ebpf`. A change applies at once;
   if the eBPF probes cannot be loaded, the daemon says why (log and GUI
-  alert) and uses `proc`.
+  alert) and uses `proc`. `proc` looks for the socket of a connection when
+  its first packet is queued: a program that sends a datagram and exits, or
+  runs another program, at once is not found (or, if the other program
+  inherited the socket, mistaken for it), and its connection gets the
+  default action without the GUI being asked (`InterceptUnknown` asks
+  instead). `ebpf` records the sender as it sends and, with exec tracking,
+  reads each program as it starts. In a test (40 senders of each kind, on a
+  4-core machine), it found all the Python senders that exited or exec'd
+  right after sending (`proc`: almost none), and about 80% of the C ones,
+  which live a few hundred microseconds; the others were unknown, never
+  another program. Tracking costs the daemon about 100 µs of CPU per exec
+  on the machine (some 10% of a core at 1000 execs per second).
 - `Firewall`: `nftables` (default) or `iptables`. Sentry also accepts `none`,
   which leaves the system firewall alone. In that case you must queue traffic
   to `FwOptions.QueueNum` yourself.
@@ -366,7 +379,9 @@ rejecting a connection leaves another one with the same ports alone. In
 daemon created survives the daemon. The script can run without root in a user
 namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
 With `ebpf` as last argument, the daemon uses the eBPF process monitor and
-the script checks that the probes found the processes. That needs real root:
+the script checks that the probes found the processes, that execs are
+tracked, and that the rule applies to a sender that exits or runs another
+program right after sending. That needs real root:
 the probes are the kernel's, not the namespace's.
 
 With `SENTRYD_UNIT=<unit file>`, both e2e scripts run the daemon as a
@@ -390,7 +405,9 @@ nftables rules are installed, and it stops cleanly.
 
 `crates/sentryd/tests/ebpf.rs` loads the probes and checks what they record
 for TCP and UDP, IPv4, IPv6 and IPv4-mapped connections, `sendto` and
-connected sockets, a thread and another process. It needs root, so a plain
+connected sockets, a thread and another process; and which program a
+process ran when it sent, after it exits, execs or forks, or when it was
+started before the probes. It needs root, so a plain
 `cargo test` skips it. Without root, the unit tests check the BTF reader
 against the running kernel's type information, the assembler's encodings,
 and that the probes can be built for the running kernel.
