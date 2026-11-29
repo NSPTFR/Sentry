@@ -12,13 +12,20 @@
 # rules. The script also checks that:
 #  - a datagram whose sender can't be found (sent from a raw socket) gets
 #    the default action, and the daemon warns about it;
+#  - a datagram from port 53 that looks like a DNS answer is a connection
+#    like any other on its way out;
 #  - (ebpf) the processes were found by the eBPF probes, which track execs,
 #    and the rule applies to a sender that exits or execs right after sending;
 #  - (iptables, nftables) what the firewall drops is dropped whatever its
 #    source port (the daemon queues what comes from port 53, to learn names
 #    from the DNS answers);
-#  - (iptables, nftables) a DNS answer is delivered, and a rule on the name
-#    it gave then applies;
+#  - (iptables, nftables) a DNS answer of the system's resolver (the first
+#    IPv4 nameserver of /etc/resolv.conf, played by dns_test.py) is delivered,
+#    and a rule on the name it gave then applies; not one that was not asked
+#    for, nor one from another server, nor one the input firewall drops; a
+#    query is named after its question only toward the resolver; a query
+#    redirected to the resolver after the daemon (DNAT) is judged on the
+#    address it was sent to, and its answer still names the address;
 #  - (iptables, nftables) rejecting a connection leaves another one with the
 #    same ports alone;
 #  - (nftables) a chain someone else added to a table the daemon created is
@@ -53,6 +60,16 @@ cat > "$WORK/rules/003-reject-127.0.0.3.json" <<'JSON'
 {"name":"003-reject-127.0.0.3","enabled":true,"action":"reject","duration":"always",
  "operator":{"type":"simple","operand":"dest.ip","data":"127.0.0.3","sensitive":false}}
 JSON
+cat > "$WORK/rules/004-deny-named-test.json" <<'JSON'
+{"name":"004-deny-named-test","enabled":true,"action":"deny","duration":"always",
+ "operator":{"type":"simple","operand":"dest.host","data":"named.test","sensitive":false}}
+JSON
+cat > "$WORK/rules/005-deny-10.99.0.21-53.json" <<'JSON'
+{"name":"005-deny-10.99.0.21-53","enabled":true,"action":"deny","duration":"always",
+ "operator":{"type":"list","operand":"list","data":"","sensitive":false,"list":[
+   {"type":"simple","operand":"dest.ip","data":"10.99.0.21","sensitive":false},
+   {"type":"simple","operand":"dest.port","data":"53","sensitive":false}]}}
+JSON
 echo '{}' > "$WORK/aliases.json"
 if [[ "$FW" == nftables ]]; then
     # The user's firewall: udp/9996 is closed (in the chain of the daemon's
@@ -69,9 +86,18 @@ else
     echo '{"Enabled":true,"Version":1,"SystemRules":[]}' > "$WORK/system-fw.json"
 fi
 
-# lo, with two addresses a name can resolve to (those of 127.0.0.0/8 are not
-# recorded by the daemon)
-python3 "$HERE/lo_up.py" 10.99.0.8 10.99.0.9
+# The system's resolver as the daemon reads it, which dns_test.py plays: on
+# lo, where it is free in this namespace.
+RESOLVER=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ { print $2; exit }' /etc/resolv.conf)
+LO_ADDRESSES=()
+if [[ -z "$RESOLVER" ]]; then
+    echo "no IPv4 nameserver in /etc/resolv.conf: the DNS checks are skipped"
+elif [[ "$RESOLVER" != 127.* ]]; then
+    LO_ADDRESSES+=("$RESOLVER")
+fi
+# lo, with addresses names can resolve to (those of 127.0.0.0/8 are not
+# recorded by the daemon), and two that are redirected to the resolver
+python3 "$HERE/lo_up.py" "${LO_ADDRESSES[@]}" 10.99.0.{8..16} 10.99.0.20 10.99.0.21
 case "$FW" in
     none) iptables -A OUTPUT -p udp --dport 9990:9999 -j NFQUEUE --queue-num 0 ;;
     iptables) iptables -A INPUT -p udp --dport 9996 -j DROP ;;
@@ -90,19 +116,55 @@ expect() {
     [[ "$1" == *"$2"* ]] || FAILED+=("expected $2, got: $1")
 }
 
+# learned <dns_test.py arguments>: the answer, then whether a connection to
+# its address, port 9997, is blocked (rule 002 denies blocked.test there):
+# whether the daemon learned the name
+learned() {
+    echo "$(python3 "$HERE/dns_test.py" "$@"); then $(python3 "$HERE/udp_test.py" 9997 "$2")"
+}
+dns_checks() {
+    # the input firewall drops the answers to port 5300 (before the daemon's
+    # chain, as firewalld's would); 10.99.0.20 and .21 are redirected to the
+    # resolver after the daemon's verdict
+    if [[ "$FW" == nftables ]]; then
+        nft add table inet e2e
+        nft add chain inet e2e input '{ type filter hook input priority 10; policy accept; }'
+        nft add rule inet e2e input udp sport 53 udp dport 5300 drop
+        nft add table ip e2e_nat
+        nft add chain ip e2e_nat output '{ type nat hook output priority dstnat; policy accept; }'
+        nft add rule ip e2e_nat output ip daddr '{ 10.99.0.20, 10.99.0.21 }' udp dport 53 dnat to "$RESOLVER"
+    else
+        iptables -I INPUT -p udp --sport 53 --dport 5300 -j DROP
+        iptables -t nat -A OUTPUT -p udp -d 10.99.0.20,10.99.0.21 --dport 53 -j DNAT --to-destination "$RESOLVER"
+    fi
+    expect "$(learned blocked.test 10.99.0.9)" "DELIVERED; then 10.99.0.9 port 9997: BLOCKED"
+    expect "$(learned blocked.test 10.99.0.10 --unsolicited)" "then 10.99.0.10 port 9997: DELIVERED"
+    expect "$(learned blocked.test 10.99.0.11 --server 10.99.0.8)" "DELIVERED; then 10.99.0.11 port 9997: DELIVERED"
+    expect "$(learned blocked.test 10.99.0.12 --client-port 5300)" "BLOCKED; then 10.99.0.12 port 9997: DELIVERED"
+    expect "$(learned blocked.test 10.99.0.15 --ask 10.99.0.20)" "DELIVERED; then 10.99.0.15 port 9997: BLOCKED"
+    # rule 004 denies named.test: a query is named after its question only
+    # toward the resolver; rule 005 denies 10.99.0.21 port 53, redirected
+    expect "$(python3 "$HERE/dns_test.py" named.test 10.99.0.13 --server 10.99.0.8)" DELIVERED
+    expect "$(python3 "$HERE/dns_test.py" named.test 10.99.0.14)" BLOCKED
+    expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
+}
+
 start_daemon "$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug
 sleep 1.5
 # (the client runs as nobody with a unit: as_user)
 expect "$(as_user python3 -I - 9997 < "$HERE/udp_test.py")" DELIVERED
 expect "$(as_user python3 -I - 9998 < "$HERE/udp_test.py")" BLOCKED
+# (it would be accepted unseen, were it taken for an answer to learn from)
+expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 53 dnsanswer)" BLOCKED
 # no process sent it: the rule on python can't apply
 expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 0 raw)" DELIVERED
 if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 53)" BLOCKED
-    expect "$(python3 "$HERE/dns_test.py" blocked.test 10.99.0.9)" DELIVERED
-    expect "$(python3 "$HERE/udp_test.py" 9997 10.99.0.9)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9997 10.99.0.8)" DELIVERED
+    if [[ -n "$RESOLVER" ]]; then
+        dns_checks
+    fi
     expect "$(python3 "$HERE/tcp_reject_test.py")" "reject: OK"
 fi
 if [[ "$FW" == nftables ]]; then
@@ -129,6 +191,12 @@ stop_daemon
 FAILED+=("${DAEMON_PROBLEMS[@]}")
 grep -q 'Connection of an unknown process, udp 127.0.0.1:9998 from port 40999 .*default action: allow' "$WORK/daemon.log" ||
     FAILED+=("no warning about the connection of an unknown process")
+if [[ "$FW" != none && -n "$RESOLVER" ]]; then
+    # the answer to the query redirected to the resolver shows the address
+    # asked as its source: the daemon knew from conntrack who sent it
+    grep -q "DNS answer showing 10.99.0.20 as its source, sent by $RESOLVER (NAT)" "$WORK/daemon.log" ||
+        FAILED+=("the daemon did not know who really sent the answer to the redirected query")
+fi
 LEFT=$(daemon_rules)
 echo "daemon rules while running: $INSTALLED, after exit: $LEFT"
 if [[ "$FW" != none ]]; then

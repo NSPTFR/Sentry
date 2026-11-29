@@ -63,8 +63,14 @@ impl Connection {
         }
         let protocol = parsed.proto_name().ok_or(Unmatched::NotHandled)?;
         let mut dst_host = dns::host_or(&parsed.dst, "");
-        if parsed.dst_port == 53 && (protocol.starts_with("udp") || protocol.starts_with("tcp")) {
-            if let Some(q) = dns::questions(&pkt.data, parsed).pop() {
+        // A query to the system's resolver is named after what it asks. To
+        // another address, it is a connection to that address: a question
+        // can be put in a datagram to anywhere.
+        if parsed.dst_port == 53
+            && (protocol.starts_with("udp") || protocol.starts_with("tcp"))
+            && dns::is_resolver(&parsed.dst)
+        {
+            if let Some(q) = dns::query_name(&pkt.data, parsed) {
                 dst_host = q;
             }
         }

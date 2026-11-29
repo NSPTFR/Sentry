@@ -7,6 +7,7 @@
 use crate::netlink::{align4, Netlink, NLMSG_HDRLEN, NLM_F_ACK, NLM_F_REQUEST};
 use crossbeam_channel::{Receiver, Sender};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ const NFQA_CFG_FLAGS: u16 = 5;
 const NFQNL_CFG_CMD_BIND: u8 = 1;
 const NFQNL_CFG_CMD_UNBIND: u8 = 2;
 const NFQNL_COPY_PACKET: u8 = 2;
+const NFQA_CFG_F_CONNTRACK: u32 = 1 << 1;
 const NFQA_CFG_F_UID_GID: u32 = 1 << 3;
 
 const NFQA_PACKET_HDR: u16 = 1;
@@ -32,7 +34,18 @@ const NFQA_MARK: u16 = 3;
 const NFQA_IFINDEX_INDEV: u16 = 5;
 const NFQA_IFINDEX_OUTDEV: u16 = 6;
 const NFQA_PAYLOAD: u16 = 10;
+const NFQA_CT: u16 = 11;
+const NFQA_CT_INFO: u16 = 12;
 const NFQA_UID: u16 = 16;
+
+// The conntrack entry of NFQA_CT (`enum ctattr_type`, `ctattr_tuple`, `ctattr_ip`).
+const CTA_TUPLE_REPLY: u16 = 2;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V6_SRC: u16 = 3;
+/// `enum ip_conntrack_info`: a packet of the reply direction of an
+/// established connection, i.e. one this host started when it sent first.
+pub const CT_ESTABLISHED_REPLY: u32 = 3;
 
 const SOL_NETLINK: i32 = 270;
 const NETLINK_NO_ENOBUFS: i32 = 5;
@@ -82,6 +95,40 @@ impl QueueInner {
 pub const HOOK_LOCAL_IN: u8 = 1;
 pub const HOOK_LOCAL_OUT: u8 = 3;
 
+/// What conntrack says of a packet's connection, when the queue gives it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Conntrack {
+    /// `enum ip_conntrack_info` of the packet.
+    pub info: Option<u32>,
+    /// The source of the reply direction: the host that really answers,
+    /// whatever NAT did to the packet on its way.
+    pub reply_src: Option<IpAddr>,
+}
+
+impl Conntrack {
+    /// The host that sent `pkt_src`'s packet if it is a reply in a
+    /// connection this host started; with no conntrack information, the
+    /// packet's source (the firewall rule that queued it checked the rest).
+    pub fn replier(&self, pkt_src: IpAddr) -> Option<IpAddr> {
+        match (self.info, self.reply_src) {
+            (None, None) => Some(pkt_src),
+            (Some(CT_ESTABLISHED_REPLY), src) => Some(src.unwrap_or(pkt_src)),
+            _ => None,
+        }
+    }
+
+    /// Decodes the attributes of NFQA_CT.
+    fn parse(ct: &[u8]) -> Option<IpAddr> {
+        let (_, reply) = attrs(ct).find(|(t, _)| *t == CTA_TUPLE_REPLY)?;
+        let (_, ip) = attrs(reply).find(|(t, _)| *t == CTA_TUPLE_IP)?;
+        attrs(ip).find_map(|(t, d)| match t {
+            CTA_IP_V4_SRC => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(d).ok()?))),
+            CTA_IP_V6_SRC => Some(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(d).ok()?))),
+            _ => None,
+        })
+    }
+}
+
 /// A packet waiting for a verdict. If dropped without one, it is accepted
 /// (fail open, like upstream).
 pub struct Packet {
@@ -93,6 +140,7 @@ pub struct Packet {
     pub uid: Option<u32>,
     pub iface_in: u32,
     pub iface_out: u32,
+    pub ct: Conntrack,
     queue: Option<Arc<QueueInner>>,
     done: bool,
 }
@@ -108,6 +156,7 @@ impl Packet {
             uid: None,
             iface_in: 0,
             iface_out: 0,
+            ct: Conntrack::default(),
             queue: None,
             done: false,
         }
@@ -207,6 +256,8 @@ fn parse_packet(body: &[u8]) -> Option<Packet> {
             NFQA_IFINDEX_OUTDEV => p.iface_out = be32(data)?,
             NFQA_UID => p.uid = be32(data),
             NFQA_PAYLOAD => p.data = data.to_vec(),
+            NFQA_CT => p.ct.reply_src = Conntrack::parse(data),
+            NFQA_CT_INFO => p.ct.info = be32(data),
             _ => {}
         }
     }
@@ -281,6 +332,24 @@ impl Queue {
         put_attr(&mut a, NFQA_CFG_FLAGS, &NFQA_CFG_F_UID_GID.to_be_bytes());
         if let Err(e) = cfg(&mut nl, a) {
             crate::warning!("queue {}: unable to request packet uid/gid: {}", num, e);
+        }
+
+        // Who really sent a DNS answer, whatever NAT did to it, and whether
+        // it answers this host. (EAGAIN: the kernel has just loaded the
+        // module that gives it, ask again.)
+        let mut a = Vec::new();
+        put_attr(&mut a, NFQA_CFG_MASK, &NFQA_CFG_F_CONNTRACK.to_be_bytes());
+        put_attr(&mut a, NFQA_CFG_FLAGS, &NFQA_CFG_F_CONNTRACK.to_be_bytes());
+        let mut ct = cfg(&mut nl, a.clone());
+        if ct.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EAGAIN)) {
+            ct = cfg(&mut nl, a);
+        }
+        if let Err(e) = ct {
+            crate::warning!(
+                "queue {}: no conntrack information ({}): the source of DNS answers is taken from their packets",
+                num,
+                e
+            );
         }
 
         let inner = Arc::new(QueueInner { nl, num });
@@ -394,6 +463,51 @@ mod tests {
         let mut b = vec![0u8; 4];
         put_attr(&mut b, NFQA_PAYLOAD, &[1, 2, 3]);
         assert!(parse_packet(&b).is_none(), "no id: nothing to give a verdict on");
+    }
+
+    #[test]
+    fn conntrack_of_a_packet() {
+        let nested = |typ: u16| typ | 0x8000;
+        // NFQA_CT: CTA_TUPLE_ORIG then CTA_TUPLE_REPLY, each with CTA_TUPLE_IP
+        let tuple = |src: &[u8], v6: bool| {
+            let mut ip = Vec::new();
+            let (s, d) = if v6 { (CTA_IP_V6_SRC, 4) } else { (CTA_IP_V4_SRC, 2) };
+            put_attr(&mut ip, s, src);
+            put_attr(&mut ip, d, &vec![9; src.len()]);
+            let mut t = Vec::new();
+            put_attr(&mut t, nested(CTA_TUPLE_IP), &ip);
+            t
+        };
+        let ct = |v6: bool, reply_src: &[u8]| {
+            let mut c = Vec::new();
+            put_attr(&mut c, nested(1), &tuple(&vec![1; reply_src.len()], v6));
+            put_attr(&mut c, nested(CTA_TUPLE_REPLY), &tuple(reply_src, v6));
+            c
+        };
+        let mut b = vec![0u8; 4];
+        put_attr(&mut b, NFQA_PACKET_HDR, &[0, 0, 0, 1, 0x08, 0x00, HOOK_LOCAL_IN]);
+        put_attr(&mut b, nested(NFQA_CT), &ct(false, &[127, 0, 0, 53]));
+        put_attr(&mut b, NFQA_CT_INFO, &CT_ESTABLISHED_REPLY.to_be_bytes());
+        let p = parse_packet(&b).unwrap();
+        let resolver: IpAddr = "127.0.0.53".parse().unwrap();
+        assert_eq!(p.ct.reply_src, Some(resolver));
+        // the packet says 8.8.8.8 (NAT): the one that answered is the resolver
+        assert_eq!(p.ct.replier("8.8.8.8".parse().unwrap()), Some(resolver));
+
+        let mut b = vec![0u8; 4];
+        put_attr(&mut b, NFQA_PACKET_HDR, &[0, 0, 0, 1, 0x86, 0xdd, HOOK_LOCAL_IN]);
+        put_attr(
+            &mut b,
+            nested(NFQA_CT),
+            &ct(true, &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        );
+        put_attr(&mut b, NFQA_CT_INFO, &2u32.to_be_bytes());
+        let p = parse_packet(&b).unwrap();
+        assert_eq!(p.ct.reply_src, Some("fe80::1".parse().unwrap()));
+        assert_eq!(p.ct.replier("fe80::1".parse().unwrap()), None, "new: not a reply");
+
+        let none = Conntrack::default();
+        assert_eq!(none.replier(resolver), Some(resolver), "no conntrack information");
     }
 
     #[test]
