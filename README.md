@@ -416,9 +416,10 @@ resolver after the daemon (DNAT) is judged on the address it was sent to,
 while its answer still names the address. In every mode, a datagram sent
 from a raw socket, which no process's socket sent, must get the default
 action and a warning in the daemon's log, and one from port 53 that looks
-like a DNS answer must go through the rules. In
-`nftables` mode it also checks that a chain someone else added to a table the
-daemon created survives the daemon. The script can run without root in a user
+like a DNS answer must go through the rules. In `nftables` mode it also
+checks that a chain someone else added to a table the daemon created
+survives the daemon, and that a system rule whose counter nft refuses
+(named `icmp`) is left out alone. The script can run without root in a user
 namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
 With `ebpf` as last argument, the daemon uses the eBPF process monitor and
 the script checks that the probes found the processes, that execs are

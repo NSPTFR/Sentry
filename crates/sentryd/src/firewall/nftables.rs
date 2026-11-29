@@ -90,6 +90,9 @@ pub struct RulePlan {
     pub text: String,
     pub key: &'static str,
     pub id: String,
+    /// The named counters it uses: declared only with it, so that a name
+    /// nft refuses (`icmp`, `log`...) fails this rule, not the others.
+    pub counters: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +108,6 @@ pub struct ChainPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TablePlan {
     pub id: TableId,
-    pub counters: Vec<String>,
     pub chains: Vec<ChainPlan>,
 }
 
@@ -147,7 +149,6 @@ impl Plan {
             None => {
                 self.tables.push(TablePlan {
                     id: table.clone(),
-                    counters: Vec::new(),
                     chains: Vec::new(),
                 });
                 self.tables.len() - 1
@@ -190,7 +191,6 @@ impl Plan {
         let base = chain_base(chain).map_err(|e| format!("{e} (chain {name})"))?;
 
         let mut rules = Vec::new();
-        let mut counters = Vec::new();
         for r in chain.rules.iter().filter(|r| r.enabled) {
             let id = if r.uuid.is_empty() {
                 r.description.clone()
@@ -198,27 +198,18 @@ impl Plan {
                 r.uuid.clone()
             };
             match exprs::rule(r, &family) {
-                Ok(Some(t)) => {
-                    counters.extend(t.counters);
-                    rules.push(RulePlan {
-                        n: self.next(),
-                        text: t.text,
-                        key: SYSTEM_KEY,
-                        id,
-                    });
-                }
+                Ok(Some(t)) => rules.push(RulePlan {
+                    n: self.next(),
+                    text: t.text,
+                    key: SYSTEM_KEY,
+                    id,
+                    counters: t.counters,
+                }),
                 Ok(None) => crate::debug!("nftables: rule without expressions skipped ({})", id),
                 Err(e) => self.errors.push(format!("{e} ({id})")),
             }
         }
         self.chain(&table, name, base).rules.extend(rules);
-        if let Some(t) = self.tables.iter_mut().find(|t| t.id == table) {
-            for c in counters {
-                if !t.counters.contains(&c) {
-                    t.counters.push(c);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -235,6 +226,7 @@ impl Plan {
             text,
             key: INTERCEPTION_KEY,
             id: String::new(),
+            counters: Vec::new(),
         };
         let (dns, other, syn) = (self.next(), self.next(), self.next());
         let table = TableId::opensnitch();
@@ -600,6 +592,17 @@ impl Nft {
                 .any(|c| c.name == name && keep_chain(c))
         };
         let previous = |id: &TableId, name: &str| self.chains.iter().find(|p| p.table == *id && p.name == name);
+        // the counters of a table's rules that are kept
+        let counters = |t: &TablePlan| {
+            let mut names: Vec<String> = Vec::new();
+            let rules = t.chains.iter().filter(|c| keep_chain(c)).flat_map(|c| &c.rules);
+            for name in rules.filter(|r| keep_rule(r)).flat_map(|r| &r.counters) {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            names
+        };
         // the chains to have in the other tables
         let foreign = || {
             plan.tables
@@ -652,7 +655,7 @@ impl Nft {
             }
         }
         for (tid, name) in &self.counters {
-            let planned = plan.tables.iter().any(|t| t.id == *tid && t.counters.contains(name));
+            let planned = plan.tables.iter().any(|t| t.id == *tid && counters(t).contains(name));
             if !planned && cur.table(tid).is_some_and(|t| t.counters.contains(name)) {
                 let _ = writeln!(out, "delete counter {tid} {name}");
             }
@@ -667,7 +670,7 @@ impl Nft {
         // the interception table: replaced as a whole
         for t in plan.tables.iter().filter(|t| t.id == osn) {
             let _ = writeln!(out, "add table {0}\ndelete table {0}\ntable {0} {{", t.id);
-            for c in &t.counters {
+            for c in counters(t) {
                 let _ = writeln!(out, "\tcounter {c} {{\n\t}}");
             }
             for c in t.chains.iter().filter(|c| keep_chain(c)) {
@@ -692,9 +695,9 @@ impl Nft {
             if lt.is_none() || self.tables.contains(&t.id) {
                 s.tables.insert(t.id.clone());
             }
-            for name in &t.counters {
+            for name in counters(t) {
                 let key = (t.id.clone(), name.clone());
-                if lt.is_some_and(|lt| lt.counters.contains(name)) && !self.counters.contains(&key) {
+                if lt.is_some_and(|lt| lt.counters.contains(&name)) && !self.counters.contains(&key) {
                     continue;
                 }
                 let _ = writeln!(out, "add counter {} {name}", t.id);
@@ -1405,6 +1408,33 @@ delete table ip nat
                 ..Default::default()
             }
         );
+    }
+
+    /// A named counter is declared with the rules using it, not in the
+    /// script that adds the interception rules alone: a name nft refuses
+    /// (`icmp`, `log`...) fails those rules, not the interception.
+    #[test]
+    fn counters_come_with_their_rules() {
+        let mut out = chain("output", "mytable", "ip", "filter", "output");
+        out.rules = vec![
+            rule("c", "counter", &[("name", "icmp")], "accept"),
+            rule("a", "tcp", &[("dport", "80")], "accept"),
+        ];
+        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        own.rules = vec![rule("o", "counter", &[("name", "log")], "accept")];
+        let plan = Plan::new(Some(&config(vec![out, own])), Some((0, true)));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let (nft, cur) = (Nft::default(), Ruleset::default());
+        let base = nft.script(&plan, &cur, &|_| false, &|_| false);
+        assert!(base.text.contains("queue num 0 bypass"), "{}", base.text);
+        let tcp = nft.script(&plan, &cur, &|_| true, &|r| r.text.starts_with("tcp"));
+        for s in [&base, &tcp] {
+            assert!(!s.text.contains("counter"), "{}", s.text);
+            assert!(s.counters.is_empty());
+        }
+        let all = nft.script(&plan, &cur, &|_| true, &|_| true);
+        assert!(all.text.contains("add counter ip mytable icmp\n"), "{}", all.text);
+        assert!(all.text.contains("\tcounter log {\n\t}\n"), "{}", all.text);
     }
 
     #[test]

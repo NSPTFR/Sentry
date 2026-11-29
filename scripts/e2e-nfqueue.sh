@@ -31,7 +31,9 @@
 #  - (iptables, nftables) FwOptions.QueueNum changed while the daemon runs
 #    does not move the rules off the queue it listens on;
 #  - (nftables) a chain someone else added to a table the daemon created is
-#    still there after the daemon exits.
+#    still there after the daemon exits;
+#  - (nftables) a system rule whose counter nft refuses (named "icmp") is
+#    left out alone: interception and the other rules stay.
 set -euo pipefail
 BIN=$(realpath "${1:?usage: $0 <path to sentryd> [none|iptables|nftables] [proc|ebpf]}")
 FW=${2:-none}
@@ -183,6 +185,23 @@ if [[ "$FW" == nftables ]]; then
     nft delete table inet opensnitch
     sleep 3
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    # a counter named like an nft keyword: that rule fails, alone (it is
+    # reported under the id the daemon gives it)
+    python3 -I - "$WORK/system-fw.json" <<'PY'
+import json, os, sys
+cfg = json.load(open(sys.argv[1]))
+cfg["SystemRules"][0]["Chains"][0]["Rules"].append({
+    "Enabled": True, "Description": "a counter named icmp", "Target": "drop", "TargetParameters": "",
+    "Expressions": [{"Statement": {"Op": "", "Name": "counter", "Values": [{"Key": "name", "Value": "icmp"}]}},
+                    {"Statement": {"Op": "", "Name": "udp", "Values": [{"Key": "dport", "Value": "9995"}]}}]})
+json.dump(cfg, open(sys.argv[1] + ".new", "w"))
+os.replace(sys.argv[1] + ".new", sys.argv[1])
+PY
+    sleep 3
+    expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
+    grep -qE 'WAR .*unexpected icmp.* \([0-9a-f-]{36}\)$' "$WORK/daemon.log" ||
+        FAILED+=("the rule with a counter named icmp was not reported")
 fi
 if [[ "$METHOD" == ebpf ]]; then
     # (by then /proc shows nothing, or /bin/true: the probes saw the sender)
