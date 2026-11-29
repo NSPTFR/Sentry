@@ -269,6 +269,10 @@ write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
 offers in its settings when the directory exists). A GUI on another machine
 can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
 
+A GUI the daemon no longer trusts (the configuration changes its address,
+its authentication or `Server.AllowedUIDs`) is disconnected at once: what
+it sends afterwards, an answer to a prompt included, is ignored.
+
 Even a trusted GUI doesn't choose where the daemon writes as root: it can't
 change `Rules.Path` or `FwOptions.ConfigPath`, and sends the log
 (`Server.LogFile`) only to `/dev/stdout` or a `.log` file of `/var/log`.

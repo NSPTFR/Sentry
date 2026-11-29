@@ -317,7 +317,10 @@ impl Client {
     }
 
     /// Asks the user what to do with `con` (blocking the calling thread).
+    /// None if the GUI is disconnected before it answers (it may no longer
+    /// be trusted).
     pub fn ask(&self, con: &Connection) -> Option<Rule> {
+        let generation = self.current_generation();
         let mut client = self.grpc()?;
         let req = con.serialize();
         let res = self.rt.block_on(async move {
@@ -326,6 +329,10 @@ impl Client {
             tokio::time::timeout(ASK_TIMEOUT, client.ask_rule(r)).await
         });
         match res {
+            Ok(Ok(_)) if self.current_generation() != generation => {
+                crate::warning!("The GUI was disconnected before it answered, answer ignored: {}", con);
+                None
+            }
             Ok(Ok(reply)) => match Rule::deserialize(reply.get_ref()) {
                 Ok(r) => Some(r),
                 Err(e) => {

@@ -71,12 +71,21 @@ fn log_file_for_gui(path: &str) -> bool {
 }
 
 impl Client {
-    fn current_generation(&self) -> u64 {
+    pub(super) fn current_generation(&self) -> u64 {
         *self.generation.lock()
     }
 
     pub(super) async fn subscribe(self: Arc<Self>, generation: u64) {
-        let Some(client) = self.grpc() else { return };
+        // (the connection it was started for, not a later one: the
+        // notifications of a stream of an older generation are ignored)
+        let client = {
+            let g = self.generation.lock();
+            if *g != generation {
+                return;
+            }
+            self.grpc()
+        };
+        let Some(client) = client else { return };
         if let Err(e) = self.clone().send_client_config(client.clone()).await {
             crate::error!("Subscribing to GUI {}", e);
             self.disconnect();
@@ -141,12 +150,16 @@ impl Client {
         crate::info!("Start receiving notifications");
         // Applied one at a time, in the order the GUI sent them: "change
         // this rule" then "delete it", or two configurations in a row, must
-        // not end up the other way around.
+        // not end up the other way around. None once the GUI is dropped (no
+        // longer trusted, or moved), though its stream may still be open.
         let (queue, mut queued) = mpsc::channel::<pb::Notification>(64);
         {
             let (me, tx) = (self.clone(), tx.clone());
             tokio::spawn(async move {
                 while let Some(ntf) = queued.recv().await {
+                    if me.current_generation() != generation {
+                        break;
+                    }
                     let id = ntf.id;
                     // (a task of its own: a panic costs one notification)
                     let handled = tokio::spawn(me.clone().handle_notification(ntf, tx.clone())).await;
@@ -179,6 +192,10 @@ impl Client {
                     break;
                 }
                 Some(Ok(ntf)) => {
+                    if self.current_generation() != generation {
+                        crate::debug!("[notification] {} from a GUI disconnected, ignored", ntf.id);
+                        break;
+                    }
                     if ntf.r#type <= Action::None as i32 {
                         crate::debug!("Server ordered to close notifications");
                         break;
