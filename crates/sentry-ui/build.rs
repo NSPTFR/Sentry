@@ -46,4 +46,8 @@ fn main() {
         .cpp_file("cpp/desktopinfo.h")
         .cpp_file("cpp/app.cpp")
         .build();
+    // app.cpp (in the generated static library, linked after the -l flags
+    // cxx-qt-build emits) needs QApplication. With `--as-needed` the linker
+    // drops libQt6Widgets when it meets it first: link it again, last.
+    println!("cargo:rustc-link-arg=-lQt6Widgets");
 }
