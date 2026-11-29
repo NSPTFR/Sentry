@@ -4,6 +4,8 @@
 #   cargo build && sudo unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd [none|iptables|nftables] [proc|ebpf]
 #   (without root, in a user namespace: unshare -Urn scripts/e2e-nfqueue.sh ...;
 #   the ebpf process monitor needs real root: its probes are the kernel's)
+#   With SENTRYD_UNIT=data/init/sentryd.service (root and systemd), the daemon
+#   runs as a service made from that unit, in its sandbox (see e2e-daemon.sh).
 # A rule denies python -> udp/9998; udp/9997 gets the default action (allow).
 # With "none" the NFQUEUE rule is added by this script; with "iptables" or
 # "nftables" the daemon installs (and on exit removes) its own interception
@@ -21,7 +23,8 @@ FW=${2:-none}
 METHOD=${3:-proc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+source "$HERE/e2e-daemon.sh"
+trap 'cleanup_daemon; rm -rf "$WORK"' EXIT
 mkdir "$WORK/rules"
 cat > "$WORK/config.json" <<JSON
 {"Server":{"Address":"unix://$WORK/no-gui.sock"},"DefaultAction":"allow","DefaultDuration":"once",
@@ -81,11 +84,11 @@ expect() {
     [[ "$1" == *"$2"* ]] || FAILED+=("expected $2, got: $1")
 }
 
-"$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug &
-DAEMON=$!
+start_daemon "$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug
 sleep 1.5
-expect "$(python3 "$HERE/udp_test.py" 9997)" DELIVERED
-expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+# (the client runs as nobody with a unit: as_user)
+expect "$(as_user python3 -I - 9997 < "$HERE/udp_test.py")" DELIVERED
+expect "$(as_user python3 -I - 9998 < "$HERE/udp_test.py")" BLOCKED
 if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 53)" BLOCKED
@@ -110,7 +113,8 @@ if [[ "$METHOD" == ebpf ]]; then
     [[ "$FOUND" -ge 2 ]] || FAILED+=("the eBPF probes found $FOUND processes")
 fi
 INSTALLED=$(daemon_rules)
-kill -TERM $DAEMON; wait $DAEMON || true
+stop_daemon
+FAILED+=("${DAEMON_PROBLEMS[@]}")
 LEFT=$(daemon_rules)
 echo "daemon rules while running: $INSTALLED, after exit: $LEFT"
 if [[ "$FW" != none ]]; then

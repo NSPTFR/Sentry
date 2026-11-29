@@ -35,7 +35,14 @@ jobs:
         run: |
           cargo build -p sentryd -p sentry-ui-core --examples
           sudo unshare --net --fork scripts/e2e-gui.sh target/debug
-      - name: Installation script (the daemon, not started)
+      - name: The service's sandbox (the same tests, the daemon run by systemd from data/init/sentryd.service)
+        run: |
+          for fw in nftables iptables; do
+            sudo env SENTRYD_UNIT=data/init/sentryd.service unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd $fw
+          done
+          sudo env SENTRYD_UNIT=data/init/sentryd.service unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd nftables ebpf
+          sudo env SENTRYD_UNIT=data/init/sentryd.service unshare --net --fork scripts/e2e-gui.sh target/debug
+      - name: Installation script (the daemon; its service started for a moment, in a network namespace of its own)
         run: |
           scripts/install.sh --no-gui --no-start --bin-dir target/debug
           test -x /usr/local/bin/sentryd
@@ -43,6 +50,8 @@ jobs:
           # the daemon trusts the GUI of the user who installed it
           grep -q "\"AllowedUIDs\": \[$(id -u)\]" /etc/opensnitchd/default-config.json
           python3 -m json.tool /etc/opensnitchd/default-config.json > /dev/null
+          # the installed service runs, in its sandbox
+          sudo scripts/e2e-service.sh
           # a second run leaves the configuration and the rules as they are
           echo '{"DefaultAction":"deny"}' | sudo tee /etc/opensnitchd/default-config.json > /dev/null
           sudo rm /etc/opensnitchd/rules/000-allow-localhost.json
