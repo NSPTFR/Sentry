@@ -171,6 +171,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # (the images have no locale set, and Qt then says it switches to this one)
+      LANG: C.UTF-8
     steps:
       - name: Packages
         run: |
