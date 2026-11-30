@@ -310,17 +310,28 @@ fn iface_name(idx: u32) -> Option<String> {
     )
 }
 
-/// Resolves a user name to its uid using /etc/passwd.
+/// Resolves a user name to its uid as the system does (NSS): users of
+/// LDAP, sssd, systemd-homed or userdb too, not only those of /etc/passwd
+/// (a rule on another one was refused).
 pub fn lookup_uid(name: &str) -> Option<u32> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|l| {
-        let mut f = l.split(':');
-        if f.next()? == name {
-            f.nth(1)?.parse().ok()
-        } else {
-            None
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut buf: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        // SAFETY: a passwd and a result pointer to fill, and a buffer of
+        // buf.len() bytes for its strings, all valid for the call.
+        let (r, found, uid) = unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut found: *mut libc::passwd = std::ptr::null_mut();
+            let r = libc::getpwnam_r(name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found);
+            (r, !found.is_null(), pwd.pw_uid)
+        };
+        match r {
+            0 => return found.then_some(uid),
+            libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 2, 0),
+            libc::EINTR => {}
+            _ => return None,
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +391,26 @@ mod tests {
         assert!(check(SIMPLE, OP_USER_NAME, "root", false) == (con().user_id == 0));
         let mut o = Operator::new(SIMPLE, false, OP_USER_NAME, "no-such-user-xyz");
         assert!(o.compile().is_err());
+        assert_eq!(lookup_uid("no\0such"), None);
+    }
+
+    /// Users are those the system knows (NSS, as getent lists them), not
+    /// only those of /etc/passwd.
+    #[test]
+    fn user_names_of_the_system() {
+        assert_eq!(lookup_uid("root"), Some(0));
+        let Ok(out) = std::process::Command::new("getent").arg("passwd").output() else {
+            return; // no getent here
+        };
+        let mut seen = 0;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let f: Vec<&str> = line.split(':').collect();
+            if let [name, _, uid, ..] = f[..] {
+                assert_eq!(lookup_uid(name), uid.parse().ok(), "{line}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
     }
 
     #[test]
