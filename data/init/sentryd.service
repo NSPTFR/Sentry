@@ -12,6 +12,11 @@ ExecStart=/usr/local/bin/sentryd --rules-path /etc/opensnitchd/rules
 Restart=always
 RestartSec=30
 TimeoutStopSec=10
+# Stopping signals the daemon alone: as it exits, it runs nft or iptables to
+# remove its rules, which the SIGTERM sent to the whole control group (the
+# default) killed too, and the rules stayed. Whatever remains after
+# TimeoutStopSec is still killed.
+KillMode=mixed
 
 # The sandbox (README: "The service's sandbox"). To loosen it, add a drop-in
 # with `systemctl edit sentryd` rather than editing this file.
