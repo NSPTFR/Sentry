@@ -394,6 +394,15 @@ is a change of its own: raise `RUST_TOOLCHAIN`, then fix what its clippy
 reports. Another release's clippy may report other lints locally. CI also
 checks that the crates build with their `rust-version`.
 
+CI runs on Ubuntu, and again in Arch Linux and Fedora containers, with
+their glibc, nft, iptables, NSS, Qt and Kirigami: the unit tests, the
+end-to-end tests below (`none`, `iptables`, `nftables` and the GUI
+protocol), the GUI's self-test (also in the Plasma style, from their
+`qqc2-desktop-style`) and the installation script. Those containers have
+the runner's kernel and no systemd: eBPF and the service are tested on
+Ubuntu only, and SELinux nowhere (`install.sh` is given stand-ins for its
+tools, to check what it relabels).
+
 ```sh
 cargo test                       # unit tests + gRPC client integration test (no root needed)
 cargo build
