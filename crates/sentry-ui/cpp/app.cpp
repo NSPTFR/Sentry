@@ -41,12 +41,28 @@ static bool discardedToolBar(const QMessageLogContext &ctx, const QString &msg)
            msg.contains(QStringLiteral("/org/kde/kirigami/controls/ActionToolBar.qml: "));
 }
 
-// Counts QML warnings so `--selftest` fails on any of them.
+// The Plasma style (qqc2-desktop-style) reports, now and then as the
+// window starts, a binding loop in its own switch: ".../org/kde/desktop/
+// private/SwitchIndicator.qml:24:5: QML QtObject: Binding loop detected for
+// property "handleColor"", once per switch (the rules page has one per
+// rule). Its handle takes the color of Kirigami's theme, which the theme
+// recomputes as it is read. Seen with Fedora's KF6 and Kubuntu's, not with
+// plain switches in a test of their own: it says nothing about our pages.
+// Recognized by its place and the property's name (the text may be
+// translated).
+static bool styleSwitchLoop(const QString &msg)
+{
+    return msg.contains(QStringLiteral("/org/kde/desktop/private/SwitchIndicator.qml:")) &&
+           msg.contains(QStringLiteral("\"handleColor\""));
+}
+
+// Counts QML warnings so `--selftest` fails on any of them. (Those two
+// above are still shown.)
 static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
 {
     if ((type == QtWarningMsg || type == QtCriticalMsg) &&
         (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0)) &&
-        !discardedToolBar(ctx, msg)) {
+        !discardedToolBar(ctx, msg) && !styleSwitchLoop(msg)) {
         s_qmlWarnings++;
     }
     if (s_previousHandler) {
