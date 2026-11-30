@@ -239,7 +239,7 @@ fn operator(op: &str) -> Result<&'static str, String> {
 
 fn transport(name: &str, vals: &[ExprValues], op: &str) -> Result<String, String> {
     if vals.is_empty() {
-        return Ok(format!("meta l4proto {}", proto(name)?));
+        return Ok(format!("meta l4proto {op}{}", proto(name)?));
     }
     let parts = vals
         .iter()
@@ -405,7 +405,7 @@ fn icmp(name: &str, vals: &[ExprValues], op: &str) -> Result<String, String> {
         _ => out.insert(0, format!("{name} type {op}{{ {} }}", types.join(", "))),
     }
     if out.is_empty() {
-        out.push(format!("meta l4proto {}", proto(name)?));
+        out.push(format!("meta l4proto {op}{}", proto(name)?));
     }
     Ok(out.join(" "))
 }
@@ -946,6 +946,8 @@ mod tests {
             "sctp dport 80 sctp sport 1024-65535"
         );
         assert_eq!(ok("", "udplite", &[]), "meta l4proto 136");
+        // (not "meta l4proto 6": the rule would apply to TCP only)
+        assert_eq!(ok("!=", "tcp", &[]), "meta l4proto != 6");
         assert_eq!(ok("", "dccp", &[("sport", "5000")]), "dccp sport 5000");
         for bad in ["", "http", "70000", "2000-1000", "1-", ",", "22;flush ruleset"] {
             assert!(tr("", "tcp", &[("dport", bad)]).is_err(), "{bad}");
@@ -1088,6 +1090,7 @@ mod tests {
         );
         assert_eq!(ok("", "icmpv6", &[("code", "4")]), "icmpv6 code 4");
         assert_eq!(ok("", "icmpv6", &[]), "meta l4proto 58");
+        assert_eq!(ok("!=", "icmp", &[]), "meta l4proto != 1");
         assert!(tr("", "icmp", &[("type", "packet-too-big")]).is_err());
         assert!(tr("", "icmp", &[("type", "foo")]).is_err());
         assert!(tr("", "icmp", &[("code", "no-route")]).is_err());
