@@ -306,6 +306,10 @@ in `/etc/opensnitchd` or `/var/log`. Elsewhere, the daemon can't write them.
 `/tmp` is the system's, for the GUI's default address
 (`unix:///tmp/osui.sock`).
 
+Stopping the service signals the daemon alone (`KillMode=mixed`): the `nft`
+or `iptables` commands it runs as it exits, to remove its rules, are not
+killed with it. Whatever still runs after 10 seconds is.
+
 To loosen it, add a drop-in rather than editing the unit:
 `sudo systemctl edit sentryd`, then for example:
 
