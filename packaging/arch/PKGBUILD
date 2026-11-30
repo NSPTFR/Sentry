@@ -1,0 +1,97 @@
+# Arch Linux packages of Sentry, built from the git repository this file is
+# in (its last commit, not the working tree's changes):
+#
+#   cd packaging/arch && makepkg -si
+#
+# makepkg then writes the version it built (pkgver()) into pkgver=: a change
+# not to commit.
+#
+# sentryd: the daemon and its service; sentry-ui: the GUI. Their names are
+# free on the AUR, unlike "sentry" (the Sentry error tracker's).
+
+pkgbase=sentry-firewall
+pkgname=(sentryd sentry-ui)
+pkgver=1.9.0
+pkgrel=1
+pkgdesc="Interactive application firewall for Linux"
+arch=(x86_64 aarch64)
+url="https://github.com/nsptfr/sentry"
+license=(GPL-3.0-or-later)
+makedepends=(cargo git qt6-base qt6-declarative qt6-svg kirigami)
+# LTO would make GCC objects of the C and C++ that build scripts compile
+# (ring, SQLite, the GUI's C++), and rustc may link with lld, which cannot
+# read them.
+options=(!lto)
+source=("sentry::git+file://$startdir/../..")
+sha256sums=(SKIP)
+
+pkgver() {
+    cd sentry
+    local version
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd sentry
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+_cargo_env() {
+    export RUSTUP_TOOLCHAIN=stable QMAKE=/usr/bin/qmake6
+    # (absolute: cxx-qt resolves a relative one from the GUI's crate)
+    export CARGO_TARGET_DIR="$srcdir/target"
+    # The paths of the generated code (the protocol, cxx-qt's C++) that the
+    # programs keep, for their error messages: not those of this build.
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
+    export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$srcdir=/build"
+}
+
+build() {
+    cd sentry
+    _cargo_env
+    cargo build --frozen --release -p sentryd -p sentry-ui
+}
+
+check() {
+    cd sentry
+    _cargo_env
+    cargo test --frozen --release --workspace
+}
+
+package_sentryd() {
+    pkgdesc="Interactive application firewall daemon for Linux (Sentry)"
+    depends=(gcc-libs glibc nftables)
+    optdepends=('iptables: to use iptables instead ("Firewall" in the configuration)'
+        'sentry-ui: the GUI that answers its questions')
+    backup=(etc/sentryd/default-config.json etc/sentryd/system-fw.json etc/sentryd/network_aliases.json)
+    install=sentryd.install
+
+    cd sentry
+    install -Dm755 "$srcdir/target/release/sentryd" -t "$pkgdir/usr/bin"
+    install -Dm644 data/default-config.json data/system-fw.json data/network_aliases.json \
+        -t "$pkgdir/etc/sentryd"
+    # The rules are the user's: sentryd.install gives these to a machine
+    # without rules, once.
+    install -Dm644 data/rules/*.json -t "$pkgdir/usr/share/sentryd/rules"
+    sed 's|^ExecStart=/usr/local/bin/sentryd |ExecStart=/usr/bin/sentryd |' \
+        data/init/sentryd.service > "$srcdir/sentryd.service"
+    grep -q '^ExecStart=/usr/bin/sentryd ' "$srcdir/sentryd.service"
+    install -Dm644 "$srcdir/sentryd.service" -t "$pkgdir/usr/lib/systemd/system"
+    install -Dm644 README.md -t "$pkgdir/usr/share/doc/sentryd"
+}
+
+package_sentry-ui() {
+    pkgdesc="GUI of the Sentry application firewall, for KDE Plasma"
+    depends=(gcc-libs glibc hicolor-icon-theme kirigami qt6-base qt6-declarative qt6-svg)
+    optdepends=('qqc2-desktop-style: the look of KDE Plasma'
+        'sentryd: the daemon, on this machine')
+
+    cd sentry
+    local app=io.github.nsptfr.sentry-ui
+    install -Dm755 "$srcdir/target/release/sentry-ui" -t "$pkgdir/usr/bin"
+    install -Dm644 "data/desktop/$app.desktop" -t "$pkgdir/usr/share/applications"
+    install -Dm644 "data/desktop/$app.metainfo.xml" -t "$pkgdir/usr/share/metainfo"
+    install -Dm644 "data/desktop/$app.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+}

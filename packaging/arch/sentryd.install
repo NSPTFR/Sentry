@@ -1,0 +1,24 @@
+# The default rules, for a machine without rules, and what to do next.
+
+post_install() {
+    # The rules are the user's from then on: given once, and never again (a
+    # default rule given again would allow what the user stopped allowing).
+    if [ ! -e /etc/sentryd/rules ]; then
+        install -d -m 755 /etc/sentryd/rules
+        install -m 644 /usr/share/sentryd/rules/*.json /etc/sentryd/rules/
+    fi
+    if [ -e /etc/systemd/system/sentryd.service ] || [ -e /usr/local/bin/sentryd ]; then
+        echo "==> scripts/install.sh installed Sentry in /usr/local, and its service"
+        echo "    takes precedence over this package's: remove it (scripts/install.sh uninstall)."
+    fi
+    echo "==> To start the daemon, now and at each boot: systemctl enable --now sentryd"
+    echo "    It asks its questions to the GUI (sentry-ui) of any user account: on a machine"
+    echo "    shared with others, list your uid in Server.AllowedUIDs of"
+    echo "    /etc/sentryd/default-config.json."
+}
+
+post_upgrade() {
+    if systemctl is-active --quiet sentryd 2> /dev/null; then
+        echo "==> sentryd runs the new version once restarted: systemctl restart sentryd"
+    fi
+}
