@@ -1,0 +1,6 @@
+# what makepkg leaves here
+/sentry/
+/src/
+/pkg/
+/*.pkg.tar*
+/*.log

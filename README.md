@@ -139,6 +139,7 @@ scripts/e2e-gui.sh          end-to-end test of the daemon and the GUI protocol (
 scripts/e2e-daemon.sh       how both run the daemon: directly, or as a service in the unit's sandbox
 scripts/e2e-service.sh      checks that the installed service runs in its sandbox
 scripts/install.sh          builds and installs the daemon and the GUI, or removes them
+packaging/arch/             Arch Linux packages (PKGBUILD)
 ```
 
 ## Building
@@ -205,6 +206,34 @@ daemon `CAP_BPF` and `CAP_PERFMON`, which Linux has had since 5.8. Before
 5.8, the probes need `CAP_SYS_ADMIN`, which the service doesn't give (see
 [The service's sandbox](#the-services-sandbox)). Without it, the daemon
 logs that `ebpf` is not available and uses `/proc`.
+
+### Arch Linux packages
+
+`packaging/arch/PKGBUILD` builds two packages from the last commit of this
+repository: `sentryd` (the daemon and its service) and `sentry-ui` (the
+GUI).
+
+```sh
+cd packaging/arch
+makepkg -si                       # builds, tests, then installs both
+sudo systemctl enable --now sentryd
+```
+
+The programs go to `/usr/bin`, the service to `/usr/lib/systemd/system`.
+The package owns the three configuration files of `/etc/sentryd` (pacman
+keeps your changes, and puts a new version beside them as `.pacnew`), but
+not the rules: a machine without `/etc/sentryd/rules` gets the default
+rules once, at the first installation. The package's configuration has no
+`Server.AllowedUIDs`: the daemon connects to the GUI of any user account.
+On a machine shared with others, add your uid.
+
+To switch from `scripts/install.sh`: run `scripts/install.sh uninstall`,
+then remove the configuration files it left, which pacman refuses to
+replace (the rules stay):
+
+```sh
+sudo rm /etc/sentryd/default-config.json /etc/sentryd/system-fw.json /etc/sentryd/network_aliases.json
+```
 
 ## Usage
 
