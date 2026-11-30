@@ -109,6 +109,9 @@ const ICMPV6_CODES: &[&str] = &[
 pub struct RuleText {
     pub text: String,
     pub counters: Vec<String>,
+    /// A rule to add right after it, for the packets nft leaves out of it
+    /// (see [`reject_rest`]).
+    pub rest: Option<String>,
 }
 
 /// Translates a rule. `Ok(None)` means the rule has no matches and must be
@@ -133,13 +136,64 @@ pub fn rule(rule: &FwRule, family: &str) -> Result<Option<RuleText>, String> {
         let target = format!("{} {}", rule.target, rule.target_parameters);
         format!("invalid verdict {}: {}", target.trim(), e)
     })?;
+    let rest = reject_rest(&v, family, &parts).map(|r| format!("{} {r}", parts.join(" ")));
     if !v.is_empty() {
         parts.push(v);
     }
     Ok(Some(RuleText {
         text: parts.join(" "),
         counters,
+        rest,
     }))
+}
+
+/// nft makes `reject with tcp reset` a rule for TCP only (it adds `meta
+/// l4proto tcp`), and in inet, bridge and netdev tables `reject with icmp`
+/// one for IPv4 only, `reject with icmpv6` for IPv6 only (`meta nfproto`).
+/// The rest of what the rule matches went on, accepted by the chain's
+/// policy: `ip saddr 203.0.113.0/24 reject with tcp reset` let that
+/// network's UDP in. (OpenSnitch hands the kernel the reject itself, which
+/// drops every packet the rule matches.) Returns the verdict of a rule with
+/// the same matches for the rest: the closest reject that applies to it.
+/// None when the matches (`parts`) leave nothing else, e.g. `tcp dport 22`.
+fn reject_rest(v: &str, family: &str, parts: &[String]) -> Option<String> {
+    // whether a match is for that protocol (`tcp dport 22`) or family only
+    let implied = |prefixes: &[&str], meta: &str| {
+        parts
+            .iter()
+            .any(|p| prefixes.iter().any(|x| p.starts_with(x)) || p == meta || p.starts_with(&format!("{meta} ")))
+    };
+    if v == "reject with tcp reset" {
+        return (!implied(&["tcp "], "meta l4proto 6")).then(|| "reject".to_string());
+    }
+    if !matches!(family, "inet" | "bridge" | "netdev") {
+        return None;
+    }
+    if let Some(code) = v.strip_prefix("reject with icmp type ") {
+        if implied(&["ip ", "icmp "], "meta protocol ip") {
+            return None;
+        }
+        let code = match code {
+            "net-unreachable" => "no-route",
+            "port-unreachable" | "prot-unreachable" => "port-unreachable",
+            "net-prohibited" | "host-prohibited" | "admin-prohibited" => "admin-prohibited",
+            _ => "host-unreachable",
+        };
+        return Some(format!("reject with icmpx type {code}"));
+    }
+    if let Some(code) = v.strip_prefix("reject with icmpv6 type ") {
+        if implied(&["ip6 ", "icmpv6 "], "meta protocol ip6") {
+            return None;
+        }
+        let code = match code {
+            "no-route" => "no-route",
+            "addr-unreachable" => "host-unreachable",
+            "port-unreachable" => "port-unreachable",
+            _ => "admin-prohibited",
+        };
+        return Some(format!("reject with icmpx type {code}"));
+    }
+    None
 }
 
 /// Translates one statement. Named counters are appended to `counters`.
@@ -1317,5 +1371,71 @@ mod tests {
             ..fw_rule(vec![], "accept", "")
         };
         assert!(rule(&r, "inet").is_err());
+    }
+
+    /// What nft leaves out of a reject (it adds a match for its protocol)
+    /// gets a rule of its own, right after; not when the rule's matches
+    /// leave nothing out.
+    #[test]
+    fn rejects_take_what_they_match() {
+        let t = |family: &str, exprs: Vec<ExprStatement>, params: &str| {
+            let t = rule(&fw_rule(exprs, "reject", params), family).unwrap().unwrap();
+            (t.text, t.rest)
+        };
+        let net = || st("", "ip", &[("saddr", "203.0.113.0/24")]);
+        let ssh = || st("", "tcp", &[("dport", "22")]);
+        let both = |text: &str, rest: &str| (text.to_string(), Some(rest.to_string()));
+        let one = |text: &str| (text.to_string(), None);
+        // tcp reset: the rest of that network's traffic is rejected too
+        for family in ["inet", "ip", "bridge"] {
+            assert_eq!(
+                t(family, vec![net()], "with tcp reset"),
+                both(
+                    "ip saddr 203.0.113.0/24 reject with tcp reset",
+                    "ip saddr 203.0.113.0/24 reject"
+                )
+            );
+        }
+        assert_eq!(
+            t("inet", vec![ssh()], "with tcp reset"),
+            one("tcp dport 22 reject with tcp reset")
+        );
+        let tcp = st("", "meta", &[("l4proto", "tcp")]);
+        assert_eq!(
+            t("inet", vec![tcp], "with tcp reset"),
+            one("meta l4proto 6 reject with tcp reset")
+        );
+        // icmp: IPv6 SSH is rejected too
+        assert_eq!(
+            t("inet", vec![ssh()], "with icmp type host-unreachable"),
+            both(
+                "tcp dport 22 reject with icmp type host-unreachable",
+                "tcp dport 22 reject with icmpx type host-unreachable"
+            )
+        );
+        assert_eq!(
+            t("netdev", vec![ssh()], "with icmp type admin-prohibited").1.unwrap(),
+            "tcp dport 22 reject with icmpx type admin-prohibited"
+        );
+        assert_eq!(
+            t("inet", vec![ssh()], "with icmpv6 type no-route"),
+            both(
+                "tcp dport 22 reject with icmpv6 type no-route",
+                "tcp dport 22 reject with icmpx type no-route"
+            )
+        );
+        assert_eq!(
+            t("inet", vec![ssh()], "with icmpv6 type addr-unreachable").1.unwrap(),
+            "tcp dport 22 reject with icmpx type host-unreachable"
+        );
+        // the matches are of that family already, or the table is
+        assert_eq!(t("inet", vec![net()], "with icmp type host-unreachable").1, None);
+        let v6 = st("", "ip6", &[("daddr", "2001:db8::1")]);
+        assert_eq!(t("inet", vec![v6], "with icmpv6 type no-route").1, None);
+        assert_eq!(t("ip", vec![ssh()], "with icmp type host-unreachable").1, None);
+        assert_eq!(t("ip6", vec![ssh()], "with icmpv6 type no-route").1, None);
+        // nft adds nothing to these
+        assert_eq!(t("inet", vec![net()], "").1, None);
+        assert_eq!(t("inet", vec![net()], "with icmpx type port-unreachable").1, None);
     }
 }

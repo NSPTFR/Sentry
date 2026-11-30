@@ -206,13 +206,18 @@ impl Plan {
                 r.uuid.clone()
             };
             match exprs::rule(r, &family) {
-                Ok(Some(t)) => rules.push(RulePlan {
-                    n: self.next(),
-                    text: t.text,
-                    key: SYSTEM_KEY,
-                    id,
-                    counters: t.counters,
-                }),
+                Ok(Some(t)) => {
+                    // (the same id: an error names that rule)
+                    for text in std::iter::once(t.text).chain(t.rest) {
+                        rules.push(RulePlan {
+                            n: self.next(),
+                            text,
+                            key: SYSTEM_KEY,
+                            id: id.clone(),
+                            counters: t.counters.clone(),
+                        });
+                    }
+                }
                 Ok(None) => crate::debug!("nftables: rule without expressions skipped ({})", id),
                 Err(e) => self.errors.push(format!("{e} ({id})")),
             }
@@ -1133,6 +1138,37 @@ table inet opensnitch {
             .text
             .contains("udp sport 53 ct state established ct direction reply queue num 3 comment"));
         assert!(!s.text.contains("bypass"));
+    }
+
+    /// A reject that nft narrows is followed by the rule for the rest, in
+    /// the daemon's table and in another one.
+    #[test]
+    fn a_reject_and_its_rest() {
+        let mut r = rule("r", "ip", &[("saddr", "203.0.113.0/24")], "reject");
+        r.target_parameters = "with tcp reset".to_string();
+        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        own.rules.push(r.clone());
+        let mut other = chain("input", "filter", "inet", "filter", "input");
+        other.rules.push(r);
+        let plan = Plan::new(Some(&config(vec![own, other])), None);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        let lines: Vec<&str> = s.text.lines().map(str::trim).collect();
+        let at = |l: String| {
+            lines
+                .iter()
+                .position(|x| *x == l)
+                .unwrap_or_else(|| panic!("{l} not in {}", s.text))
+        };
+        let (reset, rest) = (
+            "ip saddr 203.0.113.0/24 reject with tcp reset",
+            "ip saddr 203.0.113.0/24 reject",
+        );
+        let key = format!("comment \"{SYSTEM_KEY}\"");
+        assert!(at(format!("{reset} {key}")) < at(format!("{rest} {key}")));
+        // (inserted at the top: the last one first)
+        let insert = "insert rule inet filter input";
+        assert!(at(format!("{insert} {rest} {key}")) < at(format!("{insert} {reset} {key}")));
     }
 
     #[test]

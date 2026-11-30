@@ -1,6 +1,6 @@
 # udp_test.py PORT [ADDRESS [SOURCE_PORT [exits|execs|raw|dnsanswer|shared]]]: sends
-# a datagram to a local address (127.0.0.1 by default) and tells whether it
-# arrived. With exits or execs, another process sends it, and exits or runs
+# a datagram to a local address (127.0.0.1 by default; ::1 for IPv6) and
+# tells whether it arrived. With exits or execs, another process sends it, and exits or runs
 # another program right after. With raw, it is sent from a raw socket (root):
 # no UDP socket, hence no process, is behind it. With dnsanswer, it looks like
 # a DNS answer (QR bit set; from port 53, it is still a connection). With
@@ -10,7 +10,8 @@ port = int(sys.argv[1])
 dst = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 sport = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 then = sys.argv[4] if len(sys.argv) > 4 else ""
-srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); srv.bind((dst, port)); srv.settimeout(1.5)
+family = socket.AF_INET6 if ":" in dst else socket.AF_INET
+srv = socket.socket(family, socket.SOCK_DGRAM); srv.bind((dst, port)); srv.settimeout(1.5)
 payload = b"hello"
 if then == "dnsanswer":
     # id, "response", no question nor record
@@ -25,7 +26,7 @@ elif then in ("exits", "execs"):
             f"s.bind(({dst!r}, {sport})); s.sendto(b'hello', ({dst!r}, {port})); {after}")
     subprocess.run([sys.executable, "-I", "-c", send], check=True)
 else:
-    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli = socket.socket(family, socket.SOCK_DGRAM)
     if then == "shared":
         cli.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if sport:

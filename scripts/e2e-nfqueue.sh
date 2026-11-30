@@ -37,6 +37,8 @@
 #    still there after the daemon exits;
 #  - (nftables) a system rule whose counter nft refuses (named "icmp") is
 #    left out alone: interception and the other rules stay;
+#  - (nftables) a system rule rejecting "with tcp reset" rejects the UDP it
+#    matches too, and one rejecting "with icmp" the IPv6 traffic;
 #  - (nftables, as real root) after a crash, the daemon started next removes
 #    on exit the chain the crashed one created.
 set -euo pipefail
@@ -86,7 +88,9 @@ if [[ "$FW" == nftables ]]; then
     cat > "$WORK/system-fw.json" <<'JSON'
 {"Enabled":true,"Version":1,"SystemRules":[{"Chains":[
  {"Name":"filter_input","Table":"opensnitch","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
-   {"Enabled":true,"Description":"closed port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9996"}]}}],"Target":"drop","TargetParameters":""}]},
+   {"Enabled":true,"Description":"closed port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9996"}]}}],"Target":"drop","TargetParameters":""},
+   {"Enabled":true,"Description":"rejected address","Expressions":[{"Statement":{"Op":"","Name":"ip","Values":[{"Key":"daddr","Value":"127.0.0.5"}]}}],"Target":"reject","TargetParameters":"with tcp reset"},
+   {"Enabled":true,"Description":"rejected port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9993"}]}}],"Target":"reject","TargetParameters":"with icmp type host-unreachable"}]},
  {"Name":"input","Table":"filter","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
    {"Enabled":true,"Description":"ssh","Expressions":[{"Statement":{"Op":"","Name":"tcp","Values":[{"Key":"dport","Value":"22"}]}}],"Target":"accept","TargetParameters":""}]}
 ]}]}
@@ -197,6 +201,13 @@ if [[ "$FW" != none ]]; then
         FAILED+=("no warning about the changed QueueNum")
 fi
 if [[ "$FW" == nftables ]]; then
+    # rejected "with tcp reset": nft adds "meta l4proto tcp" to that rule;
+    # "with icmp": "meta nfproto ipv4". The rest is rejected too
+    expect "$(python3 "$HERE/udp_test.py" 9997 127.0.0.5)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 9993)" BLOCKED
+    if python3 -c 'import socket; socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).bind(("::1", 0))' 2> /dev/null; then
+        expect "$(python3 "$HERE/udp_test.py" 9993 ::1)" BLOCKED
+    fi
     nft add chain inet filter admin_input '{ type filter hook input priority 10; policy accept; }'
     nft add rule inet filter admin_input tcp dport 8443 drop
     # another tool removes the daemon's table: it is back within a second,
