@@ -16,7 +16,7 @@ if systemctl is-active --quiet sentryd; then
     echo "e2e-service: sentryd is running, not touching it"
     exit 1
 fi
-CONFIG=/etc/opensnitchd/default-config.json
+CONFIG=/etc/sentryd/default-config.json
 LOG=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("Server", {}).get("LogFile") or "")' "$CONFIG")
 FIREWALL=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("Firewall") or "")' "$CONFIG")
 DROPIN=/etc/systemd/system/sentryd.service.d/e2e-service.conf
@@ -43,7 +43,7 @@ STATE=$(systemctl is-active sentryd || true)
 echo "sentryd.service: $STATE, pid $PID, capabilities $(awk '/^CapBnd:/ {print $2}' "/proc/$PID/status" 2> /dev/null)"
 [[ $STATE == active ]] || FAILED+=("sentryd.service is $STATE")
 if [[ $FIREWALL == nftables && $STATE == active ]]; then
-    nsenter -t "$PID" -n nft list table inet opensnitch > /dev/null || FAILED+=("no opensnitch table in the service's network namespace")
+    nsenter -t "$PID" -n nft list table inet sentry > /dev/null || FAILED+=("no sentry table in the service's network namespace")
 fi
 systemctl stop sentryd
 RESULT=$(systemctl show -P Result sentryd)

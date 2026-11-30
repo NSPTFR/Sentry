@@ -1,7 +1,7 @@
 //! Core of the Sentry GUI, independent of Qt.
 //!
-//! The GUI is the gRPC *server* of `proto/ui.proto`: daemons (Sentry or
-//! OpenSnitch) connect to it, ping it with statistics, ask what to do with
+//! The GUI is the gRPC *server* of `proto/ui.proto`: daemons connect to
+//! it, ping it with statistics, ask what to do with
 //! unknown connections and receive notifications (rule/config/firewall
 //! changes, tasks). This crate implements that server, keeps the state of
 //! every node, stores events in SQLite and exposes everything to the UI

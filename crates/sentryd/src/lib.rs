@@ -1,5 +1,5 @@
-//! Sentry daemon: an interactive application firewall for Linux, a Rust
-//! rewrite of the OpenSnitch daemon speaking the same gRPC protocol.
+//! Sentry daemon: an interactive application firewall for Linux, which asks
+//! a GUI over gRPC what to do with new connections.
 
 #[macro_use]
 pub mod log;

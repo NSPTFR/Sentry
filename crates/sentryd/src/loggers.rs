@@ -185,7 +185,7 @@ struct Writer {
 impl Writer {
     fn tag(&self) -> &str {
         if self.cfg.tag.is_empty() {
-            "opensnitchd"
+            "sentryd"
         } else {
             &self.cfg.tag
         }

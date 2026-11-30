@@ -12,7 +12,7 @@ use crate::conman::Connection;
 use sentry_proto::protocol as pb;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_PATH: &str = "/etc/opensnitchd/rules";
+pub const DEFAULT_PATH: &str = "/etc/sentryd/rules";
 
 pub const ALLOW: &str = "allow";
 pub const DENY: &str = "deny";

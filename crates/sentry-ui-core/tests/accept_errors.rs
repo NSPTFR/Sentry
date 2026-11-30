@@ -18,7 +18,7 @@ fn open_descriptors() -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_survives_running_out_of_descriptors() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     let core = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();

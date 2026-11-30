@@ -1,7 +1,7 @@
 {
     "Server":
     {
-        "Address":"unix:///tmp/osui.sock",
+        "Address":"unix:///tmp/sentry-ui.sock",
         "Authentication": {
             "Type": "simple",
             "TLSOptions": {
@@ -13,7 +13,7 @@
                 "ClientAuthType": "no-client-cert"
             }
         },
-        "LogFile":"/var/log/opensnitchd.log"
+        "LogFile":"/var/log/sentryd.log"
     },
     "DefaultAction": "allow",
     "DefaultDuration": "once",
@@ -24,12 +24,12 @@
     "LogMicro": false,
     "Firewall": "nftables",
     "FwOptions": {
-        "ConfigPath": "/etc/opensnitchd/system-fw.json",
+        "ConfigPath": "/etc/sentryd/system-fw.json",
         "MonitorInterval": "15s",
         "QueueBypass": true
     },
     "Rules": {
-        "Path": "/etc/opensnitchd/rules/",
+        "Path": "/etc/sentryd/rules/",
         "EnableChecksums": false
     },
     "Ebpf": {

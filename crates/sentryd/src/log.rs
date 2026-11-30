@@ -1,6 +1,6 @@
-//! Leveled, optionally colored logger mirroring OpenSnitch's `daemon/log`.
+//! Leveled, optionally colored logger.
 //!
-//! Levels keep the upstream numeric values (`DEBUG=0 .. FATAL=5`, `TRACE=-1`)
+//! Levels have fixed numeric values (`DEBUG=0 .. FATAL=5`, `TRACE=-1`)
 //! because the GUI sends and displays them as integers.
 
 use parking_lot::RwLock;
@@ -264,7 +264,7 @@ mod tests {
     fn log_file_is_not_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("ld.so.preload");
-        let link = dir.path().join("opensnitchd.log");
+        let link = dir.path().join("sentryd.log");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let e = open_file(link.to_str().unwrap()).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");

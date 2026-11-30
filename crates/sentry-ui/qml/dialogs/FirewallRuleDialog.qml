@@ -4,8 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
-// Creates or edits one rule of a node's system firewall (OpenSnitch's
-// firewall rule editor):
+// Creates or edits one rule of a node's system firewall:
 //   openNew(node, chains, template?)   a rule for one of `chains`, inserted at
 //                                      the top of the chain; `template` (a rule)
 //                                      pre-fills it (duplicate)
@@ -40,7 +39,7 @@ Kirigami.Dialog {
     property string uuid: ""
     property string chainKey: ""
     /// The chain was picked by the dialog, not by the user: it follows the
-    /// target (OpenSnitch's direction logic).
+    /// target.
     property bool chainAuto: true
     property string target: "accept"
     /// A target this editor does not know, kept as it is.
@@ -78,7 +77,7 @@ Kirigami.Dialog {
         if (!c) {
             return ""
         }
-        const where = c.Family === "inet" && c.Table === "opensnitch" ? "" : " (" + c.Family + " " + c.Table + ")"
+        const where = c.Family === "inet" && c.Table === "sentry" ? "" : " (" + c.Family + " " + c.Table + ")"
         return qsTr("%1: %2").arg(root.hookText(c.Hook)).arg(c.Name) + where
     }
 
@@ -93,7 +92,7 @@ Kirigami.Dialog {
     }
     readonly property var currentChain: root.chains.find(c => c.key === root.chainKey) || null
 
-    /// The chain of OpenSnitch's editor for a direction (hook) and target:
+    /// The daemon's own chain for a direction (hook) and target:
     /// the key of the node's chain with that exact identity, or "".
     function chainFor(direction, target) {
         let want
@@ -111,7 +110,7 @@ Kirigami.Dialog {
             want = ["filter_input", "filter", "input"]
         }
         const c = root.chains.find(x => x.Name === want[0] && x.Type === want[1] && x.Hook === want[2]
-            && x.Table === "opensnitch" && x.Family === "inet")
+            && x.Table === "sentry" && x.Family === "inet")
         return c ? c.key : ""
     }
 
@@ -257,7 +256,7 @@ Kirigami.Dialog {
         return c !== null && ["nat", "natdest", "natsource"].includes(String(c.Type).toLowerCase())
     }
 
-    /// OpenSnitch's advisory on the direction (non blocking).
+    /// Advice on the chain for the target (non blocking).
     readonly property string advice: {
         const c = root.currentChain
         if (!c) {
@@ -273,9 +272,6 @@ Kirigami.Dialog {
         }
         if ((root.target === "snat" || root.target === "masquerade") && h !== "postrouting") {
             return qsTr("%1 can only be used in postrouting chains.").arg(root.targetText(root.target))
-        }
-        if (root.target === "goto") {
-            return qsTr("OpenSnitch daemons ignore “Go to chain”: the rule would just continue. Use “Jump to chain” for them.")
         }
         if (root.target === "stop") {
             return qsTr("Daemons cannot apply the “stop” verdict: choose another one.")
@@ -299,7 +295,7 @@ Kirigami.Dialog {
         if (root.editing || root.service) {
             return
         }
-        // OpenSnitch's auto-direction: DNAT and redirections are outbound
+        // The direction follows the target: DNAT and redirections are outbound
         // (or prerouting), SNAT and masquerading postrouting; all of them
         // in NAT chains.
         const c = root.currentChain
@@ -471,7 +467,7 @@ Kirigami.Dialog {
 
     /// A service: accept the connections to a port of this host
     /// (inbound), or let it connect to a port without application rules
-    /// (outbound, OpenSnitch's "exclude service").
+    /// (outbound).
     function openService(node, chains, inbound) {
         root.resetForm(node, chains)
         root.mode = inbound ? "service-in" : "service-out"

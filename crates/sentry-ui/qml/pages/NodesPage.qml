@@ -449,7 +449,7 @@ Kirigami.ScrollablePage {
             icon.name: Api.listening ? "network-disconnect" : "dialog-error"
             text: Api.listening ? qsTr("No node connected") : qsTr("Not listening for daemons")
             explanation: Format.plain(Api.listening
-                ? qsTr("Sentry and OpenSnitch daemons connect to this application at %1. Start the daemon and make sure the Server.Address of its configuration (usually /etc/opensnitchd/default-config.json) is this address.").arg(Api.status.address || "")
+                ? qsTr("Sentry daemons connect to this application at %1. Start the daemon and make sure the Server.Address of its configuration (usually /etc/sentryd/default-config.json) is this address.").arg(Api.status.address || "")
                 : (Api.status.error || qsTr("The server address can be changed in the settings.")))
             helpfulAction: Kirigami.Action {
                 text: qsTr("Server Settings")

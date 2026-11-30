@@ -402,10 +402,10 @@ mod tests {
         assert_eq!(
             task_key_for_stop(
                 "node-monitor",
-                &json!({"node": "unix:/tmp/osui.sock", "interval": "5s"})
+                &json!({"node": "unix:/tmp/sentry-ui.sock", "interval": "5s"})
             )
             .unwrap(),
-            "node-monitor-unix:/tmp/osui.sock"
+            "node-monitor-unix:/tmp/sentry-ui.sock"
         );
         assert_eq!(task_key_for_stop("node-monitor", &json!({})), None);
         assert_eq!(

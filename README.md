@@ -1,15 +1,11 @@
 # Sentry
 
-Sentry is a rewrite in Rust of the [OpenSnitch](https://github.com/evilsocket/opensnitch)
-daemon: an interactive application firewall for Linux. It intercepts every new
-outgoing connection, finds the process behind it, and allows or denies it
-according to your rules. Connections no rule covers are sent to the GUI so you
-can decide what to do.
-
-Sentry speaks the same gRPC protocol (`proto/ui.proto`) and reads the same
-configuration, rule and firewall files as OpenSnitch. The upstream Python GUI
-(`opensnitch-ui`) can drive it as is, and existing `/etc/opensnitchd` setups
-keep working.
+Sentry is an interactive application firewall for Linux, written in Rust: a
+daemon, `sentryd`, and a GUI for KDE Plasma, `sentry-ui`. The daemon
+intercepts every new outgoing connection, finds the process behind it, and
+allows or denies it according to your rules. Connections no rule covers are
+sent to the GUI so you can decide what to do. The two talk over gRPC
+(`proto/ui.proto`).
 
 ## Features
 
@@ -17,81 +13,59 @@ keep working.
 | --- | --- |
 | NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
 | Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. With Linux 5.8, other probes track execs and forks, and the daemon reads each program as it starts: a connection is given to the program that sent it even when its process exits or runs another program right after (see `ProcMonitorMethod` in [Configuration](#configuration)). The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. A datagram sent from a UDP port that several sockets share (`SO_REUSEADDR`, which any user may set, as avahi-daemon does on 5353) is given to the socket of the user the kernel says sent it; if that user has several, its process is unknown, rather than the program of the oldest one. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
-| Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too, as OpenSnitch's daemon does), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
+| Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
-| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one: as OpenSnitch's, which hands the kernel the reject itself, the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet opensnitch`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet opensnitch`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
+| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one, so the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet sentry`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet sentry`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
 | Event loggers | syslog, remote and remote_syslog (TCP/UDP, IPv4 or IPv6), in CSV, JSON, RFC5424 or RFC3164 format. An event is always one line: separators, quotes and control characters in a value (a command line, a path) are quoted or escaped. |
 | Socket kill / conntrack flush | `SOCK_DESTROY` of the rejected connection's socket (matched by addresses and ports) for `reject` verdicts, and conntrack flush (`FlushConnsOnStart`). |
 
-### Not ported (daemon)
+### Limitations and details
 
-- **Audit process monitor**: if the config asks for `audit`, Sentry warns and
-  falls back to `proc`. It does the same for `ebpf` when the probes cannot be
+- **Process monitor:** `proc` or `ebpf`. Any other `ProcMonitorMethod`
+  gives a warning and `proc`, and so does `ebpf` when the probes cannot be
   loaded (see the requirements in [Installing](#installing)).
-- **eBPF process monitor, upstream's modules**: Sentry's probes are its own
-  (`Ebpf.ModulesPath` is ignored). They track execs and forks, not exits,
-  and don't see ICMP, SCTP and raw sockets, whose processes are looked up in
-  `/proc`.
-- **eBPF DNS hook and systemd-resolved monitor**: DNS is learned from
-  intercepted DNS answers only (of the system's resolvers: see DNS in
-  [Features](#features)), as in upstream's default path.
-- Profiling flags (`-cpu-profile`, `-mem-profile`, `-trace-file`).
-- The downloader and IOC-scanner tasks: they're recognized in the tasks file
-  but skipped with a warning.
-
-### Differences from upstream
-
-- **nftables queue syntax:** queue rules use `queue num N bypass`, which old
-  `nft` releases (0.9.x) also accept.
-- **Rule placement:** the `Position` of system firewall rules is kept in the
-  file but not used. Rules are applied in file order.
-- **iptables system rules:** only the legacy `Rule` entries of
-  `system-fw.json` are applied, directly in the named chain. They now honour
-  `Enabled`.
-- **`stop` verdict:** `nft` can't express it, so rules using it are reported as
-  errors.
-- **pid-monitor:** the task ends with an error when the process exits.
-- **The GUI's user is checked:** the daemon connects to a GUI on a local
-  address only if the user that listens there is trusted (see
-  [The GUI's address](#the-guis-address)). OpenSnitch's daemon connects to
-  whatever listens.
-- **The service is sandboxed:** `sentryd.service` runs the daemon with only
-  the capabilities it uses, on a read-only system except its configuration
-  and `/var/log` (see [The service's sandbox](#the-services-sandbox)).
-  OpenSnitch's unit runs it as unrestricted root.
-- **Which DNS answers name addresses:** OpenSnitch believes any DNS
-  answer it sees, from any host, asked for or not, before the input
-  firewall: one datagram from port 53 can give any address the name an
-  allow rule trusts. Sentry believes only the system's resolvers, answering
-  this host (see DNS in [Features](#features)). Hence:
+- **eBPF probes:** they track execs and forks, not exits, and don't see
+  ICMP, SCTP and raw sockets, whose processes are looked up in `/proc`.
+- **DNS** is learned from intercepted DNS answers only (of the system's
+  resolvers: see DNS in [Features](#features)).
+- **Tasks:** the downloader and IOC-scanner tasks of a tasks file are
+  skipped with a warning. A pid-monitor task ends with an error when the
+  process exits.
+- **System firewall:**
+  - The `Position` of system firewall rules is kept in the file but not
+    used: rules are applied in file order.
+  - With iptables, only the legacy `Rule` entries of `system-fw.json` are
+    applied, directly in the named chain, and they honour `Enabled`.
+  - `nft` can't express the `stop` verdict: rules using it are reported as
+    errors.
+  - Queue rules use `queue num N bypass`, which old `nft` releases (0.9.x)
+    also accept.
+- **Which DNS answers name addresses:** only the system's resolvers,
+  answering this host (see DNS in [Features](#features)). Hence:
   - a program that asks another DNS server than the system's (`dig
     @9.9.9.9 ...`) does not name the addresses it gets for the others;
   - a query to another server is matched as a connection to that server,
     not to the name it asks (in a datagram to any address, a question
     names nothing): a rule made from a prompt about such a query sees the
     address;
-  - a datagram from port 53 on its way out is matched like any connection
-    (OpenSnitch accepts it, unseen, if it looks like a DNS answer).
+  - a datagram from port 53 on its way out is matched like any connection.
 
 ## The GUI: `sentry-ui`
 
-Sentry also has its own GUI, designed for KDE Plasma and built on Qt 6 and
-Kirigami. It works with Sentry and OpenSnitch daemons alike, because it
-implements the server side of the same protocol.
+The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
 
-- **Connection prompt:** asks what to do with new connections. It offers the
-  same targets as OpenSnitch: executable, command line, host, `*.domain`,
-  IP/network, port, user and PID. Advanced conditions, durations and a
+- **Connection prompt:** asks what to do with new connections. Its targets
+  are the executable, command line, host, `*.domain`, IP/network, port,
+  user and PID. Advanced conditions, durations and a
   countdown with a default answer complete it.
 - **Events:** a live view of connections, with statistics by host,
   application, address, port, user and protocol, each opening the matching
   events.
 - **Rules:** manage rules on every node; create, edit, duplicate,
-  enable/disable, apply to other nodes, import and export in OpenSnitch's
-  format.
+  enable/disable, apply to other nodes, import and export as JSON files.
 - **Nodes:** per-daemon status, configuration, interception pause/resume,
   live system monitor, sockets view and process details.
 - **System firewall:** the nftables configuration of each node (policies,
@@ -103,7 +77,7 @@ implements the server side of the same protocol.
 ```sh
 source /opt/qt6/env.sh                 # see scripts/setup-qt6-env.sh if your distribution lacks Qt 6.8+/Kirigami 6
 cargo build --release -p sentry-ui
-./target/release/sentry-ui             # listens on unix:///tmp/osui.sock by default
+./target/release/sentry-ui             # listens on unix:///tmp/sentry-ui.sock by default
 ```
 
 On Plasma, the GUI uses the Plasma style when `qqc2-desktop-style` (KF6) is
@@ -137,7 +111,7 @@ architecture and internal API are described in
 ## Layout
 
 ```
-proto/ui.proto              gRPC protocol shared with the GUI (unchanged from upstream)
+proto/ui.proto              gRPC protocol between the daemon and the GUI
 crates/sentry-proto         generated tonic/prost bindings (protoc is vendored)
 crates/sentryd              the daemon (library + `sentryd` binary)
   src/netfilter             NFQUEUE over raw nfnetlink
@@ -187,13 +161,11 @@ scripts/install.sh uninstall    # removes them; the configuration and the rules 
 ```
 
 Run it as yourself. The programs go to `/usr/local`, the configuration to
-`/etc/opensnitchd`, and the `sentryd` service is enabled and started. The
-script never replaces a configuration file that is already there, gives the
-default rules only to a machine without a rules directory, and leaves
-`sentryd` stopped while the OpenSnitch daemon is running or enabled (the two
-cannot share the packet queue). A new configuration gets your uid in
-`Server.AllowedUIDs`: the daemon then connects to your GUI only (and to
-root's). The service runs the daemon in a sandbox (see
+`/etc/sentryd`, and the `sentryd` service is enabled and started. The
+script never replaces a configuration file that is already there, and gives
+the default rules only to a machine without a rules directory. A new
+configuration gets your uid in `Server.AllowedUIDs`: the daemon then
+connects to your GUI only (and to root's). The service runs the daemon in a sandbox (see
 [The service's sandbox](#the-services-sandbox)). With SELinux (Fedora), the
 installed files get the labels the policy sets for their place
 (`restorecon`). `scripts/install.sh --help` lists the options.
@@ -203,19 +175,19 @@ configuration):
 
 ```sh
 sudo install -m 755 target/release/sentryd /usr/local/bin/
-sudo mkdir -p /etc/opensnitchd/rules
-sudo cp data/default-config.json data/system-fw.json data/network_aliases.json /etc/opensnitchd/
-sudo cp data/rules/*.json /etc/opensnitchd/rules/
+sudo mkdir -p /etc/sentryd/rules
+sudo cp data/default-config.json data/system-fw.json data/network_aliases.json /etc/sentryd/
+sudo cp data/rules/*.json /etc/sentryd/rules/
 sudo cp data/init/sentryd.service /etc/systemd/system/
 # with SELinux (a file cp replaces keeps its label, and systemd does not
 # start a program labelled as a user's file)
-sudo restorecon -R /usr/local/bin/sentryd /etc/opensnitchd /etc/systemd/system/sentryd.service
+sudo restorecon -R /usr/local/bin/sentryd /etc/sentryd /etc/systemd/system/sentryd.service
 sudo systemctl enable --now sentryd
 ```
 
-Then start the GUI: `sentry-ui` (see [The GUI](#the-gui-sentry-ui)), or the
-OpenSnitch GUI `opensnitch-ui`. By default both listen on
-`unix:///tmp/osui.sock`, which is the address in `default-config.json`.
+Then start the GUI: `sentry-ui` (see [The GUI](#the-gui-sentry-ui)). By
+default it listens on `unix:///tmp/sentry-ui.sock`, which is the address in
+`default-config.json`.
 
 Requirements: Linux with `CONFIG_NETFILTER_NETLINK_QUEUE`, `CONFIG_INET_DIAG`
 (plus `CONFIG_INET_DIAG_DESTROY` for `reject`), and `nft` or `iptables`
@@ -237,19 +209,19 @@ logs that `ebpf` is not available and uses `/proc`.
 ## Usage
 
 ```
-sentryd [--config-file /etc/opensnitchd/default-config.json] [--rules-path DIR]
-        [--ui-socket unix:///tmp/osui.sock] [--queue-num N] [--workers 16]
+sentryd [--config-file /etc/sentryd/default-config.json] [--rules-path DIR]
+        [--ui-socket unix:///tmp/sentry-ui.sock] [--queue-num N] [--workers 16]
         [--fw-config-file FILE] [--aliases-file FILE] [--no-live-reload]
         [--log-file FILE] [--log-utc true|false] [--log-micro]
         [--debug | --warning | --important | --error] [--check-requirements]
 ```
 
-Upstream's single-dash spelling (`-debug`, `-rules-path`) is also accepted.
+The single-dash spelling (`-debug`, `-rules-path`) is also accepted.
 
 ### The GUI's address
 
 The daemon is the client of the GUI: it connects to `Server.Address`, every
-second while it isn't connected. The default address, `/tmp/osui.sock`, is
+second while it isn't connected. The default address, `/tmp/sentry-ui.sock`, is
 in a directory every user can write to, and so is an abstract socket or a
 port of `127.0.0.1`: while your GUI isn't running, another local user can
 listen there. Whoever answers the daemon sees every connection of the
@@ -264,13 +236,13 @@ or systemd's dynamic users). A refused GUI is logged once, with the uid to
 add if it is yours:
 
 ```
-not connecting to the GUI on unix:///tmp/osui.sock: uid 1001 listens there, and only root and Server.AllowedUIDs (1000) are trusted. If that GUI is yours, add 1001 to "AllowedUIDs" in the "Server" section of the configuration
+not connecting to the GUI on unix:///tmp/sentry-ui.sock: uid 1001 listens there, and only root and Server.AllowedUIDs (1000) are trusted. If that GUI is yours, add 1001 to "AllowedUIDs" in the "Server" section of the configuration
 ```
 
 On a machine where other people have accounts, list yours in
 `Server.AllowedUIDs`, or give the GUI an address in a directory only you can
-write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
-offers in its settings when the directory exists). A GUI on another machine
+write to (e.g. `unix:///run/user/1000/sentry-ui.sock`, which the GUI offers
+in its settings when the directory exists). A GUI on another machine
 can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
 
 A GUI the daemon no longer trusts (the configuration changes its address,
@@ -297,7 +269,7 @@ it, so `sentryd.service` limits what a flaw in it could do:
 
   The system calls that would use `CAP_SYS_PTRACE` beyond `/proc`, such as
   `ptrace` or `process_vm_readv`, are refused.
-- **Files:** the system is read-only, except `/etc/opensnitchd` (created if
+- **Files:** the system is read-only, except `/etc/sentryd` (created if
   needed), `/var/log` and `/run/sentryd`. Homes are read-only and devices
   hidden. The files the daemon creates, its log among them, are readable by
   root only.
@@ -306,9 +278,9 @@ it, so `sentryd.service` limits what a flaw in it could do:
   privileges, and no sockets other than unix, IP and netlink.
 
 So `Rules.Path`, `Server.LogFile` and the firewall configuration have to stay
-in `/etc/opensnitchd` or `/var/log`. Elsewhere, the daemon can't write them.
+in `/etc/sentryd` or `/var/log`. Elsewhere, the daemon can't write them.
 `/tmp` is the system's, for the GUI's default address
-(`unix:///tmp/osui.sock`).
+(`unix:///tmp/sentry-ui.sock`).
 
 Stopping the service signals the daemon alone (`KillMode=mixed`): the `nft`
 or `iptables` commands it runs as it exits, to remove its rules, are not
@@ -331,7 +303,7 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
 
 ### Configuration
 
-`default-config.json` uses the same schema as OpenSnitch. Notable keys:
+Notable keys of `default-config.json`:
 
 - `Server.Address`: GUI address: `unix:///path`, `unix-abstract:name` (also `unix:@name`) or `host:port`.
 - `Server.AllowedUIDs`: the users whose GUI the daemon connects to on a local
@@ -344,7 +316,7 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   (but those of `/dev`, such as `/dev/stderr`).
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
-  As with OpenSnitch, TLS also applies to unix sockets; the GUI's
+  TLS also applies to unix sockets; the GUI's
   certificate must then be valid for `localhost`.
 - `DefaultAction` / `DefaultDuration`: what to do when the GUI isn't connected.
 - `InterceptUnknown`: when the process of a connection can't be found,
@@ -377,7 +349,7 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   the same priority, which of the two comes first is undefined.
 - `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
   `MonitorInterval`.
-- `Rules.Path` (`/etc/opensnitchd/rules` if empty), `Rules.EnableChecksums`,
+- `Rules.Path` (`/etc/sentryd/rules` if empty), `Rules.EnableChecksums`,
   `Stats`, `Server.Loggers`, `Internal.FlushConnsOnStart`,
   `Tasks.ConfigPath`.
 

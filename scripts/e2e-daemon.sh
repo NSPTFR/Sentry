@@ -38,7 +38,7 @@ start_daemon() {
         # (ExecStart has its own quoting and expansions)
         [[ "$arg" =~ ^[[:alnum:]/._:,=+-]+$ ]] || { echo "e2e: '$arg' cannot be put in ExecStart" >&2; exit 1; }
     done
-    [[ -e /etc/opensnitchd ]] || CONFIG_DIR_CREATED=true
+    [[ -e /etc/sentryd ]] || CONFIG_DIR_CREATED=true
     DAEMON_UNIT=sentryd-e2e-$$.service
     local units=/run/systemd/system
     cp "$SENTRYD_UNIT" "$units/$DAEMON_UNIT"
@@ -70,7 +70,7 @@ EOF
     mine=$(awk '/^CapBnd:/ {print $2}' /proc/self/status)
     echo "the service's capabilities: $bounding (root's: $mine)"
     [[ "$bounding" != "$mine" ]] || DAEMON_PROBLEMS+=("the service has all of root's capabilities")
-    for path in /etc/opensnitchd /etc/opensnitchd/rules /var/log /run/sentryd "$WORK"; do
+    for path in /etc/sentryd /etc/sentryd/rules /var/log /run/sentryd "$WORK"; do
         [[ "$(mount_of "$path")" == rw ]] || DAEMON_PROBLEMS+=("the service cannot write $path ($(mount_of "$path"))")
     done
     for path in /usr /etc /home /root; do
@@ -126,7 +126,7 @@ cleanup_daemon() {
     rm -rf "/run/systemd/system/$DAEMON_UNIT" "/run/systemd/system/$DAEMON_UNIT.d"
     systemctl daemon-reload
     if $CONFIG_DIR_CREATED; then
-        rmdir /etc/opensnitchd/rules /etc/opensnitchd 2> /dev/null || true
+        rmdir /etc/sentryd/rules /etc/sentryd 2> /dev/null || true
     fi
 }
 

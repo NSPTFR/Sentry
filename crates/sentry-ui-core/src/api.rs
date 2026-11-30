@@ -1194,8 +1194,8 @@ impl Core {
                     data: json!({"name": name, "data": data}).to_string(),
                     ..Default::default()
                 };
-                // OpenSnitch daemons only reply to TASK_STOP on error: no
-                // reply means stopped.
+                // No reply in time means stopped too (a daemon may reply
+                // to TASK_STOP only on error).
                 let n = self.nodes.clone();
                 Ok(self.spawn_job(async move {
                     match n.request(&addr, ntf, TASK_STOP_WAIT).await {

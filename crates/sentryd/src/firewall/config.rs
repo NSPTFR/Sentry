@@ -312,7 +312,7 @@ mod tests {
         let chains = &cfg.system_rules[1].chains;
         assert_eq!(chains.len(), 12);
         let out = chains.iter().find(|c| c.name == "mangle_output").unwrap();
-        assert_eq!((out.table.as_str(), out.family.as_str()), ("opensnitch", "inet"));
+        assert_eq!((out.table.as_str(), out.family.as_str()), ("sentry", "inet"));
         assert_eq!(
             (out.r#type.as_str(), out.hook.as_str(), out.policy.as_str()),
             ("mangle", "output", "accept")

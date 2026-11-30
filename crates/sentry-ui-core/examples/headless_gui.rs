@@ -1,7 +1,7 @@
 //! The GUI core without Qt, answering every question automatically. Used by
 //! scripts/e2e-gui.sh to test a real daemon against the GUI protocol.
 //!
-//!   cargo run -p sentry-ui-core --example headless_gui -- unix:///tmp/osui.sock DENY_PORT
+//!   cargo run -p sentry-ui-core --example headless_gui -- unix:///tmp/sentry-ui.sock DENY_PORT
 //!
 //! Connections to DENY_PORT are denied "always" (from this executable and
 //! port); everything else is allowed once. Prints one line per answer.
@@ -13,7 +13,7 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let address = args.next().unwrap_or_else(|| "unix:///tmp/osui.sock".into());
+    let address = args.next().unwrap_or_else(|| "unix:///tmp/sentry-ui.sock".into());
     let deny_port: u64 = args.next().and_then(|p| p.parse().ok()).unwrap_or(9998);
     let dir = std::env::temp_dir().join(format!("sentry-headless-gui-{}", std::process::id()));
     let mut settings = Settings::default();

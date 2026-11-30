@@ -61,7 +61,7 @@ pub struct NodeMonitor {
 }
 
 impl NodeMonitor {
-    /// From the notification data: `{"node": "unix:/tmp/osui.sock", "interval": "5s"}`.
+    /// From the notification data: `{"node": "unix:/tmp/sentry-ui.sock", "interval": "5s"}`.
     pub fn from_data(data: &Value) -> anyhow::Result<Self> {
         let node = str_param(data, "node")
             .filter(|n| !n.is_empty())
@@ -98,8 +98,8 @@ mod tests {
 
     #[test]
     fn config() {
-        let m = NodeMonitor::from_data(&json!({"node": "unix:/tmp/osui.sock", "interval": "1s"})).unwrap();
-        assert_eq!(m.key(), "node-monitor-unix:/tmp/osui.sock");
+        let m = NodeMonitor::from_data(&json!({"node": "unix:/tmp/sentry-ui.sock", "interval": "1s"})).unwrap();
+        assert_eq!(m.key(), "node-monitor-unix:/tmp/sentry-ui.sock");
         assert_eq!(m.interval, Duration::from_secs(1));
         assert_eq!(
             NodeMonitor::from_data(&json!({"node": "n"})).unwrap().interval,

@@ -75,8 +75,6 @@ ColumnLayout {
     /// services matching the text typed).
     property var menuSuggestions: []
     readonly property bool multi: row.spec !== null && row.spec.multi !== undefined
-    /// What OpenSnitch daemons would do differently (non blocking).
-    readonly property string warning: row.raw ? "" : row.catalogue.compatibility(row.type, row.op, valueField.text)
 
     function openSuggestions() {
         row.menuSuggestions = row.catalogue.suggestionsFor(row.type, row.opts, valueField.text)
@@ -301,17 +299,6 @@ ColumnLayout {
         visible: row.error.length > 0 && (row.touched || row.showErrors)
         text: row.error
         color: Kirigami.Theme.negativeTextColor
-        wrapMode: Text.Wrap
-        font: Kirigami.Theme.smallFont
-    }
-
-    PlainLabel {
-        Layout.fillWidth: true
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 10
-        Layout.leftMargin: typeBox.visible ? typeBox.width + Kirigami.Units.smallSpacing : 0
-        visible: row.warning.length > 0
-        text: row.warning
-        color: Kirigami.Theme.neutralTextColor
         wrapMode: Text.Wrap
         font: Kirigami.Theme.smallFont
     }

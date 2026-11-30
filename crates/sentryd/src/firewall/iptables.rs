@@ -314,12 +314,12 @@ mod tests {
         assert_eq!(
             join(&dns_rule(DNS_TABLE, 0, true).args("-I")),
             "-t security -I INPUT -p udp --sport 53 -m conntrack --ctstate ESTABLISHED --ctdir REPLY \
-             -m comment --comment opensnitch-key-interception -j NFQUEUE --queue-num 0 --queue-bypass"
+             -m comment --comment sentry-key-interception -j NFQUEUE --queue-num 0 --queue-bypass"
         );
         assert_eq!(dns_rule(DNS_TABLE_FALLBACK, 0, true).table, "mangle");
         assert_eq!(
             join(&conn_rule(2, false).args("-A")),
-            "-t mangle -A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment opensnitch-key-interception \
+            "-t mangle -A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment sentry-key-interception \
              -j NFQUEUE --queue-num 2"
         );
     }
@@ -336,7 +336,7 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(
             join(&rules[0].args("-I")),
-            "-t mangle -I OUTPUT -p icmp -m comment --comment opensnitch-key-system -j ACCEPT"
+            "-t mangle -I OUTPUT -p icmp -m comment --comment sentry-key-system -j ACCEPT"
         );
 
         cfg.enabled = false;
@@ -356,7 +356,7 @@ mod tests {
         };
         assert_eq!(
             join(&system_rule(&r).unwrap().args("-D")),
-            "-t filter -D INPUT -p tcp --dport 22 -m comment --comment opensnitch-key-system \
+            "-t filter -D INPUT -p tcp --dport 22 -m comment --comment sentry-key-system \
              -j REJECT --reject-with tcp-reset"
         );
         assert!(system_rule(&FwRule {
@@ -388,19 +388,19 @@ mod tests {
     fn listing_sweep() {
         let listing = "-P PREROUTING ACCEPT
 -P OUTPUT ACCEPT
--A OUTPUT -p icmp -m comment --comment opensnitch-key-system -j ACCEPT
+-A OUTPUT -p icmp -m comment --comment sentry-key-system -j ACCEPT
 -A OUTPUT -p tcp -m comment --comment \"my rule\" -j ACCEPT
--A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment \"opensnitch-key-interception\" -j NFQUEUE --queue-num 0
+-A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment \"sentry-key-interception\" -j NFQUEUE --queue-num 0
 ";
         let all = tagged_rules("mangle", listing, None);
         assert_eq!(all.len(), 2);
         assert_eq!(
             join(&all[0]),
-            "-t mangle -D OUTPUT -p icmp -m comment --comment opensnitch-key-system -j ACCEPT"
+            "-t mangle -D OUTPUT -p icmp -m comment --comment sentry-key-system -j ACCEPT"
         );
         assert_eq!(
             join(&all[1]),
-            "-t mangle -D OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment opensnitch-key-interception \
+            "-t mangle -D OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment sentry-key-interception \
              -j NFQUEUE --queue-num 0"
         );
         assert_eq!(tagged_rules("mangle", listing, Some(SYSTEM_KEY)).len(), 1);

@@ -2,7 +2,7 @@ import QtQuick
 import org.sentry.ui
 
 // The statements of system firewall rules (system-fw.json "Expressions"),
-// encoded exactly like OpenSnitch's rule editor does:
+// encoded as follows:
 //   ports        {Name: "meta", Values: [l4proto "tcp,udp", dport|sport N]} or {Name: "tcp"…, Values: [dport|sport N]}
 //   addresses    {Name: "ip"|"ip6", Values: [daddr|saddr V]} (networks become first-last ranges)
 //   interfaces   {Name: "iifname"|"oifname", Values: [{Key: <name>, Value: ""}]}
@@ -17,10 +17,6 @@ import org.sentry.ui
 //   ether        ether [saddr|daddr MAC]
 // Op is always one of == != < > <= >= ("==" when the type has no operator).
 // Used by FirewallRuleDialog and FirewallStatementRow.
-//
-// OpenSnitch daemons support less than Sentry daemons: compatibility()
-// warns about what they ignore or reject (the node's daemon type is not
-// known reliably).
 QtObject {
     id: cat
 
@@ -70,10 +66,10 @@ QtObject {
         { value: "until", text: qsTr("Until") }
     ]
 
-    /// Suggested states; "untracked" is accepted too, for Sentry daemons.
+    /// Suggested states; "untracked" is accepted too.
     readonly property var ctStates: ["new", "established", "related", "invalid"]
     readonly property var ctStatesAll: cat.ctStates.concat(["untracked"])
-    // OpenSnitch's ICMP types (ExprICMP), per family.
+    // The ICMP types, per family.
     readonly property var icmpTypes: ["echo-request", "echo-reply", "source-quench", "destination-unreachable",
         "router-advertisement", "router-solicitation", "redirect", "time-exceeded", "info-request", "info-reply",
         "parameter-problem", "timestamp-request", "timestamp-reply", "address-mask-request", "address-mask-reply"]
@@ -116,7 +112,7 @@ QtObject {
     }
 
     readonly property string portsHint: qsTr("A port (22), a range (50000-60000), a list (80,443,8080) or a service (ssh): type part of its name, then choose it in the list of services.")
-    readonly property string ipHint: qsTr("An address (192.168.1.1), a range (192.168.1.30-192.168.1.130) or a network (192.168.1.0/24). Sentry daemons also take several, separated by commas; OpenSnitch daemons need one per statement.")
+    readonly property string ipHint: qsTr("An address (192.168.1.1), a range (192.168.1.30-192.168.1.130) or a network (192.168.1.0/24), or several, separated by commas.")
 
     /// Groups of the "Add Statement" menu.
     readonly property var groups: [
@@ -149,7 +145,7 @@ QtObject {
           hint: qsTr("Match the output interface. Regular expressions are not allowed: use * to match several interfaces (wlan*).") },
         { key: "ct-state", group: "conntrack", label: qsTr("Connection state"), op: true,
           placeholder: "established,related", multi: cat.ctStates,
-          hint: qsTr("Match the state of the connection: new, established, related, invalid (or untracked, Sentry daemons only). Separate several with commas.") },
+          hint: qsTr("Match the state of the connection: new, established, related, invalid or untracked. Separate several with commas.") },
         { key: "ct-mark", group: "conntrack", label: qsTr("Connection mark"), op: true, placeholder: "1",
           hint: qsTr("Match a conntrack mark of the connection, in decimal format.") },
         { key: "ct-set", group: "conntrack", label: qsTr("Set connection mark"), op: false, placeholder: "1",
@@ -229,24 +225,6 @@ QtObject {
             return list.map(x => ({ text: x, value: x }))
         }
         return (s.multi || s.suggestions || []).map(x => ({ text: x, value: x }))
-    }
-
-    /// What OpenSnitch daemons would do differently with this statement
-    /// (non blocking), or "".
-    function compatibility(type, op, value) {
-        const v = String(value || "").replace(/\s+/g, "")
-        const spec = cat.specOf(type)
-        if (spec && spec.op && op !== "==" && (["ct-state", "icmp", "icmpv6", "ether-daddr", "ether-saddr"].includes(type)
-                || ((type === "dport" || type === "sport") && v.indexOf(",") >= 0))) {
-            return qsTr("OpenSnitch daemons ignore this operator and match equal values instead: the rule could match the opposite. Sentry daemons apply it.")
-        }
-        if ((type === "daddr" || type === "saddr") && v.indexOf(",") >= 0) {
-            return qsTr("OpenSnitch daemons reject lists of addresses: use one address, range or network per statement (lists work with Sentry daemons only).")
-        }
-        if (type === "ct-state" && v.split(",").includes("untracked")) {
-            return qsTr("OpenSnitch daemons reject the “untracked” state (Sentry daemons only).")
-        }
-        return ""
     }
 
     // ---- decoding -------------------------------------------------------------------

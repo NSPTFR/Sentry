@@ -3,8 +3,8 @@
 //! (`system-fw.json`), keeps them loaded and removes them on exit.
 //!
 //! nftables is driven through `nft -f -`, iptables through iptables and
-//! ip6tables; every rule carries a comment (`opensnitch-key-interception` or
-//! `opensnitch-key-system`) so the ones we added can be told apart.
+//! ip6tables; every rule carries a comment (`sentry-key-interception` or
+//! `sentry-key-system`) so the ones we added can be told apart.
 
 pub mod config;
 pub mod exprs;
@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub const DEFAULT_CONFIG_FILE: &str = "/etc/opensnitchd/system-fw.json";
-pub const INTERCEPTION_KEY: &str = "opensnitch-key-interception";
-pub const SYSTEM_KEY: &str = "opensnitch-key-system";
+pub const DEFAULT_CONFIG_FILE: &str = "/etc/sentryd/system-fw.json";
+pub const INTERCEPTION_KEY: &str = "sentry-key-interception";
+pub const SYSTEM_KEY: &str = "sentry-key-system";
 
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 

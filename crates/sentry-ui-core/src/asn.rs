@@ -166,18 +166,9 @@ pub fn find(dirs: &[PathBuf]) -> Option<(PathBuf, Option<PathBuf>)> {
     Some((first(IPASN_FILE, PYASN_IPASN)?, first(NAMES_FILE, PYASN_NAMES)))
 }
 
-/// The directories searched: `own` (the settings folder), then upstream's
-/// `~/.config/opensnitch`.
+/// The directories searched: `own` (the settings folder).
 pub fn default_dirs(own: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = own.map(Path::to_path_buf).into_iter().collect();
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    if let Some(c) = config {
-        dirs.push(c.join("opensnitch"));
-    }
-    dirs
+    own.map(Path::to_path_buf).into_iter().collect()
 }
 
 enum State {

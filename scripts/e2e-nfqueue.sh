@@ -123,7 +123,7 @@ if [[ "$FW" == nftables ]]; then
     # own table), and a chain in a table of another name.
     cat > "$WORK/system-fw.json" <<'JSON'
 {"Enabled":true,"Version":1,"SystemRules":[{"Chains":[
- {"Name":"filter_input","Table":"opensnitch","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
+ {"Name":"filter_input","Table":"sentry","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
    {"Enabled":true,"Description":"closed port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9996"}]}}],"Target":"drop","TargetParameters":""},
    {"Enabled":true,"Description":"rejected address","Expressions":[{"Statement":{"Op":"","Name":"ip","Values":[{"Key":"daddr","Value":"127.0.0.5"}]}}],"Target":"reject","TargetParameters":"with tcp reset"},
    {"Enabled":true,"Description":"rejected port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9993"}]}}],"Target":"reject","TargetParameters":"with icmp type host-unreachable"}]},
@@ -153,9 +153,9 @@ case "$FW" in
 esac
 daemon_rules() {
     if [[ "$FW" == nftables ]]; then
-        nft list ruleset | grep -c opensnitch-key || true
+        nft list ruleset | grep -c sentry-key || true
     else
-        iptables-save | grep -c opensnitch-key || true
+        iptables-save | grep -c sentry-key || true
     fi
 }
 FAILED=()
@@ -253,7 +253,7 @@ if [[ "$FW" == nftables ]]; then
     nft add rule inet filter admin_input tcp dport 8443 drop
     # another tool removes the daemon's table: it is back within a second,
     # without the admin's chain being touched
-    nft delete table inet opensnitch
+    nft delete table inet sentry
     sleep 3
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
     # the daemon crashes, and starts again (as systemd restarts it). (What
@@ -312,7 +312,7 @@ fi
 if [[ "$FW" == nftables ]]; then
     AFTER=$(nft list ruleset)
     [[ "$AFTER" == *"tcp dport 8443 drop"* ]] || FAILED+=("the chain added to 'inet filter' was removed with the daemon's")
-    [[ "$AFTER" != *"table inet opensnitch"* ]] || FAILED+=("the daemon's table was left behind")
+    [[ "$AFTER" != *"table inet sentry"* ]] || FAILED+=("the daemon's table was left behind")
     # (created by the daemon that crashed, from system-fw.json)
     if nft list chain inet filter input > /dev/null 2>&1; then
         FAILED+=("the chain the crashed daemon created was left behind")

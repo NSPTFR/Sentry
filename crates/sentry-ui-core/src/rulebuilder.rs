@@ -62,9 +62,9 @@ pub fn rule_to_json(r: &pb::Rule) -> Value {
     })
 }
 
-/// A rule from its JSON (the UI's, a daemon rule file or an OpenSnitch
-/// export). Missing fields take their protobuf defaults, as in upstream's
-/// `json_format.Parse`: exports leave out the booleans that are false, so a
+/// A rule from its JSON (the UI's, a daemon rule file or an export).
+/// Missing fields take their protobuf defaults, as protobuf's JSON parsers
+/// do: exports leave out the booleans that are false, so a
 /// missing `enabled` means a disabled rule.
 pub fn rule_from_json(v: &Value) -> Result<pb::Rule, String> {
     let v = if let Some(s) = v.as_str() {
@@ -123,7 +123,7 @@ fn parse_created(v: Option<&Value>) -> i64 {
     }
 }
 
-/// A rule as OpenSnitch exports it: protobuf JSON without default values,
+/// A rule as the GUI exports it: protobuf JSON without default values,
 /// `created` as local ISO time with a literal Z, indented with 4 spaces.
 pub fn rule_to_export_json(r: &pb::Rule) -> String {
     fn op(o: &pb::Operator) -> Value {
@@ -333,9 +333,8 @@ pub fn duration_rank(d: &str) -> (u8, std::time::Duration) {
 
 // ---- prompt answers -------------------------------------------------------------
 //
-// Mirrors the OpenSnitch prompt: a main "target" (what the rule matches),
-// optional extra conditions from the advanced section, and the same rule
-// names, so rules created from either GUI look alike.
+// A main "target" (what the rule matches), optional extra conditions from
+// the advanced section, and a rule name made from them.
 
 /// What the user picked in a prompt.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

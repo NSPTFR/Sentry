@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CONFIG_FILE: &str = "/etc/opensnitchd/default-config.json";
-pub const DEFAULT_ALIASES_FILE: &str = "/etc/opensnitchd/network_aliases.json";
+pub const DEFAULT_CONFIG_FILE: &str = "/etc/sentryd/default-config.json";
+pub const DEFAULT_ALIASES_FILE: &str = "/etc/sentryd/network_aliases.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -180,7 +180,7 @@ mod tests {
     fn parses_upstream_default_config() {
         let raw = include_str!("../../../data/default-config.json");
         let c = Config::parse(raw).unwrap();
-        assert_eq!(c.server.address, "unix:///tmp/osui.sock");
+        assert_eq!(c.server.address, "unix:///tmp/sentry-ui.sock");
         assert_eq!(c.server.authentication.auth_type, "simple");
         assert_eq!(c.server.authentication.tls_options.client_auth_type, "no-client-cert");
         assert_eq!(c.default_action, "allow");
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(c.firewall, "nftables");
         assert_eq!(c.fw_options.monitor_interval, "15s");
         assert!(c.fw_options.queue_bypass);
-        assert_eq!(c.rules.path, "/etc/opensnitchd/rules/");
+        assert_eq!(c.rules.path, "/etc/sentryd/rules/");
         assert_eq!(c.stats.max_events, 250);
         assert!(c.internal.flush_conns_on_start);
         assert!(c.log_utc);

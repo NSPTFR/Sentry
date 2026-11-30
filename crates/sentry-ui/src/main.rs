@@ -1,5 +1,4 @@
-//! Sentry GUI: a KDE Plasma (Qt 6 / Kirigami) interface for Sentry and
-//! OpenSnitch daemons.
+//! Sentry GUI: a KDE Plasma (Qt 6 / Kirigami) interface for Sentry daemons.
 
 mod bridge;
 mod integration;
@@ -15,7 +14,7 @@ use std::sync::OnceLock;
 #[command(name = "sentry-ui", version, about = "Sentry application firewall GUI")]
 pub struct Args {
     /// Address daemons connect to, for this run only (the settings keep
-    /// theirs), e.g. unix:///tmp/osui.sock or 0.0.0.0:50051.
+    /// theirs), e.g. unix:///tmp/sentry-ui.sock or 0.0.0.0:50051.
     #[arg(long)]
     pub socket: Option<String>,
     /// Settings file (default: ~/.config/sentry-ui/settings.json).

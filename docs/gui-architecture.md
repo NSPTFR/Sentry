@@ -2,8 +2,8 @@
 
 The GUI (`sentry-ui`) is a KDE Plasma application built with Qt 6 and
 Kirigami, written in Rust with [cxx-qt](https://github.com/KDAB/cxx-qt) and
-QML. It is the gRPC **server** of `proto/ui.proto`: Sentry and OpenSnitch
-daemons connect to it.
+QML. It is the gRPC **server** of `proto/ui.proto`: Sentry daemons connect
+to it.
 
 ```
 crates/sentry-ui-core   Rust, no Qt: gRPC server, node state, prompts, rules,
@@ -18,10 +18,10 @@ crates/sentry-ui        the app: cxx-qt bridge (Backend, SentryListModel),
 scripts/setup-qt6-env.sh /opt/qt6      # only if your distro lacks Qt 6 / Kirigami
 source /opt/qt6/env.sh
 cargo build -p sentry-ui
-./target/debug/sentry-ui --socket unix:///tmp/osui.sock
+./target/debug/sentry-ui --socket unix:///tmp/sentry-ui.sock
 
 # A fake daemon, for development (no root needed):
-cargo run -p sentry-ui-core --example demo_daemon -- unix:///tmp/osui.sock 20
+cargo run -p sentry-ui-core --example demo_daemon -- unix:///tmp/sentry-ui.sock 20
 
 # Headless check: loads every page and dialog, fails on any QML warning
 # (but two that KDE's components give, shown all the same: cpp/app.cpp).
@@ -62,7 +62,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `app.autostart` | `{enable?}` | whether Sentry starts at login (its XDG autostart entry); with `enable`, writes (or removes) the user's entry first, and returns the new state |
 | `status` | | `{address, listening, error, serverBusy, dbFile, dbError, nodes, onlineNodes, pendingPrompts, connections, dropped, accepted, ruleHits, ruleMisses, storedEvents, rules}` (also live as `Api.status`, computed off the GUI thread and updated before the events that change it are delivered; `Api.serverError` is `error` while not listening; `serverBusy`, `Api.serverBusy`: that error is another program, or user, holding the address). `dbFile` is the database file in use (`""` in memory), `dbError` why the configured one could not be opened (events are then kept in memory) |
 | `settings.get` / `settings.set` | settings object | see `Settings` below. `settings.set` opens a new database file first and fails without saving anything if it can't (it also retries when `dbError` is set). It restarts the server only when the address, TLS files/mode or `maxMessageMiB` change. |
-| `settings.addressPresets` | | local socket addresses to suggest for `server.address`: `unix:///tmp/osui.sock`, then, as upstream, `osui.sock` in `/run/user/UID/opensnitch` and `/var/run/user/UID/opensnitch` when they exist (once if they are the same directory) |
+| `settings.addressPresets` | | local socket addresses to suggest for `server.address`: `unix:///tmp/sentry-ui.sock`, then `sentry-ui.sock` in the user's runtime directory (`/run/user/UID`, which only the user can write to) when it exists |
 | `settings.validate` | settings object | `{settings, errors, warnings, missedPrompt}`: messages keyed by field (e.g. `server.address`) |
 | `prompt.current` | | the prompt to show or `null` (see Prompt) |
 | `prompt.pause` | `{id}` | stops the countdown (user interacting) |
@@ -70,7 +70,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `prompt.answer` | answer | the rule sent to the daemon; when the daemon stopped waiting, an error and a `warning` event |
 | `node.get` | `{node}` | node object (see `nodes` rows) |
 | `node.setConfig` | `{node \| all:true, config}` | async; CHANGE_CONFIG with the daemon JSON config (keys kept in their order). A node's `config` and `logLevel` change once its daemon accepted it |
-| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). A node's `interception` changes once its daemon applied it. For a change of every online node (`all:true`, or every online node listed), the remembered state (`ui.interceptionEnabled`, with `ui.persistInterception`; a `settings` event follows) follows the nodes': paused once every online node is (never if one refused), resumed as soon as one daemon resumed. A single node's switch is not remembered, like upstream |
+| `node.interception` | `{node \| all:true, enable}` | async; ENABLE/DISABLE_INTERCEPTION (pause). A node's `interception` changes once its daemon applied it. For a change of every online node (`all:true`, or every online node listed), the remembered state (`ui.interceptionEnabled`, with `ui.persistInterception`; a `settings` event follows) follows the nodes': paused once every online node is (never if one refused), resumed as soon as one daemon resumed. A single node's switch is not remembered |
 | `node.forget` | `{node}` | removes an offline node from the list, with its rules (stored events are kept); an error for a connected node. It comes back when it connects again |
 | `rules.get` | `{node, name}` | rule |
 | `rules.exists` | `{node, name}` | `true` if the node has that rule (exact name; no error for an unknown node) |
@@ -79,7 +79,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `rules.enable` | `{node, name, enabled}` | async; ENABLE_RULE / DISABLE_RULE |
 | `rules.delete` | `{node, name}` | async; DELETE_RULE |
 | `rules.duplicate` | `{node, names: [] \| name}` | async; `{names, name, errors}` (`name`: the first copy; `errors`: one line per rule that could not be copied: unknown, invalid or refused by the daemon); saves copies named `<base>-duplicated-N`, unique among the node's rules and the copies being sent (also by earlier calls still running). An error only when no copy was made |
-| `rules.exportText` | `{node, names: []}` | text for the clipboard (upstream JSON) |
+| `rules.exportText` | `{node, names: []}` | text for the clipboard (JSON) |
 | `rules.export` | `{dir, node?, names?}` | `{exported, dir, skipped}`; files `<dir>/<node-slug>/<rule>.json`, the node folder private (0700). `skipped` lists the rules that are not exported because their name cannot be a file name (it holds a `/`, or is too long): a node does not choose where the GUI writes |
 | `rules.import` | `{dir, node? \| all}` | async; `{nodes, rules}`. The `*.json` files of `dir`, or of its only subfolder with some (the Export All layout; several: an error naming them). One CHANGE_RULE per node; when the daemon refuses some, each rule is sent again alone: the error names the refused ones, and only the accepted ones are listed |
 | `rules.fromEvent` | `{event: events row, ...answer}` | `{rule, summary, answer, targets, ipTargets}`: the rule answering that connection's prompt would create (see Prompt); missing choices take the prompt defaults. The row's `process_args` is used as stored (the arguments joined by spaces, as the daemons match `process.command`) |
@@ -91,7 +91,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `firewall.get` | `{node}` | the node's system firewall as JSON (system-fw.json keys) or `null` |
 | `firewall.save` | `{node \| all:true, firewall}` | async; RELOAD_FW_RULES with the **complete** configuration. It becomes the node's (and a `firewall` event `{node}` is published) once its daemon accepted it: a refused configuration changes nothing |
 | `firewall.setEnabled` | `{node, enable}` | async; RELOAD_FW_RULES with `Enabled` changed (accept policies restored first when disabling). Recorded step by step, as the daemon accepts each |
-| `firewall.services` | | `[{name, port, proto, text}]`: the services of this host's `/etc/services` (or `/usr/etc/services`), read once, as upstream's rule editor offers them (`text` like `ssh/22 (tcp)`), plus `wireguard/51820 (udp)`; `[]` when neither file can be read |
+| `firewall.services` | | `[{name, port, proto, text}]`: the services of this host's `/etc/services` (or `/usr/etc/services`), read once (`text` like `ssh/22 (tcp)`), plus `wireguard/51820 (udp)`; `[]` when neither file can be read |
 | `firewall.interfaces` | `{node}` | the names of this host's network interfaces when the node's daemon runs here (a unix socket, or one of this host's addresses), else `[]` (suggestions for `iifname`/`oifname`) |
 | `task.start` | `{node, name, data}` | `{task}`; results arrive as `task` events |
 | `task.stop` | `{node, task, name, data}` | async; TASK_STOP |
@@ -104,7 +104,7 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 | `state.get` | | what the pages remember: an object, `{}` at first |
 | `state.set` | `{key, value}` | remembers `value` under `key` (`null` forgets it), in `<settings name>.state.json` beside the settings file |
 | `alerts.delete` | `{ids: []}` | |
-| `alerts.export` | `{path, ids?}` | async; `{exported, path}`. Writes the alerts with these ids (every stored one without `ids`), newest first, to `path` (absolute) as CSV: a `time,node,type,priority,source,text` header, upstream's names (`ERROR`, `HIGH`, `KERNEL EVENT`, ...) and the text without the `node:` header of remote nodes. A new file is created 0600. Text that a spreadsheet would run as a formula (starting with `=`, `+`, `@`, a tab or CR, or with a `-` that is not a number and is followed by a non-letter or used with `(` or `|`) is prefixed with `'`. |
+| `alerts.export` | `{path, ids?}` | async; `{exported, path}`. Writes the alerts with these ids (every stored one without `ids`), newest first, to `path` (absolute) as CSV: a `time,node,type,priority,source,text` header, the protocol's names (`ERROR`, `HIGH`, `KERNEL EVENT`, ...) and the text without the `node:` header of remote nodes. A new file is created 0600. Text that a spreadsheet would run as a formula (starting with `=`, `+`, `@`, a tab or CR, or with a `-` that is not a number and is followed by a non-letter or used with `(` or `|`) is prefixed with `'`. |
 
 ### Rules (JSON)
 
@@ -116,13 +116,13 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
               "sensitive": false, "list": []}}
 ```
 
-- Missing fields take their protobuf defaults (as OpenSnitch exports
-  leave out false booleans): a rule without `enabled` is disabled.
+- Missing fields take their protobuf defaults (exports leave out false
+  booleans): a rule without `enabled` is disabled.
 - Actions: `allow`, `deny`, `reject`.
 - Durations: `30s`, `5m`, `15m`, `30m`, `1h`, `12h`, `until restart`, `always`,
   or any Go duration the daemons accept (`1h30m`, `1.5h`, `90s`). Not `once`:
-  that is the answer to a prompt, for that connection only; saved, sentryd
-  refuses it and OpenSnitch's daemon would apply it until it restarts.
+  that is the answer to a prompt, for that connection only, and sentryd
+  refuses a rule saved with it.
 - Simple and regexp conditions may have empty `data` (e.g. a connection
   without host name), as in the daemons.
 - Temporary rules (a Go duration) leave the rules list when their duration
@@ -167,9 +167,9 @@ The `column` param filters events on one column (e.g. `{column: "dst_host", valu
 - `text` holds search words and conditions. Words (all of them as one
   phrase, spaces included) match host, IPs, ports, process, command line,
   working directory, rule, protocol, node, uid and pid. A `key<op>value`
-  word is a condition, as in upstream's search: `dst_port>1024`,
+  word is a condition: `dst_port>1024`,
   `uid=1000`, `conn.dstport>123 AND conn.dstport<1024`, `pid=42 OR pid=43`.
-  Keys: upstream's `conn.*` keys (`conn.dsthost`, `conn.dstport`,
+  Keys: the `conn.*` keys (`conn.dsthost`, `conn.dstport`,
   `conn.srcport`, `conn.dstip`, `conn.srcip`, `conn.pid`, `conn.uid`,
   `conn.rule`, `conn.process`, `conn.process_args`, `conn.process_cwd`,
   `conn.proto`, `conn.action`, `conn.node`, `conn.time`, `node.addr`,
@@ -190,10 +190,9 @@ the deny and reject actions. `hosts` leaves out connections without a host
 name (or with the IP as host name), like the daemons' by-host counters:
 they are in `addresses`. `text` matches the aggregated value; for `users`
 of local nodes it also matches user names. `addresses` rows have `asn`, the
-network (AS) name, when a pyasn database is installed, as upstream:
+network (AS) name, when a pyasn database is installed:
 `ipasn_db.dat.gz` (pyasn IPASN format, gzipped or not) and `asnames.json`,
-looked up in the settings folder, then `~/.config/opensnitch/`, then
-python3-pyasn's `/usr/lib/python3/dist-packages/data/`. It loads in the
+looked up in the settings folder, then in python3-pyasn's `/usr/lib/python3/dist-packages/data/`. It loads in the
 background on first use; the views refresh (an `events` event) when it is
 ready.
 
@@ -284,12 +283,10 @@ An answer is:
 {id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkUid, checkSum}
 ```
 
-Rule construction mirrors OpenSnitch: same targets, same operators, same
-rule names, but where a rule would match more than the user chose:
+A rule matches no more than the user chose:
 
-- "from this command line" also requires the executable (OpenSnitch adds it
-  only when `argv[0]` is relative): a program chooses its command line, any
-  can show another's.
+- "from this command line" also requires the executable: a program chooses
+  its command line, any can show another's.
 - An AppImage's rule also requires the user (its mount point is in `/tmp`,
   where any user can make one of that name), and its regexp the program's
   name after a `/` (`.../evil-firefox` is not `firefox`).
@@ -316,7 +313,7 @@ core answers with the default action and the choices last sent to
 `defaultTarget` is one of `process_path, process_args, dst_port, dst_ip, user_id, process_id`.
 
 `server.address` is `unix:///path` (also `unix:/path`), `unix-abstract:name`
-(also upstream's `unix:@name`), `IP:port`, `[IPv6]:port`, `:port` or
+(also `unix:@name`), `IP:port`, `[IPv6]:port`, `:port` or
 `host:port` (resolved when the server starts; it listens on every address
 resolved, e.g. 127.0.0.1 and ::1 for localhost). The server error says
 whether another program holds the address (`busy`). `--socket` overrides it for
@@ -324,7 +321,7 @@ one run without being saved (`Core::set_address_override`). A unix socket
 is created with mode 0600, and only root and the GUI's user may connect to
 unix and abstract sockets (peer credentials). A path that exists and is not
 a socket is never deleted. TLS (`authType` `tls-simple` / `tls-mutual`)
-applies to every address, unix sockets included, as upstream (sentryd then
+applies to every address, unix sockets included (sentryd then
 expects a certificate valid for `localhost`). `maxMessageMiB` (4, 8, 16 or
 32; default 16) is the largest message accepted from daemons, compressed
 (gzip) messages being measured once inflated; HTTP/2

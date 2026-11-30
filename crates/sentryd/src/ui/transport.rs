@@ -188,7 +188,7 @@ pub async fn connect(address: &str, auth: &ServerAuth, trust: &Trust) -> anyhow:
             Ok(ch)
         }
         addr => {
-            // TLS applies to local sockets too (as OpenSnitch): the server
+            // TLS applies to local sockets too: the server
             // certificate must be valid for "localhost".
             let mut ep = Endpoint::from_static(if tls.is_some() {
                 "https://localhost"
@@ -237,15 +237,18 @@ mod tests {
     #[test]
     fn addresses() {
         assert_eq!(
-            parse_address("unix:///tmp/osui.sock"),
-            Address::Unix("/tmp/osui.sock".into())
+            parse_address("unix:///tmp/sentry-ui.sock"),
+            Address::Unix("/tmp/sentry-ui.sock".into())
         );
         assert_eq!(
-            parse_address("unix:/tmp/osui.sock"),
-            Address::Unix("/tmp/osui.sock".into())
+            parse_address("unix:/tmp/sentry-ui.sock"),
+            Address::Unix("/tmp/sentry-ui.sock".into())
         );
-        assert_eq!(parse_address("unix-abstract:osui"), Address::Abstract("osui".into()));
-        assert_eq!(parse_address("unix:@osui"), Address::Abstract("osui".into()));
+        assert_eq!(
+            parse_address("unix-abstract:sentry-ui"),
+            Address::Abstract("sentry-ui".into())
+        );
+        assert_eq!(parse_address("unix:@sentry-ui"), Address::Abstract("sentry-ui".into()));
         assert_eq!(parse_address("127.0.0.1:50051"), Address::Tcp("127.0.0.1:50051".into()));
     }
 

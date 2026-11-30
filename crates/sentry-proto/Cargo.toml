@@ -1,6 +1,6 @@
 [package]
 name = "sentry-proto"
-description = "gRPC protocol shared between the Sentry daemon and the OpenSnitch-compatible UI"
+description = "gRPC protocol shared between the Sentry daemon and its GUI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

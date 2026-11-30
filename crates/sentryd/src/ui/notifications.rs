@@ -367,10 +367,10 @@ mod tests {
     #[test]
     fn gui_cannot_move_the_daemons_files() {
         let mut old = Config::default();
-        old.rules.path = "/etc/opensnitchd/rules".into();
-        old.fw_options.config_path = "/etc/opensnitchd/system-fw.json".into();
+        old.rules.path = "/etc/sentryd/rules".into();
+        old.fw_options.config_path = "/etc/sentryd/system-fw.json".into();
         old.server.log_file = "/srv/custom/sentryd.log".into();
-        let file = "/etc/opensnitchd/default-config.json";
+        let file = "/etc/sentryd/default-config.json";
         let change = |f: &dyn Fn(&mut Config)| {
             let mut new = old.clone();
             f(&mut new);
@@ -384,7 +384,7 @@ mod tests {
             "{e}"
         );
         assert!(change(&|c| c.fw_options.config_path = "/etc/profile.d/x.sh".into()).is_err());
-        for ok in ["", "/dev/stdout", "/var/log/opensnitchd.log", "/var/log/sentryd.log"] {
+        for ok in ["", "/dev/stdout", "/var/log/sentryd.log", "/var/log/firewall.log"] {
             assert!(change(&|c| c.server.log_file = ok.into()).is_ok(), "{ok}");
         }
         for refused in [
