@@ -88,14 +88,20 @@ pub fn ipv6_enabled() -> bool {
 pub fn exec(bin: &str, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new(bin).args(args).output()?;
     if !out.status.success() {
-        anyhow::bail!(
-            "{} {}: {}",
-            bin,
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        anyhow::bail!("{} {}: {}", bin, args.join(" "), failure(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What a command that failed wrote on stderr, or else how it ended: one
+/// killed by a signal writes nothing.
+fn failure(out: &std::process::Output) -> String {
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if said.is_empty() {
+        out.status.to_string()
+    } else {
+        said
+    }
 }
 
 /// Runs `bin args...` feeding `stdin` to it.
@@ -115,7 +121,7 @@ pub fn exec_stdin(bin: &str, args: &[&str], stdin: &str) -> anyhow::Result<Strin
         .write_all(stdin.as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        anyhow::bail!("{}: {}", bin, String::from_utf8_lossy(&out.stderr).trim());
+        anyhow::bail!("{}: {}", bin, failure(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -278,6 +284,19 @@ pub fn kernel_release() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed command's error says what it wrote, or how it ended.
+    #[test]
+    fn command_failures() {
+        let err = |script: &str| exec("/bin/sh", &["-c", script]).unwrap_err().to_string();
+        assert_eq!(err("echo no >&2; exit 2"), "/bin/sh -c echo no >&2; exit 2: no");
+        assert_eq!(err("exit 3"), "/bin/sh -c exit 3: exit status: 3");
+        // (as nft killed with the daemon, which then left its rules)
+        assert!(err("kill -TERM $$").ends_with(": signal: 15 (SIGTERM)"));
+        let err = exec_stdin("/bin/sh", &[], "kill -TERM $$").unwrap_err().to_string();
+        assert_eq!(err, "/bin/sh: signal: 15 (SIGTERM)");
+        assert_eq!(exec_stdin("/bin/sh", &[], "echo yes").unwrap(), "yes\n");
+    }
 
     #[test]
     fn atomic_writes() {
