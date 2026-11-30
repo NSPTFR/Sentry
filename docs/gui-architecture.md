@@ -118,8 +118,10 @@ use a `SentryListModel`, or `Api.request("query", {source, params}, cb)`.
 - Missing fields take their protobuf defaults (as OpenSnitch exports
   leave out false booleans): a rule without `enabled` is disabled.
 - Actions: `allow`, `deny`, `reject`.
-- Durations: `once`, `30s`, `5m`, `15m`, `30m`, `1h`, `12h`, `until restart`, `always`,
-  or any Go duration the daemons accept (`1h30m`, `1.5h`, `90s`).
+- Durations: `30s`, `5m`, `15m`, `30m`, `1h`, `12h`, `until restart`, `always`,
+  or any Go duration the daemons accept (`1h30m`, `1.5h`, `90s`). Not `once`:
+  that is the answer to a prompt, for that connection only; saved, sentryd
+  refuses it and OpenSnitch's daemon would apply it until it restarts.
 - Simple and regexp conditions may have empty `data` (e.g. a connection
   without host name), as in the daemons.
 - Temporary rules (a Go duration) leave the rules list when their duration
@@ -281,8 +283,17 @@ An answer is:
 {id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkUid, checkSum}
 ```
 
-Rule construction mirrors OpenSnitch exactly: same targets, same operators,
-same rule names. Conditions that would add nothing are left out (one
+Rule construction mirrors OpenSnitch: same targets, same operators, same
+rule names, but where a rule would match more than the user chose:
+
+- "from this command line" also requires the executable (OpenSnitch adds it
+  only when `argv[0]` is relative): a program chooses its command line, any
+  can show another's.
+- An AppImage's rule also requires the user (its mount point is in `/tmp`,
+  where any user can make one of that name), and its regexp the program's
+  name after a `/` (`.../evil-firefox` is not `firefox`).
+
+Conditions that would add nothing are left out (one
 repeating the main target, the port of a port-less connection, an unknown
 checksum), a target with nothing to match falls back to the port, and an
 unidentified process (pid 0) has no "from this PID" target. The countdown is

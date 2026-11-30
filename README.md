@@ -16,12 +16,12 @@ keep working.
 | Area | Status |
 | --- | --- |
 | NFQUEUE packet interception | Pure Rust nfnetlink client, no `libnetfilter_queue` C dependency. Verdicts are sent by packet id, so a packet held while the user decides doesn't block the queue. |
-| Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. With Linux 5.8, other probes track execs and forks, and the daemon reads each program as it starts: a connection is given to the program that sent it even when its process exits or runs another program right after (see `ProcMonitorMethod` in [Configuration](#configuration)). The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
-| Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*`, `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
+| Process lookup | Two methods. `proc`: `NETLINK_INET_DIAG` (sock_diag) socket lookup, with `/proc/net/*` as fallback, then a scan of `/proc/<pid>/fd`. `ebpf`: kprobes on `tcp_connect`, `udp_sendmsg` and `udpv6_sendmsg` record the process of each connection before its first packet leaves, so finding it is one map lookup, also for processes that close their socket at once; what they did not see falls back to `proc`. With Linux 5.8, other probes track execs and forks, and the daemon reads each program as it starts: a connection is given to the program that sent it even when its process exits or runs another program right after (see `ProcMonitorMethod` in [Configuration](#configuration)). The probes are assembled by the daemon and fitted to the running kernel with its BTF: no BPF compiler or object files. A datagram sent from a UDP port that several sockets share (`SO_REUSEADDR`, which any user may set, as avahi-daemon does on 5353) is given to the socket of the user the kernel says sent it; if that user has several, its process is unknown, rather than the program of the oldest one. Path, args, cwd, env, uid, process tree and MD5/SHA1 checksums. Processes are cached and checked on every lookup against their start time and their program (an `exec` keeps the PID and the start time), so neither a reused PID nor a process that became another program is mistaken for the old one. |
+| Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too, as OpenSnitch's daemon does), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
-| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet opensnitch`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
+| System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one: as OpenSnitch's, which hands the kernel the reject itself, the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet opensnitch`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet opensnitch`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
 | Event loggers | syslog, remote and remote_syslog (TCP/UDP, IPv4 or IPv6), in CSV, JSON, RFC5424 or RFC3164 format. An event is always one line: separators, quotes and control characters in a value (a command line, a path) are quoted or escaped. |
 | Socket kill / conntrack flush | `SOCK_DESTROY` of the rejected connection's socket (matched by addresses and ports) for `reject` verdicts, and conntrack flush (`FlushConnsOnStart`). |
@@ -269,6 +269,15 @@ write to (e.g. `unix:///run/user/1000/opensnitch/osui.sock`, which the GUI
 offers in its settings when the directory exists). A GUI on another machine
 can't be checked that way: use TLS (`tls-simple` or `tls-mutual`).
 
+A GUI the daemon no longer trusts (the configuration changes its address,
+its authentication or `Server.AllowedUIDs`) is disconnected at once: what
+it sends afterwards, an answer to a prompt included, is ignored.
+
+Even a trusted GUI doesn't choose where the daemon writes as root: it can't
+change `Rules.Path` or `FwOptions.ConfigPath`, and sends the log
+(`Server.LogFile`) only to `/dev/stdout` or a `.log` file of `/var/log`.
+Those are set in the configuration file.
+
 ### The service's sandbox
 
 The daemon runs as root and reads what the network and every process send
@@ -321,6 +330,10 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   address (unix or abstract socket, TCP to this machine), besides root. When the list is absent or empty, the daemon trusts the user accounts
   (`UID_MIN` to `UID_MAX` of `/etc/login.defs`, 1000 to 60000 by default) and
   refuses the system accounts. See [The GUI's address](#the-guis-address).
+- `Server.LogFile`: the daemon's log (the standard output if empty). It has
+  one line per message: control characters, from a program's path for
+  instance, are escaped. A symbolic link in place of the file isn't followed
+  (but those of `/dev`, such as `/dev/stderr`).
 - `Server.Authentication`: `simple`, `tls-simple` or `tls-mutual`, with `TLSOptions`.
   `SkipVerify` isn't supported; Sentry always verifies the server certificate.
   As with OpenSnitch, TLS also applies to unix sockets; the GUI's
@@ -365,7 +378,8 @@ except `FwOptions.QueueNum`: the daemon listens on its queue from start to
 exit, and its rules keep sending the packets there (a warning says so).
 The rules are read again only when their directory changes: that drops the
 temporary ones. `--queue-num`, `--rules-path` and `--fw-config-file` stay
-over the file's values.
+over the file's values. A GUI can't change the paths the daemon writes to
+(see [The GUI's address](#the-guis-address)).
 
 ## Testing
 
@@ -416,11 +430,16 @@ its question only toward the resolver; and a query redirected to the
 resolver after the daemon (DNAT) is judged on the address it was sent to,
 while its answer still names the address. In every mode, a datagram sent
 from a raw socket, which no process's socket sent, must get the default
-action and a warning in the daemon's log, and one from port 53 that looks
-like a DNS answer must go through the rules. In `nftables` mode it also
-checks that a chain someone else added to a table the daemon created
-survives the daemon, that a system rule whose counter nft refuses (named
-`icmp`) is left out alone, and that after a crash (`SIGKILL`) the daemon
+action and a warning in the daemon's log, one from port 53 that looks
+like a DNS answer must go through the rules, and (as real root) one sent from
+a UDP port that another user's program also holds (`SO_REUSEADDR`) must be
+judged as its sender's, not that program's; with nss-systemd, a rule on the
+name of a user known through NSS only (a userdb record it adds to `/run`)
+must apply. In `nftables` mode it also checks that a chain someone else
+added to a table the daemon created survives the daemon, that a system rule
+whose counter nft refuses (named `icmp`) is left out alone, that system
+rules rejecting `with tcp reset` and `with icmp` reject the UDP and the IPv6
+traffic they match too, and that after a crash (`SIGKILL`) the daemon
 started next removes on exit the chain the crashed one created. The script
 can run without root in a user namespace, but for the crash:
 `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.

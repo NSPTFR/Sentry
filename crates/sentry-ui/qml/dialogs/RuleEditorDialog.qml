@@ -205,9 +205,12 @@ Kirigami.Dialog {
         return list
     }
     readonly property bool multiNode: root.nodes.length > 1
+    // not "once": a rule for the connection asked about only, which no
+    // daemon keeps
+    readonly property var durations: Format.durations.filter(d => d.value !== "once")
     readonly property var durationChoices: root.extraDuration.length > 0
-        ? Format.durations.concat([{ value: root.extraDuration, text: root.extraDuration }])
-        : Format.durations
+        ? root.durations.concat([{ value: root.extraDuration, text: root.extraDuration }])
+        : root.durations
     readonly property var targets: root.applyAll ? root.nodes.map(n => n.addr) : (root.node ? [root.node] : [])
 
     function nodeLabel(addr) {
@@ -277,7 +280,7 @@ Kirigami.Dialog {
         nologCheck.checked = rule.nolog === true
         root.action = rule.action || "deny"
         const d = rule.duration || "always"
-        root.extraDuration = Format.durations.some(x => x.value === d) ? "" : d
+        root.extraDuration = root.durations.some(x => x.value === d) ? "" : d
         root.duration = d
         const op = rule.operator || null
         root.loadedOperator = op

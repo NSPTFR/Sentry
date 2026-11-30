@@ -266,6 +266,10 @@ pub fn validate(r: &pb::Rule) -> Result<(), String> {
     if !DURATIONS.contains(&r.duration.as_str()) && go_duration(&r.duration).is_none() {
         return Err(format!("invalid duration \"{}\"", r.duration));
     }
+    if r.duration == "once" {
+        // (the daemons would apply it until they restart, or refuse it)
+        return Err("a \"once\" rule applies to the connection asked about only: choose another duration".into());
+    }
     validate_op(r.operator.as_ref().ok_or("the rule has no condition")?, 0)
 }
 
@@ -552,8 +556,9 @@ fn packaged_target(c: &pb::Connection) -> Option<Target> {
             format!("from {stem}*/{}", basename(path)),
             "regexp",
             "process.path",
+            // (the file name, not the end of another one)
             format!(
-                "^{}[0-9A-Za-z]+\\/.*{}$",
+                "^{}[0-9A-Za-z]+\\/(.*\\/)?{}$",
                 escape_regexp(&stem),
                 escape_regexp(basename(path))
             ),
@@ -819,7 +824,11 @@ fn build_named(
     let main_key = a.target.clone();
     let main = target_operator(&main_key, c).expect("normalize resolves the target");
 
-    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum;
+    // An AppImage is mounted in /tmp, where any user can make a directory
+    // of that name, with a program of that name: the rule is for this
+    // user's.
+    let pin_user = main_key == "appimage_path";
+    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum || pin_user;
     let base = slugify(&format!(
         "{} {} {}",
         slugify(&format!("{action} {duration}")),
@@ -849,7 +858,7 @@ fn build_named(
         list.push(op("simple", "dest.port", &c.dst_port.to_string()));
         name = slugify(&format!("{name} {}", c.dst_port));
     }
-    if a.check_uid && main_key != "user_id" {
+    if (a.check_uid || pin_user) && main_key != "user_id" {
         list.push(op("simple", "user.id", &c.user_id.to_string()));
         name = slugify(&format!("{name} {}", c.user_id));
     }
@@ -860,13 +869,11 @@ fn build_named(
         }
     }
     let mut is_list = checked;
+    // A program chooses its command line (`exec -a /usr/bin/firefox ...`):
+    // any can show this one. The executable is a condition too.
     if main.operand == "process.command" {
-        let argv0 = c.process_args.join(" ");
-        let argv0 = argv0.split(' ').next().unwrap_or("");
-        if !argv0.starts_with('/') || argv0.starts_with("/proc") {
-            is_list = true;
-            list.push(op("simple", "process.path", &c.process_path));
-        }
+        is_list = true;
+        list.push(op("simple", "process.path", &c.process_path));
     }
     let operator = if is_list || alias_selected {
         list.push(main.clone());
@@ -1085,7 +1092,18 @@ mod tests {
             ("regexp".into(), "dest.host".into(), "^(|.*\\.)google\\.com$".into())
         );
 
-        // relative argv0: the path is added and the rule becomes a list
+        // the command line: the path is added and the rule becomes a list,
+        // also with an absolute argv0 (any program can show it)
+        let mut absolute = conn();
+        absolute.process_args[0] = "/usr/bin/curl".into();
+        let r = build(&absolute, &ans("allow", "always", "process_args"), &none);
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.r#type, "list");
+        assert_eq!(
+            (o.list[0].operand.as_str(), o.list[0].data.as_str()),
+            ("process.path", "/usr/bin/curl")
+        );
+        assert_eq!(o.list[1].data, "/usr/bin/curl https://www.google.com");
         let r = build(&conn(), &ans("deny", "until restart", "process_args"), &none);
         assert_eq!(r.name, "deny-until-restart-simple-curl-https-www-google-com");
         let o = r.operator.as_ref().unwrap();
@@ -1176,6 +1194,15 @@ mod tests {
         assert_eq!(t.label, "from /tmp/.mount_Firefo*/firefox");
         let re = regex::Regex::new(&t.data).unwrap();
         assert!(re.is_match("/tmp/.mount_FirefoAb34/usr/lib/firefox"));
+        assert!(re.is_match("/tmp/.mount_FirefoAb34/firefox"));
+        assert!(!re.is_match("/tmp/.mount_FirefoAb34/usr/lib/evil-firefox"));
+        // another user can make such a mount point in /tmp: the rule is
+        // for this user's
+        let r = build(&c, &ans("allow", "always", "appimage_path"), &BTreeMap::new());
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(o.r#type, "list");
+        let operands: Vec<_> = o.list.iter().map(|o| (o.operand.as_str(), o.data.as_str())).collect();
+        assert_eq!(operands, [("user.id", "1000"), ("process.path", t.data.as_str())]);
         c.process_path = "/snap/firefox/4567/usr/lib/firefox/firefox".into();
         let t = targets(&c).into_iter().find(|t| t.key == "snap_path").unwrap();
         assert_eq!(t.label, "from /snap/firefox/*/usr/lib/firefox/firefox");
@@ -1440,6 +1467,9 @@ mod tests {
         assert_eq!(rule_from_json(&rule_to_json(&r)).unwrap(), r);
         assert!(validate(&r).is_ok());
         let mut bad = r.clone();
+        bad.duration = "once".into();
+        assert!(validate(&bad).unwrap_err().contains("\"once\""));
+        bad = r.clone();
         bad.operator = Some(op("regexp", "dest.host", "("));
         assert!(validate(&bad).is_err());
         bad.operator = Some(op("range", "dest.port", "9-1"));

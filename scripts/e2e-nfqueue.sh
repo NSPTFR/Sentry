@@ -14,6 +14,12 @@
 #    the default action, and the daemon warns about it;
 #  - a datagram from port 53 that looks like a DNS answer is a connection
 #    like any other on its way out;
+#  - (as real root) a datagram sent from a UDP port another user's program
+#    also holds (SO_REUSEADDR, as avahi-daemon on 5353) is its sender's, not
+#    that program's;
+#  - (as real root, with nss-systemd) a rule on the name of a user the
+#    system knows through NSS only (a userdb record in /run, as LDAP, sssd or
+#    systemd-homed users are) applies;
 #  - (ebpf) the processes were found by the eBPF probes, which track execs,
 #    and the rule applies to a sender that exits or execs right after sending;
 #  - (iptables, nftables) what the firewall drops is dropped whatever its
@@ -34,6 +40,8 @@
 #    still there after the daemon exits;
 #  - (nftables) a system rule whose counter nft refuses (named "icmp") is
 #    left out alone: interception and the other rules stay;
+#  - (nftables) a system rule rejecting "with tcp reset" rejects the UDP it
+#    matches too, and one rejecting "with icmp" the IPv6 traffic;
 #  - (nftables, as real root) after a crash, the daemon started next removes
 #    on exit the chain the crashed one created.
 set -euo pipefail
@@ -43,7 +51,32 @@ METHOD=${3:-proc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
 source "$HERE/e2e-daemon.sh"
-trap 'cleanup_daemon; rm -rf "$WORK"' EXIT
+# a user known through NSS only (see add_nss_user)
+NSS_USER=sentry-e2e-nss NSS_UID=61999 USERDB=
+remove_nss_user() {
+    [[ -n "$USERDB" ]] || return 0
+    rm -f "/run/userdb/$NSS_USER.user" "/run/userdb/$NSS_UID.user"
+    if [[ "$USERDB" == created ]]; then
+        rmdir /run/userdb 2> /dev/null || true
+    fi
+    USERDB=
+}
+trap 'cleanup_daemon; remove_nss_user; rm -rf "$WORK"' EXIT
+# add_nss_user: a userdb record in /run, which nss-systemd reads, as the
+# system knows LDAP, sssd or systemd-homed users: not in /etc/passwd. Real
+# root only, with nss-systemd; fails otherwise.
+add_nss_user() {
+    [[ -w /run ]] && grep -qE '^passwd:.*\bsystemd\b' /etc/nsswitch.conf || return 1
+    ! getent passwd "$NSS_USER" > /dev/null || return 1
+    USERDB=files
+    if [[ ! -d /run/userdb ]]; then
+        mkdir /run/userdb
+        USERDB=created
+    fi
+    printf '{"userName":"%s","uid":%d,"gid":%d}\n' "$NSS_USER" "$NSS_UID" "$NSS_UID" > "/run/userdb/$NSS_USER.user"
+    ln -s "$NSS_USER.user" "/run/userdb/$NSS_UID.user"
+    getent passwd "$NSS_USER" > /dev/null || { remove_nss_user; return 1; }
+}
 mkdir "$WORK/rules"
 cat > "$WORK/config.json" <<JSON
 {"Server":{"Address":"unix://$WORK/no-gui.sock"},"DefaultAction":"allow","DefaultDuration":"once",
@@ -76,6 +109,14 @@ cat > "$WORK/rules/005-deny-10.99.0.21-53.json" <<'JSON'
    {"type":"simple","operand":"dest.ip","data":"10.99.0.21","sensitive":false},
    {"type":"simple","operand":"dest.port","data":"53","sensitive":false}]}}
 JSON
+if add_nss_user; then
+    cat > "$WORK/rules/006-deny-nss-user.json" <<JSON
+{"name":"006-deny-nss-user","enabled":true,"action":"deny","duration":"always",
+ "operator":{"type":"simple","operand":"user.name","data":"$NSS_USER","sensitive":false}}
+JSON
+else
+    echo "no user can be added through NSS (real root and nss-systemd): that check is skipped"
+fi
 echo '{}' > "$WORK/aliases.json"
 if [[ "$FW" == nftables ]]; then
     # The user's firewall: udp/9996 is closed (in the chain of the daemon's
@@ -83,7 +124,9 @@ if [[ "$FW" == nftables ]]; then
     cat > "$WORK/system-fw.json" <<'JSON'
 {"Enabled":true,"Version":1,"SystemRules":[{"Chains":[
  {"Name":"filter_input","Table":"opensnitch","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
-   {"Enabled":true,"Description":"closed port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9996"}]}}],"Target":"drop","TargetParameters":""}]},
+   {"Enabled":true,"Description":"closed port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9996"}]}}],"Target":"drop","TargetParameters":""},
+   {"Enabled":true,"Description":"rejected address","Expressions":[{"Statement":{"Op":"","Name":"ip","Values":[{"Key":"daddr","Value":"127.0.0.5"}]}}],"Target":"reject","TargetParameters":"with tcp reset"},
+   {"Enabled":true,"Description":"rejected port","Expressions":[{"Statement":{"Op":"","Name":"udp","Values":[{"Key":"dport","Value":"9993"}]}}],"Target":"reject","TargetParameters":"with icmp type host-unreachable"}]},
  {"Name":"input","Table":"filter","Family":"inet","Priority":"","Type":"filter","Hook":"input","Policy":"accept","Rules":[
    {"Enabled":true,"Description":"ssh","Expressions":[{"Statement":{"Op":"","Name":"tcp","Values":[{"Key":"dport","Value":"22"}]}}],"Target":"accept","TargetParameters":""}]}
 ]}]}
@@ -165,6 +208,24 @@ expect "$(as_user python3 -I - 9998 < "$HERE/udp_test.py")" BLOCKED
 expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 53 dnsanswer)" BLOCKED
 # no process sent it: the rule on python can't apply
 expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 0 raw)" DELIVERED
+# perl, as nobody, holds the port python sends from: the datagram is
+# python's (rule 001), not perl's (users have no uid 65534 in a user
+# namespace)
+if setpriv --reuid=65534 --regid=65534 --clear-groups true 2> /dev/null; then
+    setpriv --reuid=65534 --regid=65534 --clear-groups perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "0.0.0.0", LocalPort => 5353, Proto => "udp", ReuseAddr => 1)
+            or die "binding 5353: $!";
+        sleep 30' &
+    HOLDER=$!
+    sleep 0.5
+    expect "$(python3 "$HERE/udp_test.py" 9998 127.0.0.1 5353 shared)" BLOCKED
+    kill "$HOLDER" 2> /dev/null || true
+fi
+if [[ -n "$USERDB" ]]; then
+    # what nobody sends there is delivered: rule 006 denies this user
+    echo "as $NSS_USER, known through NSS only:"
+    expect "$(setpriv --reuid=$NSS_UID --regid=$NSS_UID --clear-groups python3 -I - 9997 < "$HERE/udp_test.py")" BLOCKED
+fi
 if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
     expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 53)" BLOCKED
@@ -181,6 +242,13 @@ if [[ "$FW" != none ]]; then
         FAILED+=("no warning about the changed QueueNum")
 fi
 if [[ "$FW" == nftables ]]; then
+    # rejected "with tcp reset": nft adds "meta l4proto tcp" to that rule;
+    # "with icmp": "meta nfproto ipv4". The rest is rejected too
+    expect "$(python3 "$HERE/udp_test.py" 9997 127.0.0.5)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 9993)" BLOCKED
+    if python3 -c 'import socket; socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).bind(("::1", 0))' 2> /dev/null; then
+        expect "$(python3 "$HERE/udp_test.py" 9993 ::1)" BLOCKED
+    fi
     nft add chain inet filter admin_input '{ type filter hook input priority 10; policy accept; }'
     nft add rule inet filter admin_input tcp dport 8443 drop
     # another tool removes the daemon's table: it is back within a second,

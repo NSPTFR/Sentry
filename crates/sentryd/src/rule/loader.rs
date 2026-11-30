@@ -378,8 +378,16 @@ impl Loader {
         self.replace(rule, save_to_disk)
     }
 
-    /// Adds or replaces a rule by name.
+    /// Adds or replaces a rule by name. Not a "once" rule: it is for the
+    /// connection it answered, and never stored (it would apply to every
+    /// connection until the daemon restarts).
     pub fn replace(&self, mut rule: Rule, save_to_disk: bool) -> anyhow::Result<Rule> {
+        if rule.duration == ONCE {
+            anyhow::bail!(
+                "rule {}: a \"once\" rule applies to the connection asked about only, choose another duration",
+                rule.name
+            );
+        }
         Self::prepare(&mut rule).map_err(|e| anyhow::anyhow!(e))?;
         if save_to_disk {
             rule.updated = crate::core::now_rfc3339();
@@ -533,11 +541,16 @@ mod tests {
         l.delete(&r.name).unwrap();
         assert!(!file.exists());
         assert_eq!(l.num_rules(), 1);
-        // once rules are never stored
+        // once rules are never stored: an answer's is used once, a GUI's
+        // change is refused
         let mut once = rule("tmp", ALLOW, false, OP_DST_PORT, "1");
         once.duration = ONCE.into();
-        l.add(once, false).unwrap();
+        l.add(once.clone(), false).unwrap();
         assert_eq!(l.num_rules(), 1);
+        let e = l.replace(once, true).unwrap_err().to_string();
+        assert!(e.contains("\"once\""), "{e}");
+        assert_eq!(l.num_rules(), 1);
+        assert!(!dir.path().join("tmp.json").exists());
     }
 
     #[test]

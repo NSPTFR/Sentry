@@ -198,6 +198,26 @@ impl Plan {
         let name = exprs::ident(chain.name.trim(), "chain name")?;
         let base = chain_base(chain).map_err(|e| format!("{e} (chain {name})"))?;
 
+        // The interception chains are the daemon's: one defined elsewhere
+        // (another hook, a NAT or regular chain) took the queue rules there,
+        // and the DNS answers' before the filter chains.
+        let daemons = match name {
+            CHAIN_MANGLE_OUTPUT => Some(("output", None)),
+            CHAIN_DNS_INPUT => Some(("input", Some(DNS_INPUT_PRIORITY.to_string()))),
+            _ => None,
+        };
+        if let Some((hook, priority)) = daemons.filter(|_| table == TableId::opensnitch()) {
+            let fits = base.as_ref().is_some_and(|b| {
+                b.ctype == "filter" && b.hook == hook && priority.as_ref().is_none_or(|p| *p == b.priority)
+            });
+            if !fits {
+                let priority = priority.map(|p| format!(", priority {p}")).unwrap_or_default();
+                return Err(format!(
+                    "chain {name} of table {table} holds the interception rules: it can only be defined as a filter chain of hook {hook}{priority}"
+                ));
+            }
+        }
+
         let mut rules = Vec::new();
         for r in chain.rules.iter().filter(|r| r.enabled) {
             let id = if r.uuid.is_empty() {
@@ -206,13 +226,18 @@ impl Plan {
                 r.uuid.clone()
             };
             match exprs::rule(r, &family) {
-                Ok(Some(t)) => rules.push(RulePlan {
-                    n: self.next(),
-                    text: t.text,
-                    key: SYSTEM_KEY,
-                    id,
-                    counters: t.counters,
-                }),
+                Ok(Some(t)) => {
+                    // (the same id: an error names that rule)
+                    for text in std::iter::once(t.text).chain(t.rest) {
+                        rules.push(RulePlan {
+                            n: self.next(),
+                            text,
+                            key: SYSTEM_KEY,
+                            id: id.clone(),
+                            counters: t.counters.clone(),
+                        });
+                    }
+                }
                 Ok(None) => crate::debug!("nftables: rule without expressions skipped ({})", id),
                 Err(e) => self.errors.push(format!("{e} ({id})")),
             }
@@ -288,14 +313,17 @@ pub fn chain_base(chain: &FwChain) -> Result<Option<BaseChain>, String> {
     if ctype.is_empty() && hook.is_empty() {
         return Ok(None);
     }
+    // (not taken for another one: a hook "inptu" became output)
+    if !CHAIN_TYPES.contains(&ctype.as_str()) {
+        return Err(format!("invalid chain type: {:?}", chain.r#type));
+    }
+    if !HOOKS.contains(&hook.as_str()) {
+        return Err(format!("invalid chain hook: {:?}", chain.hook));
+    }
     let (priority, kind) = priority(&family, &ctype, &hook).ok_or(format!(
         "invalid system firewall combination: {}, {}",
         chain.r#type, chain.hook
     ))?;
-    let hook = match hook.as_str() {
-        "input" | "prerouting" | "postrouting" | "forward" | "ingress" => hook,
-        _ => "output".to_string(),
-    };
     let priority = match chain.priority.trim() {
         "" => priority.to_string(),
         p if p.parse::<i32>().is_ok() || PRIORITY_NAMES.contains(&p) => p.to_string(),
@@ -313,6 +341,20 @@ pub fn chain_base(chain: &FwChain) -> Result<Option<BaseChain>, String> {
         policy,
     }))
 }
+
+/// The chain types of system-fw.json ("" is filter).
+const CHAIN_TYPES: &[&str] = &[
+    "",
+    "filter",
+    "mangle",
+    "raw",
+    "conntrack",
+    "natdest",
+    "natsource",
+    "security",
+    "selinux",
+];
+const HOOKS: &[&str] = &["input", "output", "prerouting", "postrouting", "forward", "ingress"];
 
 /// https://wiki.nftables.org/wiki-nftables/index.php/Netfilter_hooks#Priority_within_hook
 fn priority(family: &str, ctype: &str, hook: &str) -> Option<(i32, &'static str)> {
@@ -1135,6 +1177,79 @@ table inet opensnitch {
         assert!(!s.text.contains("bypass"));
     }
 
+    /// A reject that nft narrows is followed by the rule for the rest, in
+    /// the daemon's table and in another one.
+    #[test]
+    fn a_reject_and_its_rest() {
+        let mut r = rule("r", "ip", &[("saddr", "203.0.113.0/24")], "reject");
+        r.target_parameters = "with tcp reset".to_string();
+        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        own.rules.push(r.clone());
+        let mut other = chain("input", "filter", "inet", "filter", "input");
+        other.rules.push(r);
+        let plan = Plan::new(Some(&config(vec![own, other])), None);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        let lines: Vec<&str> = s.text.lines().map(str::trim).collect();
+        let at = |l: String| {
+            lines
+                .iter()
+                .position(|x| *x == l)
+                .unwrap_or_else(|| panic!("{l} not in {}", s.text))
+        };
+        let (reset, rest) = (
+            "ip saddr 203.0.113.0/24 reject with tcp reset",
+            "ip saddr 203.0.113.0/24 reject",
+        );
+        let key = format!("comment \"{SYSTEM_KEY}\"");
+        assert!(at(format!("{reset} {key}")) < at(format!("{rest} {key}")));
+        // (inserted at the top: the last one first)
+        let insert = "insert rule inet filter input";
+        assert!(at(format!("{insert} {rest} {key}")) < at(format!("{insert} {reset} {key}")));
+    }
+
+    /// The configuration cannot move the interception chains: to another
+    /// hook, a NAT or regular chain, or the DNS answers' before the filter
+    /// chains.
+    #[test]
+    fn interception_chains_stay_the_daemons() {
+        let plan = |c: FwChain| Plan::new(Some(&config(vec![c])), Some((0, true)));
+        // as the default configuration defines mangle_output
+        let ok = plan(chain("mangle_output", "opensnitch", "inet", "mangle", "output"));
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        let mut dns = chain("dns_input", "opensnitch", "inet", "filter", "input");
+        dns.priority = "75".to_string();
+        assert!(plan(dns.clone()).errors.is_empty());
+        dns.priority = "-150".to_string();
+        for c in [
+            chain("mangle_output", "opensnitch", "inet", "mangle", "input"),
+            chain("mangle_output", "opensnitch", "inet", "natdest", "output"),
+            chain("mangle_output", "opensnitch", "inet", "", ""),
+            chain("dns_input", "opensnitch", "inet", "filter", "output"),
+            chain("dns_input", "opensnitch", "inet", "mangle", "input"),
+            dns,
+        ] {
+            let name = c.name.clone();
+            let p = plan(c);
+            assert!(
+                p.errors.len() == 1 && p.errors[0].contains("holds the interception rules"),
+                "{:?}",
+                p.errors
+            );
+            let hook = p
+                .chains()
+                .find(|c| c.name == name)
+                .and_then(|c| c.base.clone())
+                .unwrap()
+                .hook;
+            assert_eq!(hook, if name == "dns_input" { "input" } else { "output" });
+        }
+        // a chain of that name in another table is another chain
+        assert!(plan(chain("mangle_output", "mytable", "inet", "filter", "input"))
+            .errors
+            .is_empty());
+    }
+
     #[test]
     fn default_config_plan() {
         let cfg = SystemConfig::parse(SYSTEM_FW).unwrap();
@@ -1298,7 +1413,17 @@ table inet opensnitch {
         assert_eq!(base("bridge", "filter", "forward"), b("filter", "forward", -200));
         assert_eq!(base("netdev", "filter", "ingress"), b("filter", "ingress", 0));
         assert_eq!(base("inet", "Filter", "OUTPUT"), b("filter", "output", 0));
-        assert_eq!(base("inet", "filter", "egress"), b("filter", "output", 0));
+        // an unknown hook or type is an error, not output or filter: a chain
+        // "inptu" with policy drop dropped all outgoing traffic
+        for (ctype, hook) in [
+            ("filter", "inptu"),
+            ("filter", "egress"),
+            ("filter", ""),
+            ("filtre", "input"),
+        ] {
+            let e = chain_base(&chain("c", "t", "inet", ctype, hook)).unwrap_err();
+            assert!(e.starts_with("invalid chain"), "{e}");
+        }
 
         let mut c = chain("c", "t", "inet", "filter", "input");
         c.priority = "-5".to_string();

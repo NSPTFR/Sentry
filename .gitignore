@@ -2,3 +2,4 @@
 **/*.rs.bk
 /.claude/worktrees
 /crates/sentry-ui/.qmlls.ini
+__pycache__/

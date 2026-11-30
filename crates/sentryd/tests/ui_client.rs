@@ -31,21 +31,30 @@ struct State {
 
 type NotificationTx = mpsc::Sender<Result<pb::Notification, Status>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct FakeUi {
     state: Arc<Mutex<State>>,
     to_daemon: Arc<Mutex<Option<NotificationTx>>>,
+    /// How long the user takes to answer.
+    ask_delay: Arc<Mutex<Duration>>,
+    /// How long the next ping takes to be answered.
+    ping_delay: Arc<Mutex<Duration>>,
 }
 
 #[tonic::async_trait]
 impl Ui for FakeUi {
     async fn ping(&self, req: Request<pb::PingRequest>) -> Result<Response<pb::PingReply>, Status> {
         self.state.lock().unwrap().pings += 1;
+        let delay = std::mem::take(&mut *self.ping_delay.lock().unwrap());
+        tokio::time::sleep(delay).await;
         Ok(Response::new(pb::PingReply { id: req.get_ref().id }))
     }
 
     async fn ask_rule(&self, req: Request<pb::Connection>) -> Result<Response<pb::Rule>, Status> {
         let con = req.into_inner();
+        self.state.lock().unwrap().asked.push(con.clone());
+        let delay = *self.ask_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let rule = pb::Rule {
             name: format!("allow-{}", con.process_path.replace('/', "-")),
             enabled: true,
@@ -59,7 +68,6 @@ impl Ui for FakeUi {
             }),
             ..Default::default()
         };
-        self.state.lock().unwrap().asked.push(con);
         Ok(Response::new(rule))
     }
 
@@ -110,6 +118,78 @@ async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+/// Serves `ui` on the unix socket `sock`.
+fn serve(ui: &FakeUi, sock: &std::path::Path) {
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let server = UiServer::new(ui.clone()).accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(server)
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+}
+
+/// A configuration with the GUI on the unix socket `sock`.
+fn gui_config(sock: &std::path::Path, rules_dir: &std::path::Path) -> String {
+    serde_json::json!({
+        "Server": {"Address": format!("unix://{}", sock.display())},
+        "DefaultAction": "allow",
+        "DefaultDuration": "once",
+        "ProcMonitorMethod": "proc",
+        "LogLevel": 3,
+        "Firewall": "none",
+        "Rules": {"Path": rules_dir.to_str().unwrap()},
+    })
+    .to_string()
+}
+
+async fn start_client(cfg_file: &std::path::Path) -> (Arc<Client>, Arc<Loader>) {
+    let rules = Loader::new(false);
+    let loggers = Arc::new(LoggerManager::new());
+    let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
+    let handle = tokio::runtime::Handle::current();
+    let cfg = cfg_file.to_str().unwrap().to_string();
+    let r = rules.clone();
+    let client =
+        tokio::task::spawn_blocking(move || Client::new(handle, "", StartOptions::default(), &cfg, stats, r, loggers))
+            .await
+            .unwrap();
+    (client, rules)
+}
+
+fn curl_connection() -> Connection {
+    let mut p = Process::empty(4242, "curl");
+    p.path = "/usr/bin/curl".into();
+    Connection::new(
+        "tcp",
+        "10.0.0.2".parse().unwrap(),
+        40000,
+        "1.1.1.1".parse().unwrap(),
+        443,
+        Arc::new(p),
+    )
+}
+
+fn change_rule(id: u64, name: &str) -> pb::Notification {
+    pb::Notification {
+        id,
+        r#type: pb::Action::ChangeRule as i32,
+        rules: vec![pb::Rule {
+            name: name.into(),
+            enabled: true,
+            action: "allow".into(),
+            duration: "always".into(),
+            operator: Some(pb::Operator {
+                r#type: "simple".into(),
+                operand: "true".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_talks_to_gui() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,10 +212,7 @@ async fn client_talks_to_gui() {
     )
     .unwrap();
 
-    let ui = FakeUi {
-        state: Arc::default(),
-        to_daemon: Arc::default(),
-    };
+    let ui = FakeUi::default();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let server = UiServer::new(ui.clone()).accept_compressed(tonic::codec::CompressionEncoding::Gzip);
     tokio::spawn(
@@ -340,6 +417,38 @@ async fn client_talks_to_gui() {
     let saved = std::fs::read_to_string(&cfg_file).unwrap();
     assert!(saved.contains("\"audit\"") && saved.contains("\"once\""), "{saved}");
     assert_eq!(client.default_duration(), "once");
+
+    // A GUI cannot move the files the daemon writes: refused, not saved.
+    let elsewhere = dir.path().join("elsewhere");
+    let moved = |id: u64, key: &str, path: &str| {
+        let mut cfg: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let (section, key) = key.split_once('.').unwrap();
+        cfg[section][key] = path.into();
+        cfg["DefaultDuration"] = "always".into();
+        pb::Notification {
+            id,
+            r#type: pb::Action::ChangeConfig as i32,
+            data: cfg.to_string(),
+            ..Default::default()
+        }
+    };
+    for (id, key, path) in [
+        (18, "Rules.Path", elsewhere.to_str().unwrap()),
+        (19, "Server.LogFile", elsewhere.join("ld.so.preload").to_str().unwrap()),
+    ] {
+        tx.send(Ok(moved(id, key, path))).await.unwrap();
+        wait_for("change config reply", || {
+            ui.state.lock().unwrap().replies.iter().any(|r| r.id == id)
+        })
+        .await;
+        let s = ui.state.lock().unwrap();
+        let r = s.replies.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(r.code, pb::NotificationReplyCode::Error as i32, "{key} moved");
+        assert!(r.data.contains(key), "{}", r.data);
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), saved);
+    assert_eq!(client.default_duration(), "once");
+    assert!(!elsewhere.exists());
     // The GUI has the configurations it sent: saving them does not subscribe
     // again (an OpenSnitch GUI would re-add the node each time). An edit of
     // the file does, once, so the GUI edits a current copy.
@@ -476,5 +585,120 @@ async fn config_changes_keep_the_rules() {
     assert_eq!(names(), ["001-from-file", "002-answered"]);
     assert_eq!(rules.path(), rules_path.to_str().unwrap());
 
+    client.close();
+}
+
+/// A GUI the daemon drops (here: the configuration moves the GUI elsewhere;
+/// or no longer trusts its user, or wants another certificate) loses
+/// control at once: no notification on its stream, still open, applies,
+/// nor its answer to a question asked before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_gui_loses_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ui.sock");
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(&cfg_file, gui_config(&sock, &rules_dir)).unwrap();
+    let ui = FakeUi::default();
+    *ui.ask_delay.lock().unwrap() = Duration::from_secs(1);
+    serve(&ui, &sock);
+    let (client, rules) = start_client(&cfg_file).await;
+    client.connect();
+    wait_for("connected", || client.connected()).await;
+    wait_for("notification stream", || ui.to_daemon.lock().unwrap().is_some()).await;
+    let tx = ui.to_daemon.lock().unwrap().clone().unwrap();
+    tx.send(Ok(change_rule(1, "000-while-connected"))).await.unwrap();
+    wait_for("a rule from the GUI", || rules.get("000-while-connected").is_some()).await;
+
+    let c = client.clone();
+    let answer = tokio::task::spawn_blocking(move || c.ask(&curl_connection()));
+    wait_for("the question", || !ui.state.lock().unwrap().asked.is_empty()).await;
+    let moved = Config::parse(&gui_config(&dir.path().join("elsewhere.sock"), &rules_dir)).unwrap();
+    client.apply_configuration(true, moved).unwrap();
+    assert!(!client.connected());
+    for id in 2..=4 {
+        let _ = tx.send(Ok(change_rule(id, "000-after"))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(answer.await.unwrap().is_none(), "the answer of a GUI dropped");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rules.get("000-after").is_none());
+    assert!(!rules_dir.join("000-after.json").exists());
+    assert!(ui.state.lock().unwrap().replies.iter().all(|r| r.id < 2));
+    client.close();
+}
+
+/// The configuration moves the GUI while the daemon is dialling it (the old
+/// GUI is slow to answer): the daemon ends at the new address, not at the
+/// one dialled with the previous settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gui_moved_while_dialled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old_sock, new_sock) = (dir.path().join("old.sock"), dir.path().join("new.sock"));
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(&cfg_file, gui_config(&old_sock, &rules_dir)).unwrap();
+    let (old_gui, new_gui) = (FakeUi::default(), FakeUi::default());
+    *old_gui.ping_delay.lock().unwrap() = Duration::from_millis(800);
+    serve(&old_gui, &old_sock);
+    serve(&new_gui, &new_sock);
+    let (client, _rules) = start_client(&cfg_file).await;
+    client.connect();
+    wait_for("the old GUI dialled", || old_gui.state.lock().unwrap().pings > 0).await;
+    let moved = Config::parse(&gui_config(&new_sock, &rules_dir)).unwrap();
+    client.apply_configuration(true, moved).unwrap();
+    wait_for("the new GUI", || new_gui.state.lock().unwrap().subscriptions == 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(client.connected());
+    assert_eq!(old_gui.state.lock().unwrap().subscriptions, 0);
+    assert_eq!(new_gui.state.lock().unwrap().subscriptions, 1);
+    client.close();
+}
+
+/// The configuration moves the GUI, with other settings (TLS, which that
+/// GUI does not speak), and a step of the change is slow (here: the tasks
+/// file is a pipe, read once written to). The new address is never dialled
+/// with the previous settings: not during the change, nor after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gui_moved_with_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old_sock, new_sock) = (dir.path().join("old.sock"), dir.path().join("new.sock"));
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    std::fs::write(&cfg_file, gui_config(&old_sock, &rules_dir)).unwrap();
+    let new_gui = FakeUi::default();
+    serve(&new_gui, &new_sock);
+    let (client, _rules) = start_client(&cfg_file).await;
+    client.connect();
+
+    let tasks = dir.path().join("tasks.json");
+    let path = std::ffi::CString::new(tasks.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut moved: serde_json::Value = serde_json::from_str(&gui_config(&new_sock, &rules_dir)).unwrap();
+    moved["Server"]["Authentication"] = serde_json::json!({
+        "Type": "tls-simple",
+        "TLSOptions": {"CACert": dir.path().join("ca.pem").to_str().unwrap()},
+    });
+    moved["Tasks"] = serde_json::json!({"ConfigPath": tasks.to_str().unwrap()});
+    let moved = Config::parse(&moved.to_string()).unwrap();
+    let c = client.clone();
+    let change = tokio::task::spawn_blocking(move || c.apply_configuration(true, moved));
+    // (the daemon dials every second)
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let during = new_gui.state.lock().unwrap().subscriptions;
+    let t = tasks.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(t, "[]"))
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = change.await.unwrap();
+    assert_eq!(during, 0, "dialled during the change, with the previous settings");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(new_gui.state.lock().unwrap().subscriptions, 0);
+    assert!(!client.connected());
     client.close();
 }
