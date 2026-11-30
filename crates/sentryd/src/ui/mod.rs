@@ -445,8 +445,8 @@ impl Client {
                 }
                 // The GUI edits its copy of the file: keep it current, but
                 // only when the text changed (not for the GUI's own changes,
-                // nor for the second event of a save, e.g. its chmod), as an
-                // OpenSnitch GUI re-adds the node on every Subscribe.
+                // nor for the second event of a save, e.g. its chmod), as a
+                // GUI may re-add the node on every Subscribe.
                 if reload && self.note_config_sent(&raw) {
                     self.resubscribe();
                 }

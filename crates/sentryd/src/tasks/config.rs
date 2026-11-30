@@ -1,7 +1,7 @@
 //! The tasks file (port of `tasks/config`):
 //!
 //! ```json
-//! {"tasks": [{"name": "looper", "enabled": true, "configfile": "/etc/opensnitchd/tasks/looper/looper.json"}]}
+//! {"tasks": [{"name": "looper", "enabled": true, "configfile": "/etc/sentryd/tasks/looper/looper.json"}]}
 //! ```
 //!
 //! `name` is the type of the task, and each config file describes one
@@ -12,7 +12,7 @@ use super::field;
 use serde_json::Value;
 use std::path::Path;
 
-pub const DEFAULT_CFG_FILE: &str = "/etc/opensnitchd/tasks/tasks.json";
+pub const DEFAULT_CFG_FILE: &str = "/etc/sentryd/tasks/tasks.json";
 
 /// An entry of the tasks list.
 #[derive(Debug, Clone, PartialEq, Eq)]

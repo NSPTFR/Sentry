@@ -29,7 +29,7 @@ if [[ -n "$SENTRYD_UNIT" ]]; then
     chown -R 65534:65534 "$WORK/gui"
     ALLOWED=',"AllowedUIDs":[65534]'
 fi
-SOCK="unix://$WORK/gui/osui.sock"
+SOCK="unix://$WORK/gui/sentry-ui.sock"
 cat > "$WORK/config.json" <<JSON
 {"Server":{"Address":"$SOCK"$ALLOWED},"DefaultAction":"allow","DefaultDuration":"once",
  "ProcMonitorMethod":"proc","LogLevel":0,"Firewall":"none","Rules":{"Path":"$WORK/rules"}}

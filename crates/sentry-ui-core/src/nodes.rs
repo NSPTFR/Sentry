@@ -16,10 +16,6 @@ pub type NotificationTx = mpsc::Sender<Result<pb::Notification, Status>>;
 /// Key used for daemons connected through a unix socket.
 pub const LOCAL_ADDR: &str = "unix:/local";
 
-/// Notification ids must be above 10000 for OpenSnitch daemons to reply to
-/// tasks.
-pub const MIN_NOTIFICATION_ID: u64 = 10_001;
-
 #[derive(Debug, Clone, Default)]
 pub struct Node {
     pub addr: String,
@@ -244,12 +240,9 @@ impl Nodes {
                 reserved: HashSet::new(),
             })),
             bus,
-            // OpenSnitch daemons post the results of tasks whose id is not
-            // above 10000 as alerts; a microsecond timestamp (like upstream)
-            // also keeps ids unique across restarts, as tasks can outlive us.
-            next_id: Arc::new(AtomicU64::new(
-                (chrono::Utc::now().timestamp_micros() as u64).max(MIN_NOTIFICATION_ID),
-            )),
+            // A microsecond timestamp keeps ids unique across restarts, as
+            // tasks can outlive us.
+            next_id: Arc::new(AtomicU64::new(chrono::Utc::now().timestamp_micros() as u64)),
         }
     }
 
@@ -347,8 +340,8 @@ impl Nodes {
 
     /// Marks nodes offline when they subscribed but never opened (or
     /// closed) their notifications stream for `timeout_secs`. Liveness is
-    /// otherwise tied to the stream: OpenSnitch daemons only ping when they
-    /// have new events.
+    /// otherwise tied to the stream, as a daemon may ping only when it has
+    /// new events.
     pub fn expire(&self, timeout_secs: i64) {
         let mut changed = false;
         {
@@ -664,7 +657,7 @@ mod tests {
     fn local_nodes() {
         assert!(is_local(LOCAL_ADDR));
         assert!(is_local("unix-abstract:x"));
-        assert!(is_local("unix:@opensnitch"));
+        assert!(is_local("unix:@sentry-ui"));
         assert!(is_local("ipv4:127.0.0.1"));
         assert!(is_local("ipv6:[::1]"));
         // TEST-NET-1 and TEST-NET-3 (RFC 5737): never a local address

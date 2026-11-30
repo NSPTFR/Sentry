@@ -5,7 +5,7 @@ import QtQuick.Dialogs as QtDialogs
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
-// Creates or edits a rule (OpenSnitch's rules editor):
+// Creates or edits a rule:
 //   openNew(node, template?)  a new rule for `node`; `template` is an optional
 //                             partial rule (name, action, duration, operator...)
 //   openEdit(node, name)      an existing rule; every field round-trips,
@@ -150,16 +150,16 @@ Kirigami.Dialog {
         { key: "iface.out", operand: "iface.out", group: "net", label: qsTr("Output interface"),
           check: "word", regexp: true, comma: true, placeholder: "wlan0" },
         { key: "lists.domains", operand: "lists.domains", group: "lists", label: qsTr("Domain lists"),
-          check: "dir", placeholder: "/etc/opensnitchd/blocklists/domains" },
+          check: "dir", placeholder: "/etc/sentryd/blocklists/domains" },
         { key: "lists.domains_regexp", operand: "lists.domains_regexp", group: "lists",
           label: qsTr("Domain lists (regular expressions)"), check: "dir",
-          placeholder: "/etc/opensnitchd/blocklists/regexp" },
+          placeholder: "/etc/sentryd/blocklists/regexp" },
         { key: "lists.ips", operand: "lists.ips", group: "lists", label: qsTr("IP address lists"),
-          check: "dir", placeholder: "/etc/opensnitchd/blocklists/ips" },
+          check: "dir", placeholder: "/etc/sentryd/blocklists/ips" },
         { key: "lists.nets", operand: "lists.nets", group: "lists", label: qsTr("Network lists"),
-          check: "dir", placeholder: "/etc/opensnitchd/blocklists/nets" },
+          check: "dir", placeholder: "/etc/sentryd/blocklists/nets" },
         { key: "lists.hash.md5", operand: "lists.hash.md5", group: "lists", label: qsTr("MD5 checksum lists"),
-          check: "dir", placeholder: "/etc/opensnitchd/blocklists/md5" }
+          check: "dir", placeholder: "/etc/sentryd/blocklists/md5" }
     ]
 
     function specFor(key) {
@@ -317,7 +317,7 @@ Kirigami.Dialog {
                     op("simple", "process.env.LANG", "C"),
                     op("simple", "user.id", "1000"),
                     op("network", "source.network", "192.168.0.0/16"),
-                    op("lists", "lists.domains", "/etc/opensnitchd/blocklists/domains"),
+                    op("lists", "lists.domains", "/etc/sentryd/blocklists/domains"),
                     op("simple", "true", "")
                 ]
             }

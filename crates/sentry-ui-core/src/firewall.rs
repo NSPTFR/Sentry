@@ -136,7 +136,7 @@ fn is_policy_chain(c: &pb::FwChain) -> bool {
 }
 
 /// Whether the inbound (filter input) or outbound (mangle output) policy
-/// of the opensnitch tables is drop.
+/// of the daemon's table is drop.
 pub fn has_drop_policy(fw: &pb::SysFirewall) -> bool {
     fw.system_rules
         .iter()

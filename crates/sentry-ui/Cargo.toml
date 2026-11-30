@@ -1,6 +1,6 @@
 [package]
 name = "sentry-ui"
-description = "Sentry GUI: KDE Plasma (Qt 6 / Kirigami) interface for Sentry and OpenSnitch daemons"
+description = "Sentry GUI: KDE Plasma (Qt 6 / Kirigami) interface for Sentry daemons"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

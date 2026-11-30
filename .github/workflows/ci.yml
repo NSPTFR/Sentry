@@ -53,23 +53,23 @@ jobs:
         run: |
           scripts/install.sh --no-gui --no-start --bin-dir target/debug
           test -x /usr/local/bin/sentryd
-          test -f /etc/opensnitchd/rules/000-allow-localhost.json
+          test -f /etc/sentryd/rules/000-allow-localhost.json
           # the daemon trusts the GUI of the user who installed it
-          grep -q "\"AllowedUIDs\": \[$(id -u)\]" /etc/opensnitchd/default-config.json
-          python3 -m json.tool /etc/opensnitchd/default-config.json > /dev/null
+          grep -q "\"AllowedUIDs\": \[$(id -u)\]" /etc/sentryd/default-config.json
+          python3 -m json.tool /etc/sentryd/default-config.json > /dev/null
           # the installed service runs, in its sandbox
           sudo scripts/e2e-service.sh
           # a second run leaves the configuration and the rules as they are
-          echo '{"DefaultAction":"deny"}' | sudo tee /etc/opensnitchd/default-config.json > /dev/null
-          sudo rm /etc/opensnitchd/rules/000-allow-localhost.json
+          echo '{"DefaultAction":"deny"}' | sudo tee /etc/sentryd/default-config.json > /dev/null
+          sudo rm /etc/sentryd/rules/000-allow-localhost.json
           scripts/install.sh --no-gui --no-start --bin-dir target/debug
-          grep -q '"deny"' /etc/opensnitchd/default-config.json
-          test ! -e /etc/opensnitchd/rules/000-allow-localhost.json
+          grep -q '"deny"' /etc/sentryd/default-config.json
+          test ! -e /etc/sentryd/rules/000-allow-localhost.json
           # removing keeps the configuration
           scripts/install.sh uninstall
           test ! -e /usr/local/bin/sentryd
           test ! -e /etc/systemd/system/sentryd.service
-          test -f /etc/opensnitchd/default-config.json
+          test -f /etc/sentryd/default-config.json
 
   msrv:
     runs-on: ubuntu-latest
@@ -125,15 +125,15 @@ jobs:
         run: |
           source /opt/qt6/env.sh
           T=$(mktemp -d); mkdir -p screenshots
-          ./target/debug/examples/demo_daemon "unix://$T/osui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
+          ./target/debug/examples/demo_daemon "unix://$T/sentry-ui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
           QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots" \
-            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+            --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
           # On KDE without qqc2-desktop-style (not in /opt/qt6): Kirigami's
           # style. Without screenshots: the fast run.
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
-            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+            --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
           kill $DEMO
       - name: The oldest Rust the crates declare (rust-version)
         id: msrv
@@ -212,15 +212,15 @@ jobs:
           cargo build -p sentry-ui
           cargo test -p sentry-ui
           T=$(mktemp -d)
-          ./target/debug/examples/demo_daemon "unix://$T/osui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
+          ./target/debug/examples/demo_daemon "unix://$T/sentry-ui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
           QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
-            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+            --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
           # On KDE: the Plasma style, from the distribution's qqc2-desktop-style
           # (the gui job's Qt does not see one)
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
-            --settings "$T/settings.json" --socket "unix://$T/osui.sock" 2>&1 | tee "$T/kde.log"
+            --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock" 2>&1 | tee "$T/kde.log"
           kill $DEMO
           # (not "! grep": bash -e lets a negated command fail)
           if grep -q "Plasma style is not installed" "$T/kde.log"; then exit 1; fi

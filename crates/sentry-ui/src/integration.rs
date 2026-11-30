@@ -539,7 +539,7 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
                 text("error", ""),
                 // only when another program holds the address
                 if p["busy"] == true {
-                    "Another GUI (OpenSnitch?) may be using this address. "
+                    "Another GUI may be using this address. "
                 } else {
                     ""
                 }

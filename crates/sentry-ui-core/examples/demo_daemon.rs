@@ -1,6 +1,6 @@
 //! A fake daemon for developing and testing the GUI without root:
 //!
-//!   cargo run -p sentry-ui-core --example demo_daemon -- unix:///tmp/osui.sock [ask-every-secs]
+//!   cargo run -p sentry-ui-core --example demo_daemon -- unix:///tmp/sentry-ui.sock [ask-every-secs]
 //!
 //! It subscribes with the stock configuration, rules and firewall, pings
 //! realistic connection events every second, asks a question (AskRule)
@@ -171,7 +171,7 @@ fn task_reply(name: &str, tick: u64) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let addr = args.next().unwrap_or_else(|| "unix:///tmp/osui.sock".into());
+    let addr = args.next().unwrap_or_else(|| "unix:///tmp/sentry-ui.sock".into());
     let ask_every: u64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(20);
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
     let config = std::fs::read_to_string(format!("{data}/default-config.json"))?;

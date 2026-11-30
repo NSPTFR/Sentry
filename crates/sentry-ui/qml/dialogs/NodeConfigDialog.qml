@@ -44,8 +44,7 @@ Kirigami.Dialog {
 
     readonly property var monitorMethods: [
         { value: "proc", text: qsTr("/proc") },
-        { value: "ebpf", text: qsTr("eBPF") },
-        { value: "audit", text: qsTr("Audit") }
+        { value: "ebpf", text: qsTr("eBPF") }
     ]
     readonly property var logLevels: [
         { value: 0, text: qsTr("Debug") },
@@ -199,7 +198,7 @@ Kirigami.Dialog {
         const tlsOpts = dialog.isObject(auth.TLSOptions) ? auth.TLSOptions : {}
         const address = dialog.hasServer ? String(server.Address || "")
             : local || !addr ? String(Api.status.address || "") : ""
-        addressCombo.model = [...new Set([address, Api.status.address || "", "unix:///tmp/osui.sock"].filter(a => a))]
+        addressCombo.model = [...new Set([address, Api.status.address || "", "unix:///tmp/sentry-ui.sock"].filter(a => a))]
         setEditable(addressCombo, address)
         setEditable(logFileCombo, server.LogFile || "")
         setCombo(authCombo, dialog.authTypes, auth.Type || "simple")
@@ -211,7 +210,7 @@ Kirigami.Dialog {
         setCombo(clientAuthCombo, dialog.clientAuthTypes, tlsOpts.ClientAuthType || "no-client-cert")
 
         const rules = dialog.isObject(cfg.Rules) ? cfg.Rules : {}
-        rulesPath.text = rules.Path || "/etc/opensnitchd/rules"
+        rulesPath.text = rules.Path || "/etc/sentryd/rules"
         checksums.checked = rules.EnableChecksums === true
 
         const fw = dialog.isObject(cfg.FwOptions) ? cfg.FwOptions : {}
@@ -301,8 +300,8 @@ Kirigami.Dialog {
     function apply() {
         const targets = applyAll.checked ? dialog.onlineNodes.map(n => n.addr) : [dialog.node]
         const configs = targets.map(addr => dialog.configFor(addr))
-        // A daemon whose server settings change disconnects before it
-        // replies (OpenSnitch daemons): it is reconnecting, not failing.
+        // A daemon whose server settings change may disconnect before it
+        // replies: it is reconnecting, not failing.
         const reconnects = dialog.serverChanged || !dialog.hasServer
         const life = dialog._life
         dialog.busy = true
@@ -462,7 +461,7 @@ Kirigami.Dialog {
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
             PlainLabel {
-                text: qsTr("Sentry daemons only have /proc; OpenSnitch daemons fall back to it when another method fails.")
+                text: qsTr("eBPF also finds the programs that exit, or start another one, right after sending. If its probes cannot be loaded, the daemon uses /proc and says why.")
                 font: Kirigami.Theme.smallFont
                 color: Kirigami.Theme.disabledTextColor
                 wrapMode: Text.Wrap
@@ -496,7 +495,7 @@ Kirigami.Dialog {
                 id: logFileCombo
                 Kirigami.FormData.label: qsTr("File:")
                 editable: true
-                model: ["/var/log/opensnitchd.log", "/dev/stdout"]
+                model: ["/var/log/sentryd.log", "/dev/stdout"]
                 Layout.fillWidth: true
             }
 
@@ -598,7 +597,7 @@ Kirigami.Dialog {
             QQC2.TextField {
                 id: rulesPath
                 Kirigami.FormData.label: qsTr("Folder:")
-                placeholderText: "/etc/opensnitchd/rules"
+                placeholderText: "/etc/sentryd/rules"
                 Layout.fillWidth: true
             }
 

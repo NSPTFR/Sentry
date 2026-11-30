@@ -4,8 +4,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.sentry.ui
 
-// The system firewall of a node (OpenSnitch's firewall dialog and rules
-// table): on/off, inbound and outbound policies, and the rules of every
+// The system firewall of a node: on/off, inbound and outbound policies, and the rules of every
 // chain. Every change edits the node's whole configuration (firewall.get)
 // and sends it back complete with firewall.save (RELOAD_FW_RULES).
 // With several nodes, "All nodes" (upstream's "All") changes the on/off
@@ -79,9 +78,6 @@ Kirigami.ScrollablePage {
     property var _life: ({ alive: true })
     Component.onDestruction: _life.alive = false
 
-    readonly property string helpUrl: "https://github.com/evilsocket/opensnitch/wiki/System-rules"
-    readonly property string upgradeHelpUrl: "https://github.com/evilsocket/opensnitch/wiki/System-rules#upgrading-from-previous-versions"
-
     title: qsTr("Firewall")
 
     actions: [
@@ -108,12 +104,6 @@ Kirigami.ScrollablePage {
                 tooltip: qsTr("Let this host connect to a port without application rules or prompts")
                 onTriggered: page.openService(false)
             }
-        },
-        Kirigami.Action {
-            text: qsTr("Help")
-            icon.name: "help-contents"
-            displayHint: Kirigami.DisplayHint.AlwaysHide
-            onTriggered: Qt.openUrlExternally(page.helpUrl)
         }
     ]
 
@@ -186,13 +176,6 @@ Kirigami.ScrollablePage {
             visible: page.fw !== null && page.outdated
             type: Kirigami.MessageType.Warning
             text: qsTr("The firewall configuration of this node is outdated: update it to the new format to configure it from here.")
-            actions: [
-                Kirigami.Action {
-                    text: qsTr("Learn More")
-                    icon.name: "help-contents"
-                    onTriggered: Qt.openUrlExternally(page.upgradeHelpUrl)
-                }
-            ]
         }
 
         Kirigami.InlineMessage {
@@ -233,7 +216,7 @@ Kirigami.ScrollablePage {
 
     // ---- profiles -------------------------------------------------------------------
 
-    // OpenSnitch's policy profiles: the drop profiles add helper rules, with
+    // Policy profiles: the drop profiles add helper rules, with
     // fixed UUIDs, so that applying them again changes nothing.
     function profileRule(uuid, description, statement) {
         return {
@@ -242,7 +225,7 @@ Kirigami.ScrollablePage {
         }
     }
     function profile(name, type, hook, policy, rules) {
-        return { Name: name, Table: "opensnitch", Family: "inet", Priority: "", Type: type, Hook: hook, Policy: policy, Rules: rules }
+        return { Name: name, Table: "sentry", Family: "inet", Priority: "", Type: type, Hook: hook, Policy: policy, Rules: rules }
     }
     readonly property var profileAcceptInput: page.profile("accept-filter-input", "filter", "input", "accept", [])
     readonly property var profileDropInput: page.profile("drop-filter-input", "filter", "input", "drop", [
@@ -374,7 +357,7 @@ Kirigami.ScrollablePage {
         return c && ref.ruleIndex >= 0 && ref.ruleIndex < c.chain.Rules.length ? { chain: c.chain, index: ref.ruleIndex } : null
     }
 
-    /// OpenSnitch's "copy rule" format (protobuf JSON: defaults omitted,
+    /// The "copy rule" format (protobuf JSON: defaults omitted,
     /// Position as a string, two spaces indentation).
     function ruleJson(r) {
         const o = {}

@@ -1,5 +1,5 @@
-//! A fake daemon talks to the GUI core over a unix socket, like sentryd or
-//! opensnitchd would.
+//! A fake daemon talks to the GUI core over a unix socket, like sentryd
+//! would.
 
 use hyper_util::rt::TokioIo;
 use sentry_proto::protocol as pb;
@@ -90,7 +90,7 @@ fn event(host: &str, action: &str) -> pb::Event {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_daemon_session() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.prompt.timeout_secs = 0;
@@ -377,7 +377,7 @@ async fn full_daemon_session() {
     let res = job_result(&mut bus, r["pending"].as_u64().unwrap()).await;
     assert_eq!(res["ok"], true, "{res}");
 
-    // Export / import in the upstream format.
+    // Export / import.
     let export_dir = dir.path().join("export");
     let r = core
         .call(
@@ -477,7 +477,7 @@ async fn full_daemon_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_times_out_with_defaults() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.prompt.timeout_secs = 1;
@@ -511,7 +511,7 @@ async fn prompt_times_out_with_defaults() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_answered_from_the_gui_thread() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.prompt.timeout_secs = 0;
@@ -637,12 +637,12 @@ async fn rules_from_events_and_user_names() {
     assert!(core.call("users.name", json!({})).is_err());
 }
 
-/// OpenSnitch daemons reply to tasks only when the notification id is above
-/// 10000, and never reply to a successful TASK_STOP.
+/// A daemon that does not reply to a successful TASK_STOP: no reply in
+/// time means stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn opensnitch_task_semantics() {
+async fn task_stop_without_reply() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     let core = Core::new(settings, dir.path().join("s.json"), tokio::runtime::Handle::current()).unwrap();
@@ -651,7 +651,7 @@ async fn opensnitch_task_semantics() {
     let mut client = connect(sock).await;
     client
         .subscribe(pb::ClientConfig {
-            name: "osnitch".into(),
+            name: "quiet".into(),
             config: "{}".into(),
             ..Default::default()
         })
@@ -668,7 +668,7 @@ async fn opensnitch_task_semantics() {
     wait_for("notifier", || core.nodes.is_connected(node).then_some(())).await;
     tokio::spawn(async move {
         while let Some(Ok(n)) = stream.next().await {
-            if n.r#type == pb::Action::TaskStart as i32 && n.id > 10000 {
+            if n.r#type == pb::Action::TaskStart as i32 {
                 let r = pb::NotificationReply {
                     id: n.id,
                     code: 0,
@@ -719,7 +719,7 @@ async fn opensnitch_task_semantics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_restarts_with_a_daemon_connected() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     let core: Arc<Core> = Core::new(
@@ -804,7 +804,7 @@ async fn settings_validation() {
     assert_eq!(r["missedPrompt"]["body"], "443 /usr/bin/curl laptop");
 
     s = Settings::default();
-    s.server.address = format!("unix://{}/missing/osui.sock", dir.path().display());
+    s.server.address = format!("unix://{}/missing/sentry-ui.sock", dir.path().display());
     s.server.auth_type = "tls-simple".into();
     s.db.file = format!("{}/missing/events.db", dir.path().display());
     let r = validate(&s);
@@ -1192,7 +1192,7 @@ async fn bad_database_files() {
     assert!(check["errors"].get("db.file").is_none(), "{check}");
 }
 
-/// Upstream address forms, socket limits and network exposure.
+/// Address forms, socket limits and network exposure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_address_validation() {
     let dir = tempfile::tempdir().unwrap();
@@ -1208,7 +1208,7 @@ async fn server_address_validation() {
         core.call("settings.validate", serde_json::to_value(&s).unwrap())
             .unwrap()
     };
-    let r = validate(&|s| s.server.address = "unix:@osui".into());
+    let r = validate(&|s| s.server.address = "unix:@sentry-ui".into());
     assert_eq!((&r["errors"], &r["warnings"]), (&json!({}), &json!({})));
     // TCP on this computer only: any of its users can connect, unless
     // daemons show a certificate.
@@ -1388,7 +1388,7 @@ async fn message_limit_of_compressed_messages() {
     core.stop();
 }
 
-/// TLS applies to unix sockets too (as OpenSnitch): daemons configured with
+/// TLS applies to unix sockets too: daemons configured with
 /// it connect, plain ones don't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_on_a_unix_socket() {
@@ -1628,8 +1628,8 @@ async fn alerts_filter_and_export() {
     core.stop();
 }
 
-/// `settings.addressPresets`: the default socket first, then OpenSnitch's
-/// per-user socket directories that exist.
+/// `settings.addressPresets`: the default socket first, then one in the
+/// user's runtime directory if it exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn address_presets() {
     let dir = tempfile::tempdir().unwrap();
@@ -1641,10 +1641,13 @@ async fn address_presets() {
     .unwrap();
     let presets = core.call("settings.addressPresets", Value::Null).unwrap();
     let presets = presets.as_array().unwrap();
-    assert_eq!(presets[0], "unix:///tmp/osui.sock");
+    assert_eq!(presets[0], "unix:///tmp/sentry-ui.sock");
     for p in &presets[1..] {
         let p = p.as_str().unwrap();
-        assert!(p.starts_with("unix:///") && p.ends_with("/opensnitch/osui.sock"), "{p}");
+        assert!(
+            p.starts_with("unix:///run/user/") && p.ends_with("/sentry-ui.sock"),
+            "{p}"
+        );
     }
 }
 
@@ -1715,7 +1718,7 @@ async fn firewall_rows_and_editor_suggestions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_prompt_leaves_the_queue() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.prompt.timeout_secs = 1;
@@ -1763,7 +1766,7 @@ async fn cancelled_prompt_leaves_the_queue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_display_deadline_checksums_and_previewed_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.prompt.timeout_secs = 2;
@@ -1882,7 +1885,7 @@ async fn rules_daemon(
     dir: &std::path::Path,
     rules: Vec<pb::Rule>,
 ) -> (Arc<Core>, String, Arc<std::sync::Mutex<Vec<pb::Notification>>>) {
-    let sock = dir.join("osui.sock");
+    let sock = dir.join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.db.file = String::new();
@@ -1996,7 +1999,7 @@ async fn rules_search_lookup_and_sort() {
     assert_eq!(sorted("duration"), vec!["c-port", "b-host \"quoted\\", "a-curl"]);
     assert!(core.query("rules", &json!({"sort": "bogus"})).is_err());
     // last hit: from the stored events
-    let mut client = connect(dir.path().join("osui.sock")).await;
+    let mut client = connect(dir.path().join("sentry-ui.sock")).await;
     let hit = |rule: &str, unixnano: i64| {
         let mut e = event("x.org", "allow");
         e.unixnano = unixnano;
@@ -2247,7 +2250,7 @@ async fn events_export_delete_names_and_page_state() {
     std::fs::write(dir.path().join("asnames.json"), r#"{"13335": "CLOUDFLARENET, US"}"#).unwrap();
     let (core, node, _) = rules_daemon(dir.path(), vec![]).await;
     let mut bus = core.bus.subscribe();
-    let mut client = connect(dir.path().join("osui.sock")).await;
+    let mut client = connect(dir.path().join("sentry-ui.sock")).await;
     let mut shell = event("b.org", "deny");
     shell.unixnano += 1;
     shell.connection.as_mut().unwrap().process_args = vec!["sh".into(), "-c".into(), "a  b".into(), "".into()];
@@ -2392,7 +2395,7 @@ fn daemons_are_answered_during_a_stalled_export() {
     };
     let (server, daemon) = (runtime(), runtime());
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     let core: Arc<Core> = Core::new(settings, dir.path().join("s.json"), server.handle().clone()).unwrap();
@@ -2478,7 +2481,7 @@ async fn prompt_answer_gets_a_free_rule_name() {
     let mut known = simple_rule(name, "process.path", "/usr/bin/curl");
     known.enabled = false;
     let (core, node, _seen) = rules_daemon(dir.path(), vec![known]).await;
-    let mut client = connect(dir.path().join("osui.sock")).await;
+    let mut client = connect(dir.path().join("sentry-ui.sock")).await;
     let ask = tokio::spawn(async move {
         let conn = pb::Connection {
             protocol: "tcp".into(),
@@ -2514,7 +2517,7 @@ async fn prompt_answer_gets_a_free_rule_name() {
 async fn daemon_counters_statistics() {
     let dir = tempfile::tempdir().unwrap();
     let (core, node, _) = rules_daemon(dir.path(), vec![]).await;
-    let mut client = connect(dir.path().join("osui.sock")).await;
+    let mut client = connect(dir.path().join("sentry-ui.sock")).await;
     let map = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     client
         .ping(pb::PingRequest {
@@ -2561,7 +2564,7 @@ async fn daemon_counters_statistics() {
 async fn node_changes_apply_once_accepted() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("osui.sock");
+    let sock = dir.path().join("sentry-ui.sock");
     let mut settings = Settings::default();
     settings.server.address = format!("unix://{}", sock.display());
     settings.db.file = String::new();
@@ -2581,7 +2584,8 @@ async fn node_changes_apply_once_accepted() {
     client
         .subscribe(pb::ClientConfig {
             name: "host".into(),
-            config: r#"{"Server":{"Address":"unix:///tmp/osui.sock"},"LogLevel":2,"DefaultAction":"allow"}"#.into(),
+            config: r#"{"Server":{"Address":"unix:///tmp/sentry-ui.sock"},"LogLevel":2,"DefaultAction":"allow"}"#
+                .into(),
             log_level: 2,
             is_firewall_running: true,
             system_firewall: Some(sentry_ui_core::firewall::from_json(&fw).unwrap()),
@@ -2623,7 +2627,7 @@ async fn node_changes_apply_once_accepted() {
     let get = || core.call("node.get", json!({"node": node})).unwrap();
     let settings = || core.call("settings.get", Value::Null).unwrap();
     let run = |method: &str, args: Value| core.call(method, args).unwrap()["pending"].as_u64().unwrap();
-    let config = r#"{"Server":{"Address":"unix:///tmp/osui.sock"},"LogLevel":0,"DefaultAction":"deny"}"#;
+    let config = r#"{"Server":{"Address":"unix:///tmp/sentry-ui.sock"},"LogLevel":0,"DefaultAction":"deny"}"#;
 
     // refused: the node keeps what it has
     let t = run("node.setConfig", json!({"node": node, "config": config}));

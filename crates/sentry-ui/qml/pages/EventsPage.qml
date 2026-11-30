@@ -1371,7 +1371,7 @@ Kirigami.ScrollablePage {
                 : qsTr("No node connected")
             explanation: Format.plain(down ? Api.serverError : page.filtered ? qsTr("No stored event matches the current filters.")
                 : page.onlineNodes.length > 0 ? qsTr("Connections intercepted by the daemons appear here as they happen.")
-                : qsTr("Start the Sentry or OpenSnitch daemon and point it at %1.").arg(Api.status.address || qsTr("this application")))
+                : qsTr("Start the Sentry daemon (sentryd) and point it at %1.").arg(Api.status.address || qsTr("this application")))
             helpfulAction: down ? applicationWindow().serverSettingsAction : page.filtered ? clearFiltersAction : null
         }
     }

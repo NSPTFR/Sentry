@@ -7,7 +7,7 @@
 use super::config::{ExprStatement, ExprValues, FwRule};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub const DEFAULT_COUNTER: &str = "opensnitch";
+pub const DEFAULT_COUNTER: &str = "sentry";
 
 const PROTOCOLS: &[(&str, u8)] = &[
     ("tcp", 6),
@@ -152,8 +152,7 @@ pub fn rule(rule: &FwRule, family: &str) -> Result<Option<RuleText>, String> {
 /// one for IPv4 only, `reject with icmpv6` for IPv6 only (`meta nfproto`).
 /// The rest of what the rule matches went on, accepted by the chain's
 /// policy: `ip saddr 203.0.113.0/24 reject with tcp reset` let that
-/// network's UDP in. (OpenSnitch hands the kernel the reject itself, which
-/// drops every packet the rule matches.) Returns the verdict of a rule with
+/// network's UDP in. Returns the verdict of a rule with
 /// the same matches for the rest: the closest reject that applies to it.
 /// None when the matches (`parts`) leave nothing else, e.g. `tcp dport 22`.
 fn reject_rest(v: &str, family: &str, parts: &[String]) -> Option<String> {
@@ -452,7 +451,7 @@ fn ether(vals: &[ExprValues], op: &str) -> Result<String, String> {
 }
 
 fn log(vals: &[ExprValues]) -> Result<String, String> {
-    let mut prefix = "opensnitch".to_string();
+    let mut prefix = "sentry".to_string();
     let mut level = String::new();
     for v in vals {
         match v.key.as_str() {
@@ -1116,7 +1115,7 @@ mod tests {
 
     #[test]
     fn log_statement() {
-        assert_eq!(ok("", "log", &[]), "log prefix \"opensnitch\"");
+        assert_eq!(ok("", "log", &[]), "log prefix \"sentry\"");
         assert_eq!(
             ok("", "log", &[("prefix", "counter-test")]),
             "log prefix \"counter-test\""
@@ -1212,9 +1211,9 @@ mod tests {
         .unwrap();
         assert_eq!(s, "counter name \"my-counter\"");
         let s = statement(&st("", "counter", &[("bytes", "")]), &mut counters).unwrap();
-        assert_eq!(s, "counter name \"opensnitch\"");
+        assert_eq!(s, "counter name \"sentry\"");
         statement(&st("", "counter", &[("name", "my-counter")]), &mut counters).unwrap();
-        assert_eq!(counters, ["my-counter", "opensnitch"]);
+        assert_eq!(counters, ["my-counter", "sentry"]);
         assert!(tr("", "counter", &[("name", "bad name")]).is_err());
         assert_eq!(ok("", "notrack", &[]), "notrack");
         assert!(tr("", "foo", &[]).is_err());

@@ -1,5 +1,5 @@
 [Unit]
-Description=Sentry application firewall daemon (OpenSnitch compatible)
+Description=Sentry application firewall daemon
 Documentation=https://github.com/nsptfr/sentry
 Wants=network.target
 After=network.target
@@ -8,7 +8,7 @@ After=network.target
 # (exec: started once the daemon runs, in its sandbox; a failure to start it
 # is reported by systemctl start)
 Type=exec
-ExecStart=/usr/local/bin/sentryd --rules-path /etc/opensnitchd/rules
+ExecStart=/usr/local/bin/sentryd --rules-path /etc/sentryd/rules
 Restart=always
 RestartSec=30
 TimeoutStopSec=10
@@ -45,10 +45,10 @@ LimitMEMLOCK=infinity
 # A read-only system, but for the configuration (and the rules: Rules.Path,
 # Server.LogFile and the other files the daemon writes must be in those
 # directories). /tmp is the system's (no PrivateTmp): the default GUI address
-# is /tmp/osui.sock.
+# is /tmp/sentry-ui.sock.
 ProtectSystem=strict
-ConfigurationDirectory=opensnitchd opensnitchd/rules
-ReadWritePaths=/etc/opensnitchd /var/log
+ConfigurationDirectory=sentryd sentryd/rules
+ReadWritePaths=/etc/sentryd /var/log
 # What the daemon added to the nftables ruleset, for the next one after a
 # crash: kept as long as the ruleset, until the system restarts
 RuntimeDirectory=sentryd

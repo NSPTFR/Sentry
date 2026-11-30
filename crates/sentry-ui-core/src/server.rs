@@ -525,14 +525,16 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert!(matches!(parse_address("unix:///tmp/osui.sock").unwrap(), Listen::Unix(p) if p == "/tmp/osui.sock"));
-        assert!(matches!(parse_address("unix-abstract:osui").unwrap(), Listen::Abstract(p) if p == "osui"));
+        assert!(
+            matches!(parse_address("unix:///tmp/sentry-ui.sock").unwrap(), Listen::Unix(p) if p == "/tmp/sentry-ui.sock")
+        );
+        assert!(matches!(parse_address("unix-abstract:sentry-ui").unwrap(), Listen::Abstract(p) if p == "sentry-ui"));
         assert!(matches!(parse_address("127.0.0.1:50051").unwrap(), Listen::Tcp(_)));
         assert!(matches!(parse_address("[::]:50051").unwrap(), Listen::Tcp(_)));
         assert!(matches!(parse_address(":50051").unwrap(), Listen::Tcp(a) if a.port() == 50051));
         assert!(parse_address("nonsense").is_err());
         // upstream's abstract socket spelling, host names
-        assert!(matches!(parse_address("unix:@osui").unwrap(), Listen::Abstract(p) if p == "osui"));
+        assert!(matches!(parse_address("unix:@sentry-ui").unwrap(), Listen::Abstract(p) if p == "sentry-ui"));
         assert!(matches!(parse_address(" localhost:50051").unwrap(), Listen::Host(h) if h == "localhost:50051"));
         assert!(matches!(
             parse_address("gui.example.org:50051").unwrap(),

@@ -48,18 +48,13 @@ ColumnLayout {
     readonly property var presets: spec === null ? [] : row.extraPresets.concat((spec.presets || [])
         .filter(p => !row.extraPresets.includes(p)))
     readonly property bool hasPresets: presets.length > 0
-    /// A remark on a valid value (not an error).
-    readonly property string note: spec !== null && spec.key === "source.ip" && result.op
-        && result.op.operand === "source.network"
-        ? qsTr("OpenSnitch daemons do not accept source networks: only Sentry daemons apply this condition.")
-        : ""
     readonly property bool isDir: spec !== null && spec.check === "dir"
     readonly property bool isEnv: spec !== null && spec.check === "env"
 
     readonly property var aliases: ["LAN", "MULTICAST"]
-    /// Upstream's regular expressions for the LAN and MULTICAST source
-    /// aliases (OpenSnitch daemons only take network aliases for
-    /// destinations); they must match upstream's byte for byte.
+    /// Regular expressions for the LAN and MULTICAST source aliases (a
+    /// source alias is written as the regular expression of its networks);
+    /// they stay byte for byte as they are: rules already written hold them.
     /// Plain literals (every backslash doubled), not String.raw`...`:
     /// with Qt 6.10 the tagged templates of this binding failed for some
     /// rows ("TypeError: Value is undefined and could not be converted to
@@ -280,7 +275,7 @@ ColumnLayout {
         }
         case "addr":
             if (row.aliases.includes(text.toUpperCase()) && spec.key === "source.ip") {
-                // as upstream: OpenSnitch daemons refuse source network aliases
+                // a source alias: the regular expression of its networks
                 op.type = "regexp"
                 op.data = row.aliasRegexps[text.toUpperCase()]
             } else if (row.aliases.includes(text.toUpperCase())) {
@@ -516,15 +511,6 @@ ColumnLayout {
         Layout.fillWidth: true
         text: row.error
         color: Kirigami.Theme.negativeTextColor
-        wrapMode: Text.Wrap
-        font: Kirigami.Theme.smallFont
-    }
-
-    PlainLabel {
-        visible: !row.errorVisible && row.note.length > 0
-        Layout.fillWidth: true
-        text: row.note
-        color: Kirigami.Theme.neutralTextColor
         wrapMode: Text.Wrap
         font: Kirigami.Theme.smallFont
     }

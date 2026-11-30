@@ -450,7 +450,7 @@ async fn client_talks_to_gui() {
     assert_eq!(client.default_duration(), "once");
     assert!(!elsewhere.exists());
     // The GUI has the configurations it sent: saving them does not subscribe
-    // again (an OpenSnitch GUI would re-add the node each time). An edit of
+    // again (a GUI may re-add the node each time). An edit of
     // the file does, once, so the GUI edits a current copy.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ui.state.lock().unwrap().subscriptions, 1);
@@ -507,8 +507,8 @@ async fn client_talks_to_gui() {
 }
 
 /// A configuration change reloads the rules only when their directory
-/// changes: not for a configuration without "Rules" (as OpenSnitch's before
-/// 1.6), which would drop the temporary rules the user answered each time.
+/// changes: not for a configuration without "Rules" (an older one may have
+/// none), which would drop the temporary rules the user answered each time.
 /// The command line's directory stays over the configuration's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_changes_keep_the_rules() {

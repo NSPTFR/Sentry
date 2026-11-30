@@ -20,7 +20,7 @@
       "Chains": [
         {
           "Name": "filter_forward",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "filter",
@@ -30,7 +30,7 @@
         },
         {
           "Name": "filter_output",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "filter",
@@ -40,7 +40,7 @@
         },
         {
           "Name": "filter_input",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "filter",
@@ -73,7 +73,7 @@
         },
         {
           "Name": "filter_prerouting",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "filter",
@@ -83,7 +83,7 @@
         },
         {
           "Name": "mangle_prerouting",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "mangle",
@@ -93,7 +93,7 @@
         },
         {
           "Name": "mangle_postrouting",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "mangle",
@@ -103,7 +103,7 @@
         },
         {
           "Name": "nat_prerouting",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "natdest",
@@ -113,7 +113,7 @@
         },
         {
           "Name": "nat_postrouting",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "natsource",
@@ -123,7 +123,7 @@
         },
         {
           "Name": "nat_input",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "natsource",
@@ -133,7 +133,7 @@
         },
         {
           "Name": "nat_output",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "natdest",
@@ -143,7 +143,7 @@
         },
         {
           "Name": "mangle_output",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "mangle",
@@ -240,7 +240,7 @@
         },
         {
           "Name": "mangle_forward",
-          "Table": "opensnitch",
+          "Table": "sentry",
           "Family": "inet",
           "Priority": "",
           "Type": "mangle",

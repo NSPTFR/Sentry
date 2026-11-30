@@ -1,7 +1,7 @@
 //! Which local users the daemon takes as its GUI.
 //!
 //! The daemon is the client: it connects to whatever listens on the GUI's
-//! address. A local socket in a shared place (`/tmp/osui.sock`, an abstract
+//! address. A local socket in a shared place (`/tmp/sentry-ui.sock`, an abstract
 //! name, a port of 127.0.0.1) can be taken by any local user while the GUI
 //! is not running, and whoever answers there sees every connection, decides
 //! on them and can change the daemon's configuration and rules, as root.

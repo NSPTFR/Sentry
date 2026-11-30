@@ -12,11 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "sentryd",
-    version,
-    about = "Interactive application firewall daemon (OpenSnitch compatible)"
-)]
+#[command(name = "sentryd", version, about = "Interactive application firewall daemon")]
 struct Args {
     /// Check system requirements for incompatibilities.
     #[arg(long)]

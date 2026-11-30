@@ -2,12 +2,12 @@
 //!
 //! Instead of talking netlink, the desired state is rendered as an nft script
 //! and applied atomically with `nft -f -`:
-//! - the interception table (`inet opensnitch`) is ours: it is deleted and
+//! - the interception table (`inet sentry`) is ours: it is deleted and
 //!   re-created as a whole;
 //! - in any other table, also one created here for the system rules, others
 //!   may add chains and rules of their own: our chains are created if
 //!   missing and our rules are inserted with a comment
-//!   (`opensnitch-key-system`), so they can be deleted by handle later on.
+//!   (`sentry-key-system`), so they can be deleted by handle later on.
 //!   Nothing else in those tables is touched.
 //!
 //! What was added to the other tables (tables, chains, counters, and the
@@ -25,7 +25,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 pub const NAME: &str = "nftables";
-pub const TABLE: &str = "opensnitch";
+pub const TABLE: &str = "sentry";
 pub const CHAIN_DNS_INPUT: &str = "dns_input";
 pub const CHAIN_MANGLE_OUTPUT: &str = "mangle_output";
 /// After the chains of priority `filter` (0), firewalld's (`filter + 10`)
@@ -52,7 +52,7 @@ impl TableId {
         }
     }
 
-    pub fn opensnitch() -> TableId {
+    pub fn sentry() -> TableId {
         TableId::new("inet", TABLE)
     }
 }
@@ -206,7 +206,7 @@ impl Plan {
             CHAIN_DNS_INPUT => Some(("input", Some(DNS_INPUT_PRIORITY.to_string()))),
             _ => None,
         };
-        if let Some((hook, priority)) = daemons.filter(|_| table == TableId::opensnitch()) {
+        if let Some((hook, priority)) = daemons.filter(|_| table == TableId::sentry()) {
             let fits = base.as_ref().is_some_and(|b| {
                 b.ctype == "filter" && b.hook == hook && priority.as_ref().is_none_or(|p| *p == b.priority)
             });
@@ -262,7 +262,7 @@ impl Plan {
             counters: Vec::new(),
         };
         let (dns, other, syn) = (self.next(), self.next(), self.next());
-        let table = TableId::opensnitch();
+        let table = TableId::sentry();
 
         let input = self.chain(
             &table,
@@ -527,7 +527,7 @@ fn strip_quoted(s: &str) -> String {
 /// We expect 3 interception rules: the DNS one first in dns_input, and the
 /// 2 queue rules last in mangle_output.
 pub fn interception_ok(rs: &Ruleset) -> bool {
-    let Some(table) = rs.table(&TableId::opensnitch()) else {
+    let Some(table) = rs.table(&TableId::sentry()) else {
         return false;
     };
     let mut found = 0;
@@ -764,7 +764,7 @@ impl Nft {
         keep_chain: &dyn Fn(&ChainPlan) -> bool,
         keep_rule: &dyn Fn(&RulePlan) -> bool,
     ) -> Script {
-        let osn = TableId::opensnitch();
+        let ours = TableId::sentry();
         let keep_chain = |c: &ChainPlan| c.intercept || keep_chain(c);
         let keep_rule = |r: &RulePlan| r.key == INTERCEPTION_KEY || keep_rule(r);
         let planned_table = |id: &TableId| plan.tables.iter().any(|t| t.id == *id);
@@ -791,18 +791,18 @@ impl Nft {
         let foreign = || {
             plan.tables
                 .iter()
-                .filter(|t| t.id != osn)
+                .filter(|t| t.id != ours)
                 .flat_map(|t| t.chains.iter().filter(|c| keep_chain(c)).map(move |c| (t, c)))
         };
         let mut s = Script::default();
         let out = &mut s.text;
 
         // the interception table, when not needed anymore
-        if cur.table(&osn).is_some() && !planned_table(&osn) {
-            let _ = writeln!(out, "delete table {osn}");
+        if cur.table(&ours).is_some() && !planned_table(&ours) {
+            let _ = writeln!(out, "delete table {ours}");
         }
         // our rules in other tables, stale ones included
-        for t in cur.tables.iter().filter(|t| t.id != osn) {
+        for t in cur.tables.iter().filter(|t| t.id != ours) {
             for c in &t.chains {
                 for r in c.rules.iter().filter(|r| r.ours()) {
                     let _ = writeln!(out, "delete rule {} {} handle {}", t.id, c.name, r.handle);
@@ -852,7 +852,7 @@ impl Nft {
         }
 
         // the interception table: replaced as a whole
-        for t in plan.tables.iter().filter(|t| t.id == osn) {
+        for t in plan.tables.iter().filter(|t| t.id == ours) {
             let _ = writeln!(out, "add table {0}\ndelete table {0}\ntable {0} {{", t.id);
             for c in counters(t) {
                 let _ = writeln!(out, "\tcounter {c} {{\n\t}}");
@@ -871,7 +871,7 @@ impl Nft {
         }
 
         // the other tables: only what we add to them is ours
-        for t in plan.tables.iter().filter(|t| t.id != osn) {
+        for t in plan.tables.iter().filter(|t| t.id != ours) {
             let lt = cur.table(&t.id);
             if lt.is_none() {
                 let _ = writeln!(out, "add table {}", t.id);
@@ -986,7 +986,7 @@ impl Nft {
             if !plan.downgrade_route() || base(&plan).is_err() {
                 anyhow::bail!("error adding the interception tables and chains: {}", e);
             }
-            crate::error!("Error adding interception chain mangle_output-opensnitch-inet, using type filter");
+            crate::error!("Error adding interception chain mangle_output-sentry-inet, using type filter");
         }
 
         // 1. find the invalid chains and rules without touching the ruleset
@@ -1145,17 +1145,17 @@ mod tests {
         let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
         assert_eq!(
             s.text,
-            "add table inet opensnitch
-delete table inet opensnitch
-table inet opensnitch {
+            "add table inet sentry
+delete table inet sentry
+table inet sentry {
 \tchain dns_input {
 \t\ttype filter hook input priority 75; policy accept;
-\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"sentry-key-interception\"
 \t}
 \tchain mangle_output {
 \t\ttype route hook output priority -150; policy accept;
-\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"opensnitch-key-interception\"
-\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"sentry-key-interception\"
+\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"sentry-key-interception\"
 \t}
 }
 "
@@ -1183,7 +1183,7 @@ table inet opensnitch {
     fn a_reject_and_its_rest() {
         let mut r = rule("r", "ip", &[("saddr", "203.0.113.0/24")], "reject");
         r.target_parameters = "with tcp reset".to_string();
-        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        let mut own = chain("filter_input", "sentry", "inet", "filter", "input");
         own.rules.push(r.clone());
         let mut other = chain("input", "filter", "inet", "filter", "input");
         other.rules.push(r);
@@ -1215,18 +1215,18 @@ table inet opensnitch {
     fn interception_chains_stay_the_daemons() {
         let plan = |c: FwChain| Plan::new(Some(&config(vec![c])), Some((0, true)));
         // as the default configuration defines mangle_output
-        let ok = plan(chain("mangle_output", "opensnitch", "inet", "mangle", "output"));
+        let ok = plan(chain("mangle_output", "sentry", "inet", "mangle", "output"));
         assert!(ok.errors.is_empty(), "{:?}", ok.errors);
-        let mut dns = chain("dns_input", "opensnitch", "inet", "filter", "input");
+        let mut dns = chain("dns_input", "sentry", "inet", "filter", "input");
         dns.priority = "75".to_string();
         assert!(plan(dns.clone()).errors.is_empty());
         dns.priority = "-150".to_string();
         for c in [
-            chain("mangle_output", "opensnitch", "inet", "mangle", "input"),
-            chain("mangle_output", "opensnitch", "inet", "natdest", "output"),
-            chain("mangle_output", "opensnitch", "inet", "", ""),
-            chain("dns_input", "opensnitch", "inet", "filter", "output"),
-            chain("dns_input", "opensnitch", "inet", "mangle", "input"),
+            chain("mangle_output", "sentry", "inet", "mangle", "input"),
+            chain("mangle_output", "sentry", "inet", "natdest", "output"),
+            chain("mangle_output", "sentry", "inet", "", ""),
+            chain("dns_input", "sentry", "inet", "filter", "output"),
+            chain("dns_input", "sentry", "inet", "mangle", "input"),
             dns,
         ] {
             let name = c.name.clone();
@@ -1257,7 +1257,7 @@ table inet opensnitch {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!(plan.tables.len(), 1);
         let t = &plan.tables[0];
-        assert_eq!(t.id, TableId::opensnitch());
+        assert_eq!(t.id, TableId::sentry());
         let names: Vec<&str> = t.chains.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1321,16 +1321,16 @@ table inet opensnitch {
         assert!(s.text.contains(expected_input), "{}", s.text);
         let expected_dns = "\tchain dns_input {
 \t\ttype filter hook input priority 75; policy accept;
-\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\tudp sport 53 ct state established ct direction reply queue num 0 bypass comment \"sentry-key-interception\"
 \t}
 ";
         assert!(s.text.contains(expected_dns), "{}", s.text);
         let expected_output = "\tchain mangle_output {
 \t\ttype filter hook output priority -150; policy accept;
-\t\ticmp type { echo-request, echo-reply, destination-unreachable } accept comment \"opensnitch-key-system\"
-\t\ticmpv6 type { echo-request, echo-reply, destination-unreachable } accept comment \"opensnitch-key-system\"
-\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"opensnitch-key-interception\"
-\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"opensnitch-key-interception\"
+\t\ticmp type { echo-request, echo-reply, destination-unreachable } accept comment \"sentry-key-system\"
+\t\ticmpv6 type { echo-request, echo-reply, destination-unreachable } accept comment \"sentry-key-system\"
+\t\tmeta l4proto != tcp ct state related,new queue num 0 bypass comment \"sentry-key-interception\"
+\t\ttcp flags & (fin|syn|rst|ack) == syn queue num 0 bypass comment \"sentry-key-interception\"
 \t}
 ";
         assert!(s.text.contains(expected_output), "{}", s.text);
@@ -1351,7 +1351,7 @@ table inet opensnitch {
 
     #[test]
     fn invalid_rules_are_reported() {
-        let mut c = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        let mut c = chain("filter_input", "sentry", "inet", "filter", "input");
         c.rules = vec![
             rule("good", "tcp", &[("dport", "22")], "accept"),
             rule("bad-port", "tcp", &[("dport", "ssh")], "accept"),
@@ -1371,9 +1371,9 @@ table inet opensnitch {
         assert_eq!(rules[0].text, "tcp dport 22 accept");
 
         let bad_chains = vec![
-            chain("", "opensnitch", "inet", "filter", "input"),
-            chain("c", "opensnitch", "", "filter", "input"),
-            chain("c", "opensnitch", "foo", "filter", "input"),
+            chain("", "sentry", "inet", "filter", "input"),
+            chain("c", "sentry", "", "filter", "input"),
+            chain("c", "sentry", "foo", "filter", "input"),
             chain("c", "bad table", "inet", "filter", "input"),
             chain("c", "t", "inet", "natdest", "forward"),
             chain("c", "t", "netdev", "filter", "input"),
@@ -1459,9 +1459,9 @@ table inet opensnitch {
 add counter ip mytable out-counter
 add chain ip mytable output { type filter hook output priority 0; policy accept; }
 add chain ip mytable web
-insert rule ip mytable output counter name \"out-counter\" notrack comment \"opensnitch-key-system\"
-insert rule ip mytable output tcp dport 80 jump web comment \"opensnitch-key-system\"
-insert rule ip mytable web log prefix \"web\" accept comment \"opensnitch-key-system\"
+insert rule ip mytable output counter name \"out-counter\" notrack comment \"sentry-key-system\"
+insert rule ip mytable output tcp dport 80 jump web comment \"sentry-key-system\"
+insert rule ip mytable web log prefix \"web\" accept comment \"sentry-key-system\"
 "
         );
         assert_eq!(s.tables, BTreeSet::from([TableId::new("ip", "mytable")]));
@@ -1472,7 +1472,7 @@ insert rule ip mytable web log prefix \"web\" accept comment \"opensnitch-key-sy
 		packets 0 bytes 0
 	}
 
-	counter opensnitch { # handle 8
+	counter sentry { # handle 8
 		packets 0 bytes 0
 	}
 
@@ -1484,30 +1484,30 @@ insert rule ip mytable web log prefix \"web\" accept comment \"opensnitch-key-sy
 
 	chain input { # handle 1
 		type filter hook input priority filter; policy drop;
-		tcp dport 443 accept comment "opensnitch-key-system" # handle 10
-		tcp dport { 80, 8080 } counter name "opensnitch" accept comment "opensnitch-key-system" # handle 9
+		tcp dport 443 accept comment "sentry-key-system" # handle 10
+		tcp dport { 80, 8080 } counter name "sentry" accept comment "sentry-key-system" # handle 9
 		tcp dport 22 accept comment "my { rule # handle 99" # handle 5
 		ip saddr @blocked drop # handle 6
 	}
 
 	chain newchain { # handle 7
-		tcp dport 443 accept comment "opensnitch-key-system" # handle 11
+		tcp dport 443 accept comment "sentry-key-system" # handle 11
 	}
 }
-table inet opensnitch { # handle 2
+table inet sentry { # handle 2
 	chain filter_input { # handle 1
 		type filter hook input priority filter; policy accept;
-		tcp dport 22 accept comment "opensnitch-key-system" # handle 5
+		tcp dport 22 accept comment "sentry-key-system" # handle 5
 	}
 	chain dns_input { # handle 3
 		type filter hook input priority filter + 75; policy accept;
-		udp sport 53 ct state established ct direction reply queue flags bypass to 0 comment "opensnitch-key-interception" # handle 4
+		udp sport 53 ct state established ct direction reply queue flags bypass to 0 comment "sentry-key-interception" # handle 4
 	}
 	chain mangle_output { # handle 2
 		type route hook output priority mangle; policy accept;
-		icmp type echo-request accept comment "opensnitch-key-system" # handle 6
-		meta l4proto != tcp ct state established,related queue flags bypass to 0 comment "opensnitch-key-interception" # handle 7
-		tcp flags & (fin | syn | rst | ack) == syn queue flags bypass to 0 comment "opensnitch-key-interception" # handle 8
+		icmp type echo-request accept comment "sentry-key-system" # handle 6
+		meta l4proto != tcp ct state established,related queue flags bypass to 0 comment "sentry-key-interception" # handle 7
+		tcp flags & (fin | syn | rst | ack) == syn queue flags bypass to 0 comment "sentry-key-interception" # handle 8
 	}
 }
 # Warning: table ip filter is managed by iptables-nft, do not touch!
@@ -1525,7 +1525,7 @@ table ip filter { # handle 3
         assert_eq!(rs.tables.len(), 3);
         let filter = &rs.tables[0];
         assert_eq!(filter.id, TableId::new("inet", "filter"));
-        assert_eq!(filter.counters, ["cnt1", "opensnitch"]);
+        assert_eq!(filter.counters, ["cnt1", "sentry"]);
         // the set
         assert!(filter.other);
         assert!(!rs.tables[1].other && !rs.tables[2].other);
@@ -1549,16 +1549,16 @@ table ip filter { # handle 3
         assert!(!interception_ok(&Ruleset::default()));
         // DNS rule not first
         let dns = "\t\tudp sport 53 ct state established ct direction reply queue flags bypass to 0 \
-                   comment \"opensnitch-key-interception\" # handle 4\n";
+                   comment \"sentry-key-interception\" # handle 4\n";
         let moved = LISTING.replace(dns, &format!("\t\taccept # handle 12\n{dns}"));
         assert_ne!(moved, LISTING);
         assert!(!interception_ok(&Ruleset::parse(&moved)));
         // a rule appended after the queue rules
-        let last = "== syn queue flags bypass to 0 comment \"opensnitch-key-interception\" # handle 8\n";
+        let last = "== syn queue flags bypass to 0 comment \"sentry-key-interception\" # handle 8\n";
         let appended = LISTING.replace(last, &format!("{last}\t\taccept # handle 9\n"));
         assert!(!interception_ok(&Ruleset::parse(&appended)));
         // missing rule
-        let missing = LISTING.replace("comment \"opensnitch-key-interception\" # handle 4", "# handle 4");
+        let missing = LISTING.replace("comment \"sentry-key-interception\" # handle 4", "# handle 4");
         assert!(!interception_ok(&Ruleset::parse(&missing)));
     }
 
@@ -1581,9 +1581,9 @@ table ip filter { # handle 3
         let with_state = |cookie| Nft::with_state_file(String::new(), 0, true, Some(state.clone()), Some(cookie));
         let mut nft = with_state(7);
         let s = nft.script(&plan, &cur, &|_| true, &|_| true);
-        // stale rules of ours in other tables are deleted, the opensnitch table is re-created,
+        // stale rules of ours in other tables are deleted, our table is re-created,
         // the user's chain policy is changed, a missing table is created
-        let (head, rest) = s.text.split_once("add table inet opensnitch\n").unwrap();
+        let (head, rest) = s.text.split_once("add table inet sentry\n").unwrap();
         assert_eq!(
             head,
             "delete rule inet filter input handle 10
@@ -1591,8 +1591,8 @@ delete rule inet filter input handle 9
 delete rule inet filter newchain handle 11
 "
         );
-        let (osn, tail) = rest.split_once("\n}\n").unwrap();
-        assert!(osn.starts_with("delete table inet opensnitch\ntable inet opensnitch {\n\tchain dns_input {"));
+        let (ours, tail) = rest.split_once("\n}\n").unwrap();
+        assert!(ours.starts_with("delete table inet sentry\ntable inet sentry {\n\tchain dns_input {"));
         assert_eq!(
             tail,
             "add counter inet filter mine
@@ -1600,9 +1600,9 @@ add table ip nat
 add chain inet filter input { type filter hook input priority filter; policy accept; }
 add chain inet filter mychain
 add chain ip nat post { type nat hook postrouting priority 100; policy accept; }
-insert rule inet filter input udp dport 53 drop comment \"opensnitch-key-system\"
-insert rule inet filter input tcp dport 80 accept comment \"opensnitch-key-system\"
-insert rule inet filter mychain counter name \"mine\" accept comment \"opensnitch-key-system\"
+insert rule inet filter input udp dport 53 drop comment \"sentry-key-system\"
+insert rule inet filter input tcp dport 80 accept comment \"sentry-key-system\"
+insert rule inet filter mychain counter name \"mine\" accept comment \"sentry-key-system\"
 "
         );
         assert_eq!(s.tables, BTreeSet::from([TableId::new("ip", "nat")]));
@@ -1645,15 +1645,15 @@ insert rule inet filter mychain counter name \"mine\" accept comment \"opensnitc
 	}
 	chain input { # handle 1
 		type filter hook input priority filter; policy accept;
-		tcp dport 80 accept comment "opensnitch-key-system" # handle 20
-		udp dport 53 drop comment "opensnitch-key-system" # handle 21
+		tcp dport 80 accept comment "sentry-key-system" # handle 20
+		udp dport 53 drop comment "sentry-key-system" # handle 21
 		tcp dport 22 accept # handle 5
 	}
 	chain mychain { # handle 7
-		counter name "mine" accept comment "opensnitch-key-system" # handle 22
+		counter name "mine" accept comment "sentry-key-system" # handle 22
 	}
 }
-table inet opensnitch { # handle 30
+table inet sentry { # handle 30
 }
 table ip nat { # handle 31
 	chain post { # handle 1
@@ -1665,7 +1665,7 @@ table ip nat { # handle 31
         let s = cleanup(&nft);
         assert_eq!(
             s.text,
-            "delete table inet opensnitch
+            "delete table inet sentry
 delete rule inet filter input handle 20
 delete rule inet filter input handle 21
 delete rule inet filter mychain handle 22
@@ -1691,7 +1691,7 @@ delete table ip nat
         assert_eq!(cleanup(&restarted), s);
         // (without it, only the rules are known to be ours: the policy stays
         // drop, the chains stay)
-        let unaware = "delete table inet opensnitch
+        let unaware = "delete table inet sentry
 delete rule inet filter input handle 20
 delete rule inet filter input handle 21
 delete rule inet filter mychain handle 22
@@ -1712,7 +1712,7 @@ delete rule inet filter mychain handle 22
             rule("c", "counter", &[("name", "icmp")], "accept"),
             rule("a", "tcp", &[("dport", "80")], "accept"),
         ];
-        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        let mut own = chain("filter_input", "sentry", "inet", "filter", "input");
         own.rules = vec![rule("o", "counter", &[("name", "log")], "accept")];
         let plan = Plan::new(Some(&config(vec![out, own])), Some((0, true)));
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
@@ -1731,12 +1731,12 @@ delete rule inet filter mychain handle 22
 
     #[test]
     fn keep_filters() {
-        let mut c = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        let mut c = chain("filter_input", "sentry", "inet", "filter", "input");
         c.rules = vec![
             rule("a", "tcp", &[("dport", "1")], "accept"),
             rule("b", "tcp", &[("dport", "2")], "accept"),
         ];
-        let other = chain("other", "opensnitch", "inet", "filter", "forward");
+        let other = chain("other", "sentry", "inet", "filter", "forward");
         let plan = Plan::new(Some(&config(vec![c, other])), Some((0, false)));
         let b = plan.chains().flat_map(|c| &c.rules).find(|r| r.id == "b").unwrap().n;
         let s = Nft::default().script(&plan, &Ruleset::default(), &|c| c.name == "filter_input", &|r| r.n == b);
@@ -1766,7 +1766,7 @@ delete rule inet filter mychain handle 22
             s.text,
             "add table inet filter
 add chain inet filter input { type filter hook input priority 0; policy accept; }
-insert rule inet filter input tcp dport 22 accept comment \"opensnitch-key-system\"
+insert rule inet filter input tcp dport 22 accept comment \"sentry-key-system\"
 "
         );
         nft.commit(s);
@@ -1775,7 +1775,7 @@ insert rule inet filter input tcp dport 22 accept comment \"opensnitch-key-syste
         let ours = "table inet filter { # handle 1
 \tchain input { # handle 1
 \t\ttype filter hook input priority filter; policy accept;
-\t\ttcp dport 22 accept comment \"opensnitch-key-system\" # handle 3
+\t\ttcp dport 22 accept comment \"sentry-key-system\" # handle 3
 \t}
 ";
         let theirs = "\tchain admin_input { # handle 5
@@ -1790,7 +1790,7 @@ insert rule inet filter input tcp dport 22 accept comment \"opensnitch-key-syste
             reload.text,
             "delete rule inet filter input handle 3
 add chain inet filter input { type filter hook input priority 0; policy accept; }
-insert rule inet filter input tcp dport 22 accept comment \"opensnitch-key-system\"
+insert rule inet filter input tcp dport 22 accept comment \"sentry-key-system\"
 "
         );
         // at exit: our rule and chain go, the table stays
@@ -1844,7 +1844,7 @@ delete table inet filter
         let listing = "table inet filter { # handle 1
 \tchain input { # handle 1
 \t\ttype filter hook input priority filter; policy accept;
-\t\ttcp dport 22 accept comment \"opensnitch-key-system\" # handle 3
+\t\ttcp dport 22 accept comment \"sentry-key-system\" # handle 3
 \t}
 }
 ";
@@ -1866,7 +1866,7 @@ delete table inet filter
             "delete rule inet filter input handle 3
 delete chain inet filter input
 add chain inet filter input { type filter hook input priority 10; policy drop; }
-insert rule inet filter input tcp dport 22 accept comment \"opensnitch-key-system\"
+insert rule inet filter input tcp dport 22 accept comment \"sentry-key-system\"
 "
         );
         // not with someone else's rule in it: nft reports the conflict

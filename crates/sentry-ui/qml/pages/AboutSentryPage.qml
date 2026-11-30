@@ -44,7 +44,7 @@ Kirigami.ScrollablePage {
                     Layout.fillWidth: true
                 }
                 PlainLabel {
-                    text: qsTr("Sentry asks what to do when an application connects to the network, and remembers your answers as rules. It works with Sentry and OpenSnitch daemons.")
+                    text: qsTr("Sentry asks what to do when an application connects to the network, and remembers your answers as rules.")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }

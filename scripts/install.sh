@@ -15,16 +15,13 @@
 #   --bin-dir DIR  install the programs found in DIR (nothing is built)
 #   --no-start     do not enable or (re)start the service
 #
-# The programs go to /usr/local, the configuration to /etc/opensnitchd (the
-# directory of OpenSnitch, whose setups the daemon runs as they are) and the
+# The programs go to /usr/local, the configuration to /etc/sentryd and the
 # unit to /etc/systemd/system.
 #  - A configuration file that is already there is never replaced, and the
 #    default rules are only given to a machine without a rules directory.
 #  - The daemon of a new configuration trusts the GUI of the user who runs
 #    this script (Server.AllowedUIDs), besides root.
 #  - Uninstalling keeps the configuration and the rules.
-#  - While the OpenSnitch daemon is running or enabled, sentryd is installed
-#    but not started: the two cannot share the packet queue.
 #
 # DESTDIR=DIR installs under DIR instead of / (packaging, or a look at what
 # would be installed): no root is needed and the service is left alone.
@@ -72,7 +69,7 @@ if [[ -n $DESTDIR ]]; then
 fi
 BIN=$DESTDIR/usr/local/bin
 SHARE=$DESTDIR/usr/local/share
-ETC=$DESTDIR/etc/opensnitchd
+ETC=$DESTDIR/etc/sentryd
 UNIT=$DESTDIR/etc/systemd/system/sentryd.service
 cd "$ROOT"
 
@@ -162,17 +159,6 @@ relabel() {
     fi
 }
 
-# The unit of an OpenSnitch daemon that is running or starts at boot, if any.
-opensnitch_unit() {
-    local unit
-    for unit in opensnitch opensnitchd; do
-        if systemctl is-active --quiet "$unit" 2> /dev/null || systemctl is-enabled --quiet "$unit" 2> /dev/null; then
-            echo "$unit"
-            return
-        fi
-    done
-}
-
 STATUS=0
 
 # The default configuration, whose daemon trusts the GUI of the user who
@@ -232,13 +218,7 @@ install_daemon() {
     command -v nft > /dev/null || command -v iptables > /dev/null \
         || warn "neither nft nor iptables is installed: the daemon needs one of them to intercept connections"
     systemctl daemon-reload
-    local other
-    other=$(opensnitch_unit)
-    if [[ -n $other ]]; then
-        warn "the OpenSnitch daemon ($other.service) is running or enabled, and two daemons cannot share the" \
-            "packet queue: sentryd is installed but not started. To switch to it:"
-        echo "    sudo systemctl disable --now $other && sudo systemctl enable --now sentryd" >&2
-    elif ((!START)); then
+    if ((!START)); then
         if systemctl is-active --quiet sentryd; then
             echo "    sentryd.service keeps running the previous version; to switch: sudo systemctl restart sentryd"
         else
@@ -252,7 +232,7 @@ install_daemon() {
         if systemctl is-active --quiet sentryd; then
             echo "    sentryd.service is enabled and running"
         else
-            warn "sentryd.service did not stay up: see journalctl -u sentryd and /var/log/opensnitchd.log"
+            warn "sentryd.service did not stay up: see journalctl -u sentryd and /var/log/sentryd.log"
             STATUS=1
         fi
     fi
@@ -298,7 +278,7 @@ uninstall_daemon() {
     if systemd; then systemctl daemon-reload; fi
     ((DROPPED)) || echo "    nothing to remove"
     if [[ -d $ETC ]]; then
-        echo "    kept $ETC (your configuration and rules, and OpenSnitch's); to delete it: sudo rm -r $ETC"
+        echo "    kept $ETC (your configuration and rules); to delete it: sudo rm -r $ETC"
     fi
 }
 
@@ -327,7 +307,7 @@ if [[ $ACTION == install ]]; then
     if ((GUI)); then
         echo "    The daemon asks its questions to the GUI: start \"Sentry\" from the application menu, or run sentry-ui."
     else
-        echo "    The daemon asks its questions to a GUI: sentry-ui (this script without --no-gui) or opensnitch-ui."
+        echo "    The daemon asks its questions to a GUI: sentry-ui (this script without --no-gui)."
     fi
     echo "    To remove what was installed: scripts/install.sh uninstall"
 else
