@@ -285,8 +285,9 @@ it, so `sentryd.service` limits what a flaw in it could do:
   The system calls that would use `CAP_SYS_PTRACE` beyond `/proc`, such as
   `ptrace` or `process_vm_readv`, are refused.
 - **Files:** the system is read-only, except `/etc/opensnitchd` (created if
-  needed) and `/var/log`. Homes are read-only and devices hidden. The files
-  the daemon creates, its log among them, are readable by root only.
+  needed), `/var/log` and `/run/sentryd`. Homes are read-only and devices
+  hidden. The files the daemon creates, its log among them, are readable by
+  root only.
 - **The rest:** kernel tunables are read-only. The daemon can't load
   kernel modules, read the kernel log or set the clock. It gets no new
   privileges, and no sockets other than unix, IP and netlink.
@@ -355,10 +356,16 @@ A `CapabilityBoundingSet=` line in a drop-in adds to the unit's list.
   the same priority, which of the two comes first is undefined.
 - `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
   `MonitorInterval`.
-- `Rules.Path`, `Rules.EnableChecksums`, `Stats`, `Server.Loggers`,
-  `Internal.FlushConnsOnStart`, `Tasks.ConfigPath`.
+- `Rules.Path` (`/etc/opensnitchd/rules` if empty), `Rules.EnableChecksums`,
+  `Stats`, `Server.Loggers`, `Internal.FlushConnsOnStart`,
+  `Tasks.ConfigPath`.
 
-Edits to the file are picked up live, and so are changes the GUI pushes.
+Edits to the file are picked up live, and so are changes the GUI pushes,
+except `FwOptions.QueueNum`: the daemon listens on its queue from start to
+exit, and its rules keep sending the packets there (a warning says so).
+The rules are read again only when their directory changes: that drops the
+temporary ones. `--queue-num`, `--rules-path` and `--fw-config-file` stay
+over the file's values.
 
 ## Testing
 
@@ -397,8 +404,10 @@ queues UDP traffic with iptables and checks that a deny rule matched on the
 process path really drops packets, while other traffic gets the default action.
 In `iptables` and `nftables` modes the daemon installs its own interception
 rules, and the script also checks that they're removed when it exits, that a
-packet the firewall drops is dropped whatever its source port, and that
-rejecting a connection leaves another one with the same ports alone. For
+packet the firewall drops is dropped whatever its source port, that
+rejecting a connection leaves another one with the same ports alone, and
+that a `QueueNum` changed in the configuration does not move the rules off
+the queue the daemon listens on. For
 DNS, `scripts/dns_test.py` plays the system's resolver (the first IPv4
 nameserver of `/etc/resolv.conf`): its answer is delivered and the name it
 gives then matches rules; an answer nobody asked for, one from another
@@ -408,10 +417,13 @@ resolver after the daemon (DNAT) is judged on the address it was sent to,
 while its answer still names the address. In every mode, a datagram sent
 from a raw socket, which no process's socket sent, must get the default
 action and a warning in the daemon's log, and one from port 53 that looks
-like a DNS answer must go through the rules. In
-`nftables` mode it also checks that a chain someone else added to a table the
-daemon created survives the daemon. The script can run without root in a user
-namespace: `unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
+like a DNS answer must go through the rules. In `nftables` mode it also
+checks that a chain someone else added to a table the daemon created
+survives the daemon, that a system rule whose counter nft refuses (named
+`icmp`) is left out alone, and that after a crash (`SIGKILL`) the daemon
+started next removes on exit the chain the crashed one created. The script
+can run without root in a user namespace, but for the crash:
+`unshare -Urn scripts/e2e-nfqueue.sh target/debug/sentryd nftables`.
 With `ebpf` as last argument, the daemon uses the eBPF process monitor and
 the script checks that the probes found the processes, that execs are
 tracked, and that the rule applies to a sender that exits or runs another
@@ -426,8 +438,8 @@ GUI in `e2e-gui.sh`, then run as `nobody`. That way the daemon has to see
 another user's processes and connect to another user's socket (mode 0600),
 which is the case its capabilities are for. The scripts also check that:
 - the service has fewer capabilities than root;
-- it can write its configuration directory and `/var/log`, but not `/usr`,
-  `/etc` or the homes;
+- it can write its configuration directory, `/var/log` and `/run/sentryd`,
+  but not `/usr`, `/etc` or the homes;
 - it is still running at the end;
 - its log has no permission error.
 

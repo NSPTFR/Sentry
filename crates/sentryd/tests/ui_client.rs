@@ -3,12 +3,14 @@
 
 use sentry_proto::protocol as pb;
 use sentry_proto::protocol::ui_server::{Ui, UiServer};
+use sentryd::config::Config;
 use sentryd::conman::Connection;
 use sentryd::loggers::LoggerManager;
 use sentryd::procmon::Process;
 use sentryd::rule::Loader;
+use sentryd::rule::Rule;
 use sentryd::statistics::Statistics;
-use sentryd::ui::Client;
+use sentryd::ui::{Client, StartOptions};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -149,7 +151,8 @@ async fn client_talks_to_gui() {
     let client = {
         let (rules, stats) = (rules.clone(), stats.clone());
         let cfg = cfg_file.to_str().unwrap().to_string();
-        tokio::task::spawn_blocking(move || Client::new(handle, "", &cfg, stats, rules, loggers))
+        let start = StartOptions::default();
+        tokio::task::spawn_blocking(move || Client::new(handle, "", start, &cfg, stats, rules, loggers))
             .await
             .unwrap()
     };
@@ -390,6 +393,88 @@ async fn client_talks_to_gui() {
     .await
     .unwrap();
     wait_for("task stopped", || !client.tasks.has_task("node-monitor-unix:/local")).await;
+
+    client.close();
+}
+
+/// A configuration change reloads the rules only when their directory
+/// changes: not for a configuration without "Rules" (as OpenSnitch's before
+/// 1.6), which would drop the temporary rules the user answered each time.
+/// The command line's directory stays over the configuration's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_changes_keep_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules_dir = dir.path().join("rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    let file_rule: Rule = serde_json::from_value(serde_json::json!({
+        "name": "001-from-file", "enabled": true, "action": "deny", "duration": "always",
+        "operator": {"type": "simple", "operand": "dest.port", "data": "23", "sensitive": false},
+    }))
+    .unwrap();
+    Loader::save(&file_rule, &rules_dir.join("001-from-file.json")).unwrap();
+    let cfg_file = dir.path().join("default-config.json");
+    let config = |duration: &str| {
+        serde_json::json!({
+            "Server": {"Address": ""},
+            "DefaultAction": "allow",
+            "DefaultDuration": duration,
+            "ProcMonitorMethod": "proc",
+            "LogLevel": 3,
+            "Firewall": "none",
+        })
+        .to_string()
+    };
+    std::fs::write(&cfg_file, config("once")).unwrap();
+
+    let rules = Loader::new(false);
+    let loggers = Arc::new(LoggerManager::new());
+    let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
+    let handle = tokio::runtime::Handle::current();
+    let start = StartOptions {
+        rules_path: rules_dir.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let client = {
+        let rules = rules.clone();
+        let cfg = cfg_file.to_str().unwrap().to_string();
+        tokio::task::spawn_blocking(move || Client::new(handle, "", start, &cfg, stats, rules, loggers))
+            .await
+            .unwrap()
+    };
+    let rules_path = std::fs::canonicalize(&rules_dir).unwrap();
+    assert_eq!(rules.path(), rules_path.to_str().unwrap());
+    let mut answered = file_rule.clone();
+    answered.name = "002-answered".into();
+    answered.duration = "until restart".into();
+    rules.replace(answered, false).unwrap();
+    let names = || rules.get_all().iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(), ["001-from-file", "002-answered"]);
+    // (seen only if the directory is read again: no live reload here)
+    let mut unseen = file_rule.clone();
+    unseen.name = "003-unseen".into();
+    Loader::save(&unseen, &rules_dir.join("003-unseen.json")).unwrap();
+
+    // from the GUI, and from the file
+    let (cfg, _) = Config::load(cfg_file.to_str().unwrap()).unwrap();
+    client.apply_configuration(true, cfg).unwrap();
+    std::fs::write(&cfg_file, config("until restart")).unwrap();
+    wait_for("the edited configuration", || {
+        client.default_duration() == "until restart"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(names(), ["001-from-file", "002-answered"]);
+    assert_eq!(rules.path(), rules_path.to_str().unwrap());
+
+    // another directory in the configuration: the command line's stays
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut cfg: serde_json::Value = serde_json::from_str(&config("once")).unwrap();
+    cfg["Rules"] = serde_json::json!({"Path": other.to_str().unwrap()});
+    std::fs::write(&cfg_file, cfg.to_string()).unwrap();
+    wait_for("the edited configuration", || client.default_duration() == "once").await;
+    assert_eq!(names(), ["001-from-file", "002-answered"]);
+    assert_eq!(rules.path(), rules_path.to_str().unwrap());
 
     client.close();
 }

@@ -9,12 +9,20 @@
 //!   missing and our rules are inserted with a comment
 //!   (`opensnitch-key-system`), so they can be deleted by handle later on.
 //!   Nothing else in those tables is touched.
+//!
+//! What was added to the other tables (tables, chains, counters, and the
+//! policies changed) is also kept in a file under /run, for the daemon that
+//! starts after a crash: it removes it all, as the one that crashed would
+//! have.
 
 use super::config::{FwChain, SystemConfig};
 use super::{exprs, INTERCEPTION_KEY, SYSTEM_KEY};
 use crate::core;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
 pub const NAME: &str = "nftables";
 pub const TABLE: &str = "opensnitch";
@@ -30,7 +38,7 @@ const DNS_ANSWERS: &str = "udp sport 53 ct state established ct direction reply"
 const FAMILIES: &[&str] = &["inet", "ip", "ip6", "bridge", "arp", "netdev"];
 const PRIORITY_NAMES: &[&str] = &["raw", "mangle", "dstnat", "filter", "security", "srcnat", "out"];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TableId {
     pub family: String,
     pub name: String,
@@ -90,6 +98,9 @@ pub struct RulePlan {
     pub text: String,
     pub key: &'static str,
     pub id: String,
+    /// The named counters it uses: declared only with it, so that a name
+    /// nft refuses (`icmp`, `log`...) fails this rule, not the others.
+    pub counters: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +116,6 @@ pub struct ChainPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TablePlan {
     pub id: TableId,
-    pub counters: Vec<String>,
     pub chains: Vec<ChainPlan>,
 }
 
@@ -147,7 +157,6 @@ impl Plan {
             None => {
                 self.tables.push(TablePlan {
                     id: table.clone(),
-                    counters: Vec::new(),
                     chains: Vec::new(),
                 });
                 self.tables.len() - 1
@@ -190,7 +199,6 @@ impl Plan {
         let base = chain_base(chain).map_err(|e| format!("{e} (chain {name})"))?;
 
         let mut rules = Vec::new();
-        let mut counters = Vec::new();
         for r in chain.rules.iter().filter(|r| r.enabled) {
             let id = if r.uuid.is_empty() {
                 r.description.clone()
@@ -198,27 +206,18 @@ impl Plan {
                 r.uuid.clone()
             };
             match exprs::rule(r, &family) {
-                Ok(Some(t)) => {
-                    counters.extend(t.counters);
-                    rules.push(RulePlan {
-                        n: self.next(),
-                        text: t.text,
-                        key: SYSTEM_KEY,
-                        id,
-                    });
-                }
+                Ok(Some(t)) => rules.push(RulePlan {
+                    n: self.next(),
+                    text: t.text,
+                    key: SYSTEM_KEY,
+                    id,
+                    counters: t.counters,
+                }),
                 Ok(None) => crate::debug!("nftables: rule without expressions skipped ({})", id),
                 Err(e) => self.errors.push(format!("{e} ({id})")),
             }
         }
         self.chain(&table, name, base).rules.extend(rules);
-        if let Some(t) = self.tables.iter_mut().find(|t| t.id == table) {
-            for c in counters {
-                if !t.counters.contains(&c) {
-                    t.counters.push(c);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -235,6 +234,7 @@ impl Plan {
             text,
             key: INTERCEPTION_KEY,
             id: String::new(),
+            counters: Vec::new(),
         };
         let (dns, other, syn) = (self.next(), self.next(), self.next());
         let table = TableId::opensnitch();
@@ -518,7 +518,7 @@ pub fn interception_ok(rs: &Ruleset) -> bool {
 }
 
 /// A chain of another table that we created or whose policy we changed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ForeignChain {
     table: TableId,
     name: String,
@@ -537,6 +537,51 @@ struct Script {
     counters: BTreeSet<(TableId, String)>,
 }
 
+/// Where the daemons keep what they added to the ruleset.
+const STATE_DIR: &str = "/run/sentryd";
+
+/// What we added to the other tables, as saved for the next daemon.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Added {
+    /// The network namespace's: the file's name holds its inode, which is
+    /// reused once it is gone.
+    netns_cookie: Option<u64>,
+    tables: BTreeSet<TableId>,
+    chains: Vec<ForeignChain>,
+    counters: BTreeSet<(TableId, String)>,
+}
+
+/// The file for this network namespace: a daemon in another one (a test's)
+/// has a ruleset of its own.
+fn state_file() -> Option<PathBuf> {
+    let netns = std::fs::metadata("/proc/self/ns/net").ok()?.ino();
+    Some(Path::new(STATE_DIR).join(format!("nftables-{netns}.json")))
+}
+
+/// Identifies this network namespace while the system runs (Linux 5.14 or
+/// later).
+fn netns_cookie() -> Option<u64> {
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    const SO_NETNS_COOKIE: libc::c_int = 0x50;
+    #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+    const SO_NETNS_COOKIE: libc::c_int = 71;
+    use std::os::fd::AsRawFd;
+    let sock = std::os::unix::net::UnixDatagram::unbound().ok()?;
+    let mut cookie = 0u64;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: the option is a u64, written to `cookie`, of `len` bytes.
+    let res = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_NETNS_COOKIE,
+            (&mut cookie as *mut u64).cast(),
+            &mut len,
+        )
+    };
+    (res == 0 && len as usize == std::mem::size_of::<u64>()).then_some(cookie)
+}
+
 #[derive(Debug, Default)]
 pub struct Nft {
     bin: String,
@@ -548,15 +593,104 @@ pub struct Nft {
     tables: BTreeSet<TableId>,
     chains: Vec<ForeignChain>,
     counters: BTreeSet<(TableId, String)>,
+    /// Where they are saved (none in tests).
+    state_file: Option<PathBuf>,
+    netns_cookie: Option<u64>,
+    /// Saving them failed already (said once).
+    unsaved: bool,
 }
 
 impl Nft {
+    /// Takes over what a previous daemon added to the other tables, if it
+    /// did not remove it (it crashed).
     pub fn new(bin: String, queue_num: u16, bypass: bool) -> Nft {
-        Nft {
+        Nft::with_state_file(bin, queue_num, bypass, state_file(), netns_cookie())
+    }
+
+    fn with_state_file(
+        bin: String,
+        queue_num: u16,
+        bypass: bool,
+        state_file: Option<PathBuf>,
+        netns_cookie: Option<u64>,
+    ) -> Nft {
+        let mut nft = Nft {
             bin,
             queue_num,
             bypass,
+            state_file,
+            netns_cookie,
             ..Default::default()
+        };
+        let Some(path) = nft.state_file.clone() else {
+            return nft;
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return nft,
+            Err(e) => {
+                crate::warning!("nftables: {}: {}", path.display(), e);
+                return nft;
+            }
+        };
+        match serde_json::from_str::<Added>(&raw) {
+            // (another namespace's, that had this inode)
+            Ok(added) if added.netns_cookie.is_some() && added.netns_cookie != netns_cookie => {
+                crate::debug!("nftables: {} is another network namespace's", path.display());
+            }
+            Ok(added) => {
+                crate::info!(
+                    "nftables: a previous daemon left {} chains in other tables ({})",
+                    added.chains.len(),
+                    path.display()
+                );
+                nft.tables = added.tables;
+                nft.chains = added.chains;
+                nft.counters = added.counters;
+            }
+            Err(e) => crate::warning!("nftables: {}: {}", path.display(), e),
+        }
+        nft
+    }
+
+    /// Saves what we added to the other tables; with nothing left, removes
+    /// the file.
+    fn save_state(&mut self) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let res = if self.tables.is_empty() && self.chains.is_empty() && self.counters.is_empty() {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                res => res,
+            }
+        } else {
+            let added = Added {
+                netns_cookie: self.netns_cookie,
+                tables: self.tables.clone(),
+                chains: self.chains.clone(),
+                counters: self.counters.clone(),
+            };
+            let dir = path.parent().unwrap_or(Path::new(STATE_DIR));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .and_then(|()| serde_json::to_vec(&added).map_err(std::io::Error::other))
+                .and_then(|raw: Vec<u8>| core::write_atomic(path, &raw))
+        };
+        match res {
+            Ok(()) => self.unsaved = false,
+            Err(e) if !self.unsaved => {
+                self.unsaved = true;
+                crate::warning!(
+                    "nftables: could not save what was added to the ruleset in {} ({}): after a crash, the next \
+                     daemon will not remove it",
+                    path.display(),
+                    e
+                );
+            }
+            Err(_) => {}
         }
     }
 
@@ -600,6 +734,17 @@ impl Nft {
                 .any(|c| c.name == name && keep_chain(c))
         };
         let previous = |id: &TableId, name: &str| self.chains.iter().find(|p| p.table == *id && p.name == name);
+        // the counters of a table's rules that are kept
+        let counters = |t: &TablePlan| {
+            let mut names: Vec<String> = Vec::new();
+            let rules = t.chains.iter().filter(|c| keep_chain(c)).flat_map(|c| &c.rules);
+            for name in rules.filter(|r| keep_rule(r)).flat_map(|r| &r.counters) {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            names
+        };
         // the chains to have in the other tables
         let foreign = || {
             plan.tables
@@ -652,7 +797,7 @@ impl Nft {
             }
         }
         for (tid, name) in &self.counters {
-            let planned = plan.tables.iter().any(|t| t.id == *tid && t.counters.contains(name));
+            let planned = plan.tables.iter().any(|t| t.id == *tid && counters(t).contains(name));
             if !planned && cur.table(tid).is_some_and(|t| t.counters.contains(name)) {
                 let _ = writeln!(out, "delete counter {tid} {name}");
             }
@@ -667,7 +812,7 @@ impl Nft {
         // the interception table: replaced as a whole
         for t in plan.tables.iter().filter(|t| t.id == osn) {
             let _ = writeln!(out, "add table {0}\ndelete table {0}\ntable {0} {{", t.id);
-            for c in &t.counters {
+            for c in counters(t) {
                 let _ = writeln!(out, "\tcounter {c} {{\n\t}}");
             }
             for c in t.chains.iter().filter(|c| keep_chain(c)) {
@@ -692,9 +837,9 @@ impl Nft {
             if lt.is_none() || self.tables.contains(&t.id) {
                 s.tables.insert(t.id.clone());
             }
-            for name in &t.counters {
+            for name in counters(t) {
                 let key = (t.id.clone(), name.clone());
-                if lt.is_some_and(|lt| lt.counters.contains(name)) && !self.counters.contains(&key) {
+                if lt.is_some_and(|lt| lt.counters.contains(&name)) && !self.counters.contains(&key) {
                     continue;
                 }
                 let _ = writeln!(out, "add counter {} {name}", t.id);
@@ -751,9 +896,13 @@ impl Nft {
     }
 
     fn commit(&mut self, s: Script) {
+        let changed = (&self.tables, &self.chains, &self.counters) != (&s.tables, &s.chains, &s.counters);
         self.tables = s.tables;
         self.chains = s.chains;
         self.counters = s.counters;
+        if changed || self.unsaved {
+            self.save_state();
+        }
     }
 
     fn run(&self, script: &str, check: bool) -> anyhow::Result<()> {
@@ -1302,7 +1451,10 @@ table ip filter { # handle 3
         let plan = Plan::new(Some(&config(vec![input, new, nat])), Some((0, true)));
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
 
-        let mut nft = Nft::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("sentryd").join("nftables-1.json");
+        let with_state = |cookie| Nft::with_state_file(String::new(), 0, true, Some(state.clone()), Some(cookie));
+        let mut nft = with_state(7);
         let s = nft.script(&plan, &cur, &|_| true, &|_| true);
         // stale rules of ours in other tables are deleted, the opensnitch table is re-created,
         // the user's chain policy is changed, a missing table is created
@@ -1384,7 +1536,8 @@ table ip nat { # handle 31
 	}
 }
 "#;
-        let s = nft.script(&Plan::default(), &Ruleset::parse(after), &|_| true, &|_| true);
+        let cleanup = |nft: &Nft| nft.script(&Plan::default(), &Ruleset::parse(after), &|_| true, &|_| true);
+        let s = cleanup(&nft);
         assert_eq!(
             s.text,
             "delete table inet opensnitch
@@ -1405,6 +1558,50 @@ delete table ip nat
                 ..Default::default()
             }
         );
+
+        // The daemon crashed: the next one (in this network namespace) knows
+        // what it added, and removes the same, then the file
+        assert!(state.exists());
+        let mut restarted = with_state(7);
+        assert_eq!(cleanup(&restarted), s);
+        // (without it, only the rules are known to be ours: the policy stays
+        // drop, the chains stay)
+        let unaware = "delete table inet opensnitch
+delete rule inet filter input handle 20
+delete rule inet filter input handle 21
+delete rule inet filter mychain handle 22
+";
+        assert_eq!(cleanup(&with_state(8)).text, unaware);
+        restarted.commit(cleanup(&restarted));
+        assert!(!state.exists());
+        assert_eq!(cleanup(&with_state(7)).text, unaware);
+    }
+
+    /// A named counter is declared with the rules using it, not in the
+    /// script that adds the interception rules alone: a name nft refuses
+    /// (`icmp`, `log`...) fails those rules, not the interception.
+    #[test]
+    fn counters_come_with_their_rules() {
+        let mut out = chain("output", "mytable", "ip", "filter", "output");
+        out.rules = vec![
+            rule("c", "counter", &[("name", "icmp")], "accept"),
+            rule("a", "tcp", &[("dport", "80")], "accept"),
+        ];
+        let mut own = chain("filter_input", "opensnitch", "inet", "filter", "input");
+        own.rules = vec![rule("o", "counter", &[("name", "log")], "accept")];
+        let plan = Plan::new(Some(&config(vec![out, own])), Some((0, true)));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let (nft, cur) = (Nft::default(), Ruleset::default());
+        let base = nft.script(&plan, &cur, &|_| false, &|_| false);
+        assert!(base.text.contains("queue num 0 bypass"), "{}", base.text);
+        let tcp = nft.script(&plan, &cur, &|_| true, &|r| r.text.starts_with("tcp"));
+        for s in [&base, &tcp] {
+            assert!(!s.text.contains("counter"), "{}", s.text);
+            assert!(s.counters.is_empty());
+        }
+        let all = nft.script(&plan, &cur, &|_| true, &|_| true);
+        assert!(all.text.contains("add counter ip mytable icmp\n"), "{}", all.text);
+        assert!(all.text.contains("\tcounter log {\n\t}\n"), "{}", all.text);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use sentryd::loggers::LoggerManager;
 use sentryd::netfilter::{self, Packet, Verdict};
 use sentryd::rule::{self, Loader, Rule};
 use sentryd::statistics::Statistics;
-use sentryd::ui::Client;
+use sentryd::ui::{Client, StartOptions};
 use sentryd::{core, dns, firewall, log, netlink, packet, procmon};
 use sentryd::{debug, error, fatal, important, info, warning};
 use std::sync::Arc;
@@ -215,7 +215,8 @@ impl Daemon {
         let r = match self.rules.find_first_match(con) {
             Some(r) => r,
             None => {
-                if !self.ui.connected() || !self.ui.try_start_asking() {
+                let asking = self.ui.connected().then(|| self.ui.try_start_asking()).flatten();
+                let Some(asking) = asking else {
                     debug!(
                         "UI is not running or busy, connected: {}, asking: {}",
                         self.ui.connected(),
@@ -223,9 +224,9 @@ impl Daemon {
                     );
                     self.apply_default_action(pkt, Some(con));
                     return None;
-                }
+                };
                 let answer = self.ask(con);
-                self.ui.stop_asking();
+                drop(asking);
                 match answer {
                     Some(r) => r,
                     None => {
@@ -345,12 +346,25 @@ fn main() {
         }
     };
 
+    if !args.rules_path.is_empty() {
+        if let Err(e) = std::fs::read_dir(&args.rules_path) {
+            fatal!("Error loading rules path {}: {}", args.rules_path, e);
+        }
+    }
     let rules = Loader::new(!args.no_live_reload);
     let loggers = Arc::new(LoggerManager::new());
     let stats = Arc::new(Statistics::new(rules.clone(), loggers.clone()));
+    // (the command line's values are applied with the configuration, and
+    // kept over it when it changes)
+    let start = StartOptions {
+        queue_num: qnum,
+        fw_config_file: args.fw_config_file.clone(),
+        rules_path: args.rules_path.clone(),
+    };
     let ui = Client::new(
         rt.handle().clone(),
         &args.ui_socket,
+        start,
         &args.config_file,
         stats.clone(),
         rules.clone(),
@@ -379,29 +393,6 @@ fn main() {
 
     if args.overrides_logging() {
         setup_logging(&args);
-    }
-    let fw_cfg = if args.fw_config_file.is_empty() {
-        cfg.fw_options.config_path.clone()
-    } else {
-        args.fw_config_file.clone()
-    };
-    if !args.fw_config_file.is_empty() || qnum != cfg.fw_options.queue_num {
-        info!("Reloading fw rules from {}, queue {} ...", fw_cfg, qnum);
-        if let Err(e) = firewall::reload(
-            &cfg.firewall,
-            &fw_cfg,
-            &cfg.fw_options.monitor_interval,
-            cfg.fw_options.queue_bypass,
-            qnum,
-        ) {
-            error!("firewall reload error: {}", e);
-        }
-    }
-    if !args.rules_path.is_empty() {
-        info!("Reloading rules from {} ...", args.rules_path);
-        if let Err(e) = rules.reload(&args.rules_path) {
-            die(&format!("Error loading rules path {}: {}", args.rules_path, e));
-        }
     }
     if !args.process_monitor_method.is_empty() {
         if let Err(e) = procmon::set_monitor_method(&args.process_monitor_method) {

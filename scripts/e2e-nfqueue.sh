@@ -28,8 +28,14 @@
 #    address it was sent to, and its answer still names the address;
 #  - (iptables, nftables) rejecting a connection leaves another one with the
 #    same ports alone;
+#  - (iptables, nftables) FwOptions.QueueNum changed while the daemon runs
+#    does not move the rules off the queue it listens on;
 #  - (nftables) a chain someone else added to a table the daemon created is
-#    still there after the daemon exits.
+#    still there after the daemon exits;
+#  - (nftables) a system rule whose counter nft refuses (named "icmp") is
+#    left out alone: interception and the other rules stay;
+#  - (nftables, as real root) after a crash, the daemon started next removes
+#    on exit the chain the crashed one created.
 set -euo pipefail
 BIN=$(realpath "${1:?usage: $0 <path to sentryd> [none|iptables|nftables] [proc|ebpf]}")
 FW=${2:-none}
@@ -149,7 +155,8 @@ dns_checks() {
     expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
 }
 
-start_daemon "$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug
+DAEMON_ARGS=("$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug)
+start_daemon "${DAEMON_ARGS[@]}"
 sleep 1.5
 # (the client runs as nobody with a unit: as_user)
 expect "$(as_user python3 -I - 9997 < "$HERE/udp_test.py")" DELIVERED
@@ -166,6 +173,12 @@ if [[ "$FW" != none ]]; then
         dns_checks
     fi
     expect "$(python3 "$HERE/tcp_reject_test.py")" "reject: OK"
+    # nobody reads queue 1: with QueueBypass, all would pass
+    sed -i 's/"QueueNum":0/"QueueNum":1/' "$WORK/config.json"
+    sleep 2
+    expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    grep -q 'FwOptions.QueueNum is now 1: the daemon listens on queue 0' "$WORK/daemon.log" ||
+        FAILED+=("no warning about the changed QueueNum")
 fi
 if [[ "$FW" == nftables ]]; then
     nft add chain inet filter admin_input '{ type filter hook input priority 10; policy accept; }'
@@ -175,6 +188,32 @@ if [[ "$FW" == nftables ]]; then
     nft delete table inet opensnitch
     sleep 3
     expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    # the daemon crashes, and starts again (as systemd restarts it). (What
+    # it added is kept in /run/sentryd: not in a user namespace, where /run
+    # is not root's)
+    if [[ -w /run ]]; then
+        crash_daemon
+        start_daemon "${DAEMON_ARGS[@]}"
+        sleep 1.5
+        expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    fi
+    # a counter named like an nft keyword: that rule fails, alone (it is
+    # reported under the id the daemon gives it)
+    python3 -I - "$WORK/system-fw.json" <<'PY'
+import json, os, sys
+cfg = json.load(open(sys.argv[1]))
+cfg["SystemRules"][0]["Chains"][0]["Rules"].append({
+    "Enabled": True, "Description": "a counter named icmp", "Target": "drop", "TargetParameters": "",
+    "Expressions": [{"Statement": {"Op": "", "Name": "counter", "Values": [{"Key": "name", "Value": "icmp"}]}},
+                    {"Statement": {"Op": "", "Name": "udp", "Values": [{"Key": "dport", "Value": "9995"}]}}]})
+json.dump(cfg, open(sys.argv[1] + ".new", "w"))
+os.replace(sys.argv[1] + ".new", sys.argv[1])
+PY
+    sleep 3
+    expect "$(python3 "$HERE/udp_test.py" 9998)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 9996 127.0.0.1 54)" BLOCKED
+    grep -qE 'WAR .*unexpected icmp.* \([0-9a-f-]{36}\)$' "$WORK/daemon.log" ||
+        FAILED+=("the rule with a counter named icmp was not reported")
 fi
 if [[ "$METHOD" == ebpf ]]; then
     # (by then /proc shows nothing, or /bin/true: the probes saw the sender)
@@ -206,6 +245,10 @@ if [[ "$FW" == nftables ]]; then
     AFTER=$(nft list ruleset)
     [[ "$AFTER" == *"tcp dport 8443 drop"* ]] || FAILED+=("the chain added to 'inet filter' was removed with the daemon's")
     [[ "$AFTER" != *"table inet opensnitch"* ]] || FAILED+=("the daemon's table was left behind")
+    # (created by the daemon that crashed, from system-fw.json)
+    if nft list chain inet filter input > /dev/null 2>&1; then
+        FAILED+=("the chain the crashed daemon created was left behind")
+    fi
 fi
 if [[ ${#FAILED[@]} -eq 0 ]]; then
     echo "e2e: OK"
