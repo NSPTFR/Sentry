@@ -151,3 +151,95 @@ jobs:
         with:
           name: gui-screenshots
           path: screenshots/
+
+  # Arch Linux and Fedora, in their containers: what differs between
+  # distributions in user space (glibc, nft, iptables, NSS, Qt, Kirigami and
+  # qqc2-desktop-style), on the runner's kernel. Not tested here: SELinux
+  # (the runner's kernel has AppArmor), and the service, as no systemd runs
+  # in a container (the test job checks it).
+  distros:
+    name: ${{ matrix.distro }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [archlinux, fedora]
+    container:
+      image: ${{ matrix.distro }}:latest
+      # (network namespaces, netfilter and its packet queue)
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    env:
+      # (the images have no locale set, and Qt then says it switches to this one)
+      LANG: C.UTF-8
+    steps:
+      - name: Packages
+        run: |
+          case ${{ matrix.distro }} in
+            archlinux)
+              pacman -Syu --noconfirm --needed git gcc make python perl iproute2 nftables iptables \
+                util-linux procps-ng qt6-base qt6-declarative qt6-svg kirigami qqc2-desktop-style
+              ;;
+            fedora)
+              dnf install -y git gcc gcc-c++ make python3 perl-interpreter iproute nftables iptables-nft \
+                util-linux procps-ng qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg kf6-kirigami \
+                kf6-qqc2-desktop-style
+              ;;
+          esac
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.distro }}
+      - run: cargo test
+      - name: End-to-end tests (network namespace)
+        run: |
+          cargo build -p sentryd -p sentry-ui-core --examples
+          for fw in none iptables nftables; do
+            unshare --net --fork scripts/e2e-nfqueue.sh target/debug/sentryd $fw
+          done
+          unshare --net --fork scripts/e2e-gui.sh target/debug
+      - name: The GUI, with the distribution's Qt and Kirigami
+        env:
+          # (else their Qt, with stderr not a terminal, sends what it logs to
+          # the journal: none in a container, and the log shows nothing)
+          QT_FORCE_STDERR_LOGGING: "1"
+        run: |
+          cargo build -p sentry-ui
+          cargo test -p sentry-ui
+          T=$(mktemp -d)
+          ./target/debug/examples/demo_daemon "unix://$T/osui.sock" 3 > "$T/demo.log" 2>&1 & DEMO=$!
+          QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+            ./target/debug/sentry-ui --selftest \
+            --settings "$T/settings.json" --socket "unix://$T/osui.sock"
+          # On KDE: the Plasma style, from the distribution's qqc2-desktop-style
+          # (the gui job's Qt does not see one)
+          XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+            ./target/debug/sentry-ui --selftest \
+            --settings "$T/settings.json" --socket "unix://$T/osui.sock" 2>&1 | tee "$T/kde.log"
+          kill $DEMO
+          # (not "! grep": bash -e lets a negated command fail)
+          if grep -q "Plasma style is not installed" "$T/kde.log"; then exit 1; fi
+      - name: Installation script, and its SELinux labels (with stand-ins for SELinux's tools)
+        run: |
+          fake=$(mktemp -d)
+          printf '#!/bin/sh\necho "$@" >> %s/relabelled\n' "$fake" > "$fake/restorecon"
+          # SELinux disabled: nothing is relabelled
+          printf '#!/bin/sh\nexit 1\n' > "$fake/selinuxenabled"
+          chmod +x "$fake"/*
+          PATH="$fake:$PATH" scripts/install.sh --no-start --bin-dir target/debug
+          test -x /usr/local/bin/sentryd -a -x /usr/local/bin/sentry-ui
+          test ! -e "$fake/relabelled"
+          # enabled: what was installed is
+          printf '#!/bin/sh\nexit 0\n' > "$fake/selinuxenabled"
+          PATH="$fake:$PATH" scripts/install.sh --no-start --bin-dir target/debug
+          for file in /usr/local/bin/sentryd /etc/systemd/system/sentryd.service /usr/local/bin/sentry-ui \
+            /usr/local/share/applications/io.github.nsptfr.sentry-ui.desktop; do
+            grep -qw "$file" "$fake/relabelled"
+          done
+          scripts/install.sh uninstall
+          test ! -e /usr/local/bin/sentryd -a ! -e /usr/local/bin/sentry-ui

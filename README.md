@@ -194,8 +194,9 @@ default rules only to a machine without a rules directory, and leaves
 cannot share the packet queue). A new configuration gets your uid in
 `Server.AllowedUIDs`: the daemon then connects to your GUI only (and to
 root's). The service runs the daemon in a sandbox (see
-[The service's sandbox](#the-services-sandbox)). `scripts/install.sh --help`
-lists the options.
+[The service's sandbox](#the-services-sandbox)). With SELinux (Fedora), the
+installed files get the labels the policy sets for their place
+(`restorecon`). `scripts/install.sh --help` lists the options.
 
 The same by hand, for the daemon (these `cp` replace an existing
 configuration):
@@ -206,6 +207,9 @@ sudo mkdir -p /etc/opensnitchd/rules
 sudo cp data/default-config.json data/system-fw.json data/network_aliases.json /etc/opensnitchd/
 sudo cp data/rules/*.json /etc/opensnitchd/rules/
 sudo cp data/init/sentryd.service /etc/systemd/system/
+# with SELinux (a file cp replaces keeps its label, and systemd does not
+# start a program labelled as a user's file)
+sudo restorecon -R /usr/local/bin/sentryd /etc/opensnitchd /etc/systemd/system/sentryd.service
 sudo systemctl enable --now sentryd
 ```
 
@@ -393,6 +397,15 @@ can't fail a change that has nothing to do with them. Moving to a newer one
 is a change of its own: raise `RUST_TOOLCHAIN`, then fix what its clippy
 reports. Another release's clippy may report other lints locally. CI also
 checks that the crates build with their `rust-version`.
+
+CI runs on Ubuntu, and again in Arch Linux and Fedora containers, with
+their glibc, nft, iptables, NSS, Qt and Kirigami: the unit tests, the
+end-to-end tests below (`none`, `iptables`, `nftables` and the GUI
+protocol), the GUI's self-test (also in the Plasma style, from their
+`qqc2-desktop-style`) and the installation script. Those containers have
+the runner's kernel and no systemd: eBPF and the service are tested on
+Ubuntu only, and SELinux nowhere (`install.sh` is given stand-ins for its
+tools, to check what it relabels).
 
 ```sh
 cargo test                       # unit tests + gRPC client integration test (no root needed)

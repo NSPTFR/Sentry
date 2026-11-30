@@ -23,7 +23,8 @@ cargo build -p sentry-ui
 # A fake daemon, for development (no root needed):
 cargo run -p sentry-ui-core --example demo_daemon -- unix:///tmp/osui.sock 20
 
-# Headless check: loads every page and dialog, fails on any QML warning.
+# Headless check: loads every page and dialog, fails on any QML warning
+# (but two that KDE's components give, shown all the same: cpp/app.cpp).
 QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen \
   ./target/debug/sentry-ui --selftest [--screenshots DIR] --settings /tmp/s.json --socket unix:///tmp/t.sock
 ```
@@ -374,9 +375,10 @@ a size limit: daemons can send many (kernel events, task errors).
   `text`: the Plasma style (`org.kde.desktop`) draws a button's text itself,
   in its background, so the text would be there twice, one copy over the
   other. The content item takes it from another property, and
-  `Accessible.name` says it. The same check file enforces this; CI does not
-  have that style, so run the self-test with `XDG_CURRENT_DESKTOP=KDE` and
-  look at the screenshots after a change to such a control.
+  `Accessible.name` says it. The same check file enforces this. In CI, only
+  the Arch Linux and Fedora jobs have that style, and they take no
+  screenshots: run the self-test with `XDG_CURRENT_DESKTOP=KDE` and look at
+  the screenshots after a change to such a control.
 - **Autostart:** `~/.config/autostart/io.github.nsptfr.sentry-ui.desktop`
   starts `sentry-ui` (or the quoted path of this executable when PATH finds
   another one) without `--background`: "Start hidden in the tray" decides.

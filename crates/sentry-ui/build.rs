@@ -30,6 +30,7 @@ const QML_FILES: &[&str] = &[
 ];
 
 fn main() {
+    keep_rustc_linker();
     let module = QML_SINGLETONS
         .iter()
         .map(|f| QmlFile::from(*f).singleton(true))
@@ -50,4 +51,24 @@ fn main() {
     // cxx-qt-build emits) needs QApplication. With `--as-needed` the linker
     // drops libQt6Widgets when it meets it first: link it again, last.
     println!("cargo:rustc-link-arg=-lQt6Widgets");
+}
+
+/// cxx-qt-build (qt-build-utils' `QtPlatformLinker`) picks the linker when
+/// the system's `ld` is GNU ld.bfd, which it holds cannot link a Qt program:
+/// lld, else gold, else mold. sentry-ui links with ld.bfd (checked with GNU
+/// ld 2.46), and gold is deprecated (binutils 2.44; rustc warns about it), yet
+/// still installed on Arch Linux. So keep rustc's linker, as for the daemon:
+/// Rust's own lld on x86_64 Linux since 1.90, else the system's.
+/// `QtPlatformLinker` leaves the linker alone when the flags name one: show it
+/// a flag that does, in this build script only (rustc does not see it; the cc
+/// crate, which reads these flags too, ignores link arguments).
+fn keep_rustc_linker() {
+    let mut flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    if !flags.contains("-fuse-ld") {
+        if !flags.is_empty() {
+            flags.push('\x1f');
+        }
+        flags.push_str("-Clink-arg=-fuse-ld");
+        std::env::set_var("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
 }

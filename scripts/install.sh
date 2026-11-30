@@ -136,9 +136,30 @@ systemd() { [[ -z $DESTDIR && -d /run/systemd/system ]]; }
 
 # put MODE FILE DESTINATION: installs a file, replacing the one of an earlier
 # version.
+PUT=()
 put() {
     install -Dm"$1" "$2" "$3"
+    PUT+=("$3")
     echo "    $3"
+}
+
+# relabel: with SELinux (Fedora), a file's label decides what may use it:
+# systemd does not start a program labelled as a user's file. The files put
+# since the last call get the label the policy gives their place. (GNU
+# install already does; this covers the others.) Nothing to do without
+# SELinux, or for a package: its own tools label what it installs.
+relabel() {
+    local files=("${PUT[@]}")
+    PUT=()
+    ((${#files[@]})) && [[ -z $DESTDIR ]] || return 0
+    command -v selinuxenabled > /dev/null && selinuxenabled || return 0
+    if command -v restorecon > /dev/null; then
+        restorecon "${files[@]}"
+        echo "    (SELinux: labelled as the policy says)"
+    else
+        warn "SELinux is enabled but restorecon is missing (policycoreutils): the installed files keep the" \
+            "labels they were given, which may keep systemd from starting sentryd"
+    fi
 }
 
 # The unit of an OpenSnitch daemon that is running or starts at boot, if any.
@@ -201,6 +222,7 @@ install_daemon() {
     fi
 
     put 644 data/init/sentryd.service "$UNIT"
+    relabel
     if [[ -n $DESTDIR ]]; then
         return
     elif ! systemd; then
@@ -242,6 +264,7 @@ install_gui() {
     put 644 "data/desktop/$APP.desktop" "$SHARE/applications/$APP.desktop"
     put 644 "data/desktop/$APP.metainfo.xml" "$SHARE/metainfo/$APP.metainfo.xml"
     put 644 "data/desktop/$APP.svg" "$SHARE/icons/hicolor/scalable/apps/$APP.svg"
+    relabel
     # (icon caches are compared with the date of the theme's directory)
     touch "$SHARE/icons/hicolor"
 }
