@@ -2729,6 +2729,42 @@ async fn rule_from_event_answer_matches_the_rule() {
     assert_eq!(r["summary"], "deny always: process.path is /usr/bin/ping");
     assert_eq!(r["answer"]["checkDstPort"], false);
     assert_eq!(r["answer"]["target"], "process_path");
+    // the protocol, over IPv4 and IPv6, whichever the event used
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": icmp, "action": "deny", "target": "process_path", "checkProtocol": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        r["summary"],
+        "deny always: protocol matches ^(icmp|icmp6)$ AND process.path is /usr/bin/ping"
+    );
+    assert_eq!(r["rule"]["name"], "deny-always-list-usr-bin-ping-icmp");
+    let udp6 = json!({"node": "unix:/local", "protocol": "udp6", "dst_ip": "2001:db8::1", "dst_port": 4451,
+        "uid": 1000, "pid": 2001, "process": "/usr/lib/firefox/firefox"});
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": udp6, "action": "allow", "target": "process_path", "checkDstPort": true,
+                   "checkProtocol": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        r["summary"],
+        "allow always: dest.port is 4451 AND protocol matches ^(udp|udp6)$ AND process.path is /usr/lib/firefox/firefox"
+    );
+    assert_eq!(r["answer"]["checkProtocol"], true);
+    // an event without a protocol: no condition
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": {"node": "unix:/local", "dst_ip": "198.51.100.10", "dst_port": 443, "process": "/usr/bin/x"},
+                   "action": "deny", "target": "process_path", "checkProtocol": true}),
+        )
+        .unwrap();
+    assert_eq!(r["summary"], "deny always: process.path is /usr/bin/x");
+    assert_eq!(r["answer"]["checkProtocol"], false);
 
     let pathless = json!({"node": "unix:/local", "protocol": "tcp", "dst_ip": "198.51.100.10", "dst_port": 443});
     let r = core
