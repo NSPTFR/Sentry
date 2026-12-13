@@ -349,6 +349,8 @@ pub struct Answer {
     /// Key from [`ip_targets`].
     pub dst_ip_target: String,
     pub check_dst_port: bool,
+    /// Add the protocol, over IPv4 and IPv6 (see [`protocol_operator`]).
+    pub check_protocol: bool,
     pub check_uid: bool,
     pub check_sum: bool,
 }
@@ -687,6 +689,7 @@ pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
         check_dst_ip: p.advanced_dst_ip,
         dst_ip_target: ip_targets(c).first().map(|t| t.key.clone()).unwrap_or_default(),
         check_dst_port: p.advanced_dst_port,
+        check_protocol: p.advanced_protocol,
         check_uid: p.advanced_uid,
         check_sum: p.advanced_checksum,
     }
@@ -741,6 +744,22 @@ fn target_operator(key: &str, c: &pb::Connection) -> Option<pb::Operator> {
         .map(|t| op(&t.op_type, &t.operand, &t.data))
 }
 
+/// The protocol condition of a connection, with the protocol's name
+/// without its IP version ("udp" for udp and udp6): the protocol over IPv4
+/// and IPv6, as the daemons name it for each ("udp", "udp6"), so that the
+/// same program reaching the same port over the other IP version is not
+/// asked about again. The rule editor shows it as "UDP, UDP6". None for a
+/// connection without a protocol name.
+fn protocol_operator(c: &pb::Connection) -> Option<(String, pb::Operator)> {
+    let p = c.protocol.trim().to_ascii_lowercase();
+    let family = p.strip_suffix('6').unwrap_or(&p);
+    if family.is_empty() || !family.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let data = format!("^({family}|{family}6)$");
+    Some((family.to_string(), op("regexp", "protocol", &data)))
+}
+
 /// JSON of a list operator's children, as upstream stores it in `data`.
 pub(crate) fn list_data(ops: &[pb::Operator]) -> String {
     let items: Vec<String> = ops
@@ -773,6 +792,7 @@ pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
     }
     n.check_dst_ip &= n.target != "dst_ip" && n.dst_ip_target != n.target;
     n.check_dst_port &= n.target != "dst_port" && c.dst_port != 0;
+    n.check_protocol &= protocol_operator(c).is_some();
     n.check_uid &= n.target != "user_id";
     n.check_sum &= c
         .process_checksums
@@ -827,7 +847,7 @@ fn build_named(
     // of that name, with a program of that name: the rule is for this
     // user's.
     let pin_user = main_key == "appimage_path";
-    let checked = a.check_dst_ip || a.check_dst_port || a.check_uid || a.check_sum || pin_user;
+    let checked = a.check_dst_ip || a.check_dst_port || a.check_protocol || a.check_uid || a.check_sum || pin_user;
     let base = slugify(&format!(
         "{} {} {}",
         slugify(&format!("{action} {duration}")),
@@ -856,6 +876,12 @@ fn build_named(
     if a.check_dst_port && main_key != "dst_port" {
         list.push(op("simple", "dest.port", &c.dst_port.to_string()));
         name = slugify(&format!("{name} {}", c.dst_port));
+    }
+    if a.check_protocol {
+        if let Some((family, o)) = protocol_operator(c) {
+            list.push(o);
+            name = slugify(&format!("{name} {family}"));
+        }
     }
     if (a.check_uid || pin_user) && main_key != "user_id" {
         list.push(op("simple", "user.id", &c.user_id.to_string()));
@@ -1134,13 +1160,14 @@ mod tests {
             check_dst_ip: true,
             dst_ip_target: "regex_host:google.com".into(),
             check_dst_port: true,
+            check_protocol: true,
             check_uid: true,
             check_sum: true,
         };
         let r = build(&c, &a, &none);
         assert_eq!(
             r.name,
-            "allow-always-list-usr-bin-curl-google-com-443-1000-process-hash-md5"
+            "allow-always-list-usr-bin-curl-google-com-443-tcp-1000-process-hash-md5"
         );
         let ops: Vec<&str> = r
             .operator
@@ -1152,8 +1179,73 @@ mod tests {
             .collect();
         assert_eq!(
             ops,
-            vec!["dest.host", "dest.port", "user.id", "process.hash.md5", "process.path"]
+            vec![
+                "dest.host",
+                "dest.port",
+                "protocol",
+                "user.id",
+                "process.hash.md5",
+                "process.path"
+            ]
         );
+    }
+
+    /// The protocol condition is the protocol over IPv4 and IPv6, whichever
+    /// the connection used.
+    #[test]
+    fn protocol_condition() {
+        let none = BTreeMap::new();
+        let mut c = conn();
+        c.protocol = "udp6".into();
+        c.dst_port = 4451;
+        let mut a = ans("allow", "always", "process_path");
+        a.check_dst_port = true;
+        a.check_protocol = true;
+        let r = build(&c, &a, &none);
+        assert_eq!(r.name, "allow-always-list-usr-bin-curl-4451-udp");
+        let o = r.operator.as_ref().unwrap();
+        let ops: Vec<(&str, &str, &str)> = o
+            .list
+            .iter()
+            .map(|o| (o.r#type.as_str(), o.operand.as_str(), o.data.as_str()))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                ("simple", "dest.port", "4451"),
+                ("regexp", "protocol", "^(udp|udp6)$"),
+                ("simple", "process.path", "/usr/bin/curl"),
+            ]
+        );
+        assert!(validate(&r).is_ok());
+        let re = regex::Regex::new(&format!("(?i){}", ops[1].2)).unwrap();
+        for (p, m) in [
+            ("udp", true),
+            ("udp6", true),
+            ("UDP", true),
+            ("tcp", false),
+            ("udplite", false),
+        ] {
+            assert_eq!(re.is_match(p), m, "{p}");
+        }
+        // alone, it still makes a list (with the main target)
+        a.check_dst_port = false;
+        c.protocol = "tcp".into();
+        let r = build(&c, &a, &none);
+        assert_eq!(r.name, "allow-always-list-usr-bin-curl-tcp");
+        assert_eq!(data(&r).0, "list");
+        assert_eq!(r.operator.as_ref().unwrap().list[0].data, "^(tcp|tcp6)$");
+        // a connection without a protocol name: no condition
+        c.protocol = String::new();
+        assert!(!normalize(&a, &c).check_protocol);
+        assert_eq!(build(&c, &a, &none).name, "allow-always-simple-usr-bin-curl");
+        // preselected by the settings
+        let p = PromptSettings {
+            advanced_protocol: true,
+            ..Default::default()
+        };
+        assert!(default_answer(&p, &conn()).check_protocol);
+        assert!(!default_answer(&PromptSettings::default(), &conn()).check_protocol);
     }
 
     #[test]
