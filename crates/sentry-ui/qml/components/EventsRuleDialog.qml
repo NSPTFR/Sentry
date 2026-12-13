@@ -28,6 +28,7 @@ Kirigami.Dialog {
     property string duration: "always"
     property string target: ""
     property bool checkDstPort: false
+    property bool checkProtocol: false
     property bool checkUid: false
     property bool checkDstIp: false
     property bool allNodes: false
@@ -42,6 +43,12 @@ Kirigami.Dialog {
     readonly property bool nodeOnline: onlineNodes.indexOf(event.node) >= 0
     readonly property bool canSave: preview !== null && !saving && ruleError.length === 0
         && (allNodes ? onlineNodes.length > 0 : nodeOnline)
+    /// The event's protocol without its IP version ("UDP" for UDP6): the
+    /// protocol condition matches it over IPv4 and IPv6.
+    readonly property string protoFamily: {
+        const p = String(event.protocol || "").toUpperCase()
+        return /^[A-Z0-9]+$/.test(p) ? p.replace(/6$/, "") : ""
+    }
     readonly property bool targetIsDestination: /^(dst_ip|simple_host|regex_host:|regex_ip:|dst_network:)/.test(target)
 
     title: qsTr("Create Rule")
@@ -75,6 +82,7 @@ Kirigami.Dialog {
         dialog.duration = "always"
         dialog.target = target || ""
         dialog.checkDstPort = false
+        dialog.checkProtocol = false
         dialog.checkUid = false
         dialog.checkDstIp = false
         dialog.allNodes = false
@@ -92,6 +100,7 @@ Kirigami.Dialog {
             duration: dialog.duration,
             target: dialog.target,
             checkDstPort: dialog.checkDstPort && dialog.target !== "dst_port" && (dialog.event.dst_port || 0) > 0,
+            checkProtocol: dialog.checkProtocol && dialog.protoFamily !== "",
             checkUid: dialog.checkUid && dialog.target !== "user_id",
             checkDstIp: dialog.checkDstIp && !dialog.targetIsDestination
         })
@@ -211,7 +220,8 @@ Kirigami.Dialog {
             // the label stays
             ColumnLayout {
                 Kirigami.FormData.label: qsTr("Also require:")
-                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : uidCheck.visible ? uidCheck : dstCheck
+                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : protoCheck.visible ? protoCheck
+                    : uidCheck.visible ? uidCheck : dstCheck
                 spacing: 0
                 QQC2.CheckBox {
                     id: portCheck
@@ -223,6 +233,19 @@ Kirigami.Dialog {
                         dialog.checkDstPort = checked
                         dialog.rebuild()
                     }
+                }
+                QQC2.CheckBox {
+                    id: protoCheck
+                    visible: dialog.protoFamily !== ""
+                    text: qsTr("Protocol %1").arg(dialog.protoFamily)
+                    checked: dialog.checkProtocol
+                    onToggled: {
+                        dialog.checkProtocol = checked
+                        dialog.rebuild()
+                    }
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: qsTr("%1 over IPv4 and IPv6").arg(dialog.protoFamily)
+                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
                 QQC2.CheckBox {
                     id: uidCheck
