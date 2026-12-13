@@ -65,6 +65,8 @@ ColumnLayout {
         MULTICAST: "^(2[32][23459]\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$"
     })
     readonly property string regexpHint: qsTr("This looks like a regular expression: turn on “.*” to use one.")
+    readonly property string hostAddressError:
+        qsTr("This is an address or a network, not a host name: use a “Destination IP or network” condition.")
 
     spacing: Kirigami.Units.smallSpacing
     Layout.fillWidth: true
@@ -179,6 +181,19 @@ ColumnLayout {
         return Number(bits) <= (ip.includes(":") ? 128 : 32)
     }
 
+    function isAddress(s) {
+        return row.isIp(s) || row.isCidr(s)
+    }
+
+    /// Error of a loaded condition the daemons accept but that can never
+    /// match, "" otherwise: a host that is an address (the host of a
+    /// connection is the name it was resolved from, or none, never its
+    /// address), as earlier versions of the editor saved.
+    function neverMatches(op) {
+        return row.spec.check === "host" && op.type === "simple" && row.isAddress((op.data || "").trim())
+            ? row.hostAddressError : ""
+    }
+
     function isPort(s) {
         return /^\d{1,5}$/.test(s) && Number(s) <= 65535
     }
@@ -197,7 +212,7 @@ ColumnLayout {
             return { op: row.original, error: "" }
         }
         if (!row.dirty && row.original) {
-            return { op: row.original, error: row.check(row.original) }
+            return { op: row.original, error: row.check(row.original) || row.neverMatches(row.original) }
         }
         const operand = row.isEnv ? "process.env." + row.envName.trim() : spec.operand
         if (row.isEnv) {
@@ -340,6 +355,10 @@ ColumnLayout {
         case "host":
             if (/\s/.test(v)) {
                 return qsTr("Remove the spaces.")
+            }
+            // the host of a connection is a name: an address matches nothing
+            if (row.isAddress(v)) {
+                return row.hostAddressError
             }
             // host names have none of these: the user meant a pattern
             return /[*?+^$|\\()[\]{}]/.test(v) ? row.regexpHint : ""
