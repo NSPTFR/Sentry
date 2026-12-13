@@ -70,6 +70,9 @@ QQC2.ApplicationWindow {
     readonly property string ip: conn.dstIp || ""
     readonly property int port: conn.dstPort || 0
     readonly property string proto: (conn.protocol || "").toUpperCase()
+    /// The protocol without its IP version ("UDP" for UDP6): the protocol
+    /// condition matches it over IPv4 and IPv6.
+    readonly property string protoFamily: /^[A-Z0-9]+$/.test(proto) ? proto.replace(/6$/, "") : ""
     readonly property string md5: conn.processChecksums ? (conn.processChecksums["process.hash.md5"] || "") : ""
     readonly property string node: prompt ? prompt.node || "" : ""
     /// Rules of the node expecting another checksum for this executable.
@@ -130,9 +133,11 @@ QQC2.ApplicationWindow {
     readonly property bool _withDstIp: dstIpCheck.checked && _target !== "dst_ip"
         && (ipCombo.currentValue || "") !== _target
     readonly property bool _withPort: portCheck.checked && port > 0 && _target !== "dst_port"
+    readonly property bool _withProto: protoCheck.checked && protoFamily !== ""
     readonly property bool _withUid: uidCheck.checked && _target !== "user_id"
     readonly property bool _withSum: sumCheck.checked && md5 !== ""
-    readonly property int extraConditions: (_withDstIp ? 1 : 0) + (_withPort ? 1 : 0) + (_withUid ? 1 : 0) + (_withSum ? 1 : 0)
+    readonly property int extraConditions: (_withDstIp ? 1 : 0) + (_withPort ? 1 : 0) + (_withProto ? 1 : 0)
+        + (_withUid ? 1 : 0) + (_withSum ? 1 : 0)
 
     readonly property real pad: Kirigami.Units.largeSpacing * 2
     /// Width of the values in the forms (labels take the rest).
@@ -178,6 +183,7 @@ QQC2.ApplicationWindow {
         ipCombo.currentIndex = Math.max(0, indexOfKey(ipModel, d.dstIpTarget))
         dstIpCheck.checked = d.checkDstIp === true
         portCheck.checked = d.checkDstPort === true
+        protoCheck.checked = d.checkProtocol === true
         uidCheck.checked = d.checkUid === true
         sumCheck.checked = d.checkSum === true
         remaining = p.timeout > 0 && !p.paused ? Math.max(0, p.remaining || 0) : 0
@@ -275,6 +281,7 @@ QQC2.ApplicationWindow {
                 checkDstIp: s.advancedDstIp === true,
                 dstIpTarget: "simple_host",
                 checkDstPort: s.advancedDstPort === true,
+                checkProtocol: s.advancedProtocol === true,
                 checkUid: s.advancedUid === true,
                 checkSum: s.advancedChecksum === true
             }
@@ -349,6 +356,7 @@ QQC2.ApplicationWindow {
             checkDstIp: _withDstIp,
             dstIpTarget: ipCombo.currentValue || "",
             checkDstPort: _withPort,
+            checkProtocol: _withProto,
             checkUid: _withUid,
             checkSum: _withSum
         }
@@ -472,6 +480,10 @@ QQC2.ApplicationWindow {
         const ipT = (prompt.ipTargets || []).find(t => t.key === a.dstIpTarget)
         if (a.checkDstIp && ipT) out.push(describe(ipT))
         if (a.checkDstPort) out.push("dest.port is " + port)
+        if (a.checkProtocol) {
+            const f = protoFamily.toLowerCase()
+            out.push("protocol matches ^(" + f + "|" + f + "6)$")
+        }
         if (a.checkUid) out.push("user.id is " + conn.userId)
         if (a.checkSum) out.push("process.hash.md5 is " + md5)
         const main = (prompt.targets || []).find(t => t.key === a.target)
@@ -912,7 +924,8 @@ QQC2.ApplicationWindow {
                             // its own (the check boxes).
                             Kirigami.FormData.label: qsTr("Also match:")
                             Kirigami.FormData.buddyFor: dstIpRow.visible ? dstIpRow
-                                : portCheck.visible ? portCheck : uidCheck.visible ? uidCheck : sumCheck
+                                : portCheck.visible ? portCheck : protoCheck.visible ? protoCheck
+                                : uidCheck.visible ? uidCheck : sumCheck
                             visible: advancedButton.checked
                             spacing: 0
                             Layout.preferredWidth: win.fieldWidth
@@ -948,6 +961,15 @@ QQC2.ApplicationWindow {
                                 visible: win.port > 0 && win._target !== "dst_port"
                                 text: qsTr("Destination port %1").arg(win.port)
                                 onToggled: win.changed()
+                            }
+                            QQC2.CheckBox {
+                                id: protoCheck
+                                visible: win.protoFamily !== ""
+                                text: qsTr("Protocol %1").arg(win.protoFamily)
+                                onToggled: win.changed()
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.text: qsTr("%1 over IPv4 and IPv6").arg(win.protoFamily)
+                                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                             }
                             QQC2.CheckBox {
                                 id: uidCheck
