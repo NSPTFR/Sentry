@@ -349,6 +349,10 @@ pub struct Answer {
     /// Key from [`ip_targets`].
     pub dst_ip_target: String,
     pub check_dst_port: bool,
+    /// The ports of the "destination port" condition, `first-last`: a
+    /// range holding the connection's port. Empty, or anything else, for
+    /// that port alone (see [`port_range`]).
+    pub dst_port_range: String,
     /// Add the protocol, over IPv4 and IPv6 (see [`protocol_operator`]).
     pub check_protocol: bool,
     pub check_uid: bool,
@@ -689,6 +693,7 @@ pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
         check_dst_ip: p.advanced_dst_ip,
         dst_ip_target: ip_targets(c).first().map(|t| t.key.clone()).unwrap_or_default(),
         check_dst_port: p.advanced_dst_port,
+        dst_port_range: String::new(),
         check_protocol: p.advanced_protocol,
         check_uid: p.advanced_uid,
         check_sum: p.advanced_checksum,
@@ -744,6 +749,23 @@ fn target_operator(key: &str, c: &pb::Connection) -> Option<pb::Operator> {
         .map(|t| op(&t.op_type, &t.operand, &t.data))
 }
 
+/// The ports of `s` ("19300-19305", spaces allowed around the numbers)
+/// when they are a range holding `port` and other ports. None otherwise:
+/// a range without the port would not apply to the connection asked
+/// about, which would be asked about again.
+pub fn port_range(s: &str, port: u32) -> Option<(u16, u16)> {
+    let num = |t: &str| {
+        let t = t.trim();
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse::<u16>().ok()
+    };
+    let (first, last) = s.split_once('-')?;
+    let (first, last) = (num(first)?, num(last)?);
+    (first < last && u32::from(first) <= port && port <= u32::from(last)).then_some((first, last))
+}
+
 /// The protocol condition of a connection, with the protocol's name
 /// without its IP version ("udp" for udp and udp6): the protocol over IPv4
 /// and IPv6, as the daemons name it for each ("udp", "udp6"), so that the
@@ -792,6 +814,10 @@ pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
     }
     n.check_dst_ip &= n.target != "dst_ip" && n.dst_ip_target != n.target;
     n.check_dst_port &= n.target != "dst_port" && c.dst_port != 0;
+    n.dst_port_range = match port_range(&n.dst_port_range, c.dst_port) {
+        Some((first, last)) if n.check_dst_port => format!("{first}-{last}"),
+        _ => String::new(),
+    };
     n.check_protocol &= protocol_operator(c).is_some();
     n.check_uid &= n.target != "user_id";
     n.check_sum &= c
@@ -874,8 +900,12 @@ fn build_named(
         }
     }
     if a.check_dst_port && main_key != "dst_port" {
-        list.push(op("simple", "dest.port", &c.dst_port.to_string()));
-        name = slugify(&format!("{name} {}", c.dst_port));
+        let (t, ports) = match port_range(&a.dst_port_range, c.dst_port) {
+            Some((first, last)) => ("range", format!("{first}-{last}")),
+            None => ("simple", c.dst_port.to_string()),
+        };
+        list.push(op(t, "dest.port", &ports));
+        name = slugify(&format!("{name} {ports}"));
     }
     if a.check_protocol {
         if let Some((family, o)) = protocol_operator(c) {
@@ -1160,6 +1190,7 @@ mod tests {
             check_dst_ip: true,
             dst_ip_target: "regex_host:google.com".into(),
             check_dst_port: true,
+            dst_port_range: String::new(),
             check_protocol: true,
             check_uid: true,
             check_sum: true,
@@ -1187,6 +1218,81 @@ mod tests {
                 "process.hash.md5",
                 "process.path"
             ]
+        );
+    }
+
+    /// The port condition can be a range, when it holds the connection's
+    /// port; otherwise it is that port.
+    #[test]
+    fn port_range_condition() {
+        let none = BTreeMap::new();
+        let mut c = conn();
+        c.dst_port = 19302;
+        let mut a = ans("allow", "always", "process_path");
+        a.check_dst_port = true;
+        a.dst_port_range = " 19300 - 19305 ".into();
+        let r = build(&c, &a, &none);
+        assert_eq!(r.name, "allow-always-list-usr-bin-curl-19300-19305");
+        let o = r.operator.as_ref().unwrap();
+        assert_eq!(
+            (
+                o.list[0].r#type.as_str(),
+                o.list[0].operand.as_str(),
+                o.list[0].data.as_str()
+            ),
+            ("range", "dest.port", "19300-19305")
+        );
+        assert!(validate(&r).is_ok());
+        assert_eq!(
+            describe(&r),
+            "allow always: dest.port in range 19300-19305 AND process.path is /usr/bin/curl"
+        );
+        assert_eq!(normalize(&a, &c).dst_port_range, "19300-19305");
+        // the bounds are in the range
+        for ok in ["19302-19305", "19300-19302", "0-65535"] {
+            assert!(port_range(ok, 19302).is_some(), "{ok}");
+        }
+        // not a range holding the port and others: the port alone
+        for bad in [
+            "",
+            "19302",
+            "19302-19302",
+            "19303-19305",
+            "19300-19301",
+            "19305-19300",
+            "19300-70000",
+            "+19300-19305",
+            "19300-",
+            "-19305",
+            "a-b",
+            "19300-19305-19310",
+            "19300,19305",
+        ] {
+            a.dst_port_range = bad.into();
+            assert_eq!(normalize(&a, &c).dst_port_range, "", "{bad}");
+            let r = build(&c, &a, &none);
+            assert_eq!(r.name, "allow-always-list-usr-bin-curl-19302", "{bad}");
+            assert_eq!(data(&r).0, "list");
+            let o = r.operator.as_ref().unwrap();
+            assert_eq!(
+                (o.list[0].r#type.as_str(), o.list[0].data.as_str()),
+                ("simple", "19302"),
+                "{bad}"
+            );
+        }
+        // without the port condition, no range
+        a.dst_port_range = "19300-19305".into();
+        a.check_dst_port = false;
+        assert_eq!(normalize(&a, &c).dst_port_range, "");
+        assert_eq!(build(&c, &a, &none).name, "allow-always-simple-usr-bin-curl");
+        // nor when the port is the main target (the condition would repeat it)
+        a.check_dst_port = true;
+        a.target = "dst_port".into();
+        let n = normalize(&a, &c);
+        assert!(!n.check_dst_port && n.dst_port_range.is_empty());
+        assert_eq!(
+            data(&build(&c, &a, &none)),
+            ("simple".into(), "dest.port".into(), "19302".into())
         );
     }
 

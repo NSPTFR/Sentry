@@ -133,6 +133,13 @@ QQC2.ApplicationWindow {
     readonly property bool _withDstIp: dstIpCheck.checked && _target !== "dst_ip"
         && (ipCombo.currentValue || "") !== _target
     readonly property bool _withPort: portCheck.checked && port > 0 && _target !== "dst_port"
+    /// The range typed beside "Destination port", "first-last", when it
+    /// holds the port and others (as the core's rulebuilder::port_range);
+    /// "" for the port alone.
+    readonly property string _portRange: portRangeOf(portField.text)
+    /// Neither the port nor such a range is typed: the rule will have the
+    /// port alone.
+    readonly property bool _portRangeInvalid: portField.text.trim() !== String(port) && _portRange === ""
     readonly property bool _withProto: protoCheck.checked && protoFamily !== ""
     readonly property bool _withUid: uidCheck.checked && _target !== "user_id"
     readonly property bool _withSum: sumCheck.checked && md5 !== ""
@@ -183,6 +190,7 @@ QQC2.ApplicationWindow {
         ipCombo.currentIndex = Math.max(0, indexOfKey(ipModel, d.dstIpTarget))
         dstIpCheck.checked = d.checkDstIp === true
         portCheck.checked = d.checkDstPort === true
+        portField.text = String(port)
         protoCheck.checked = d.checkProtocol === true
         uidCheck.checked = d.checkUid === true
         sumCheck.checked = d.checkSum === true
@@ -304,6 +312,17 @@ QQC2.ApplicationWindow {
         return s.replace(/\u0001/g, "%")
     }
 
+    /// "first-last" for a range holding the port and others ("19300 -
+    /// 19305" too), "" otherwise.
+    function portRangeOf(text) {
+        const m = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(text)
+        if (!m) {
+            return ""
+        }
+        const first = Number(m[1]), last = Number(m[2])
+        return first < last && last <= 65535 && first <= port && port <= last ? first + "-" + last : ""
+    }
+
     function indexOfKey(list, key) {
         return list.findIndex(i => i.key === key)
     }
@@ -356,6 +375,7 @@ QQC2.ApplicationWindow {
             checkDstIp: _withDstIp,
             dstIpTarget: ipCombo.currentValue || "",
             checkDstPort: _withPort,
+            dstPortRange: _withPort ? _portRange : "",
             checkProtocol: _withProto,
             checkUid: _withUid,
             checkSum: _withSum
@@ -479,7 +499,7 @@ QQC2.ApplicationWindow {
         const out = []
         const ipT = (prompt.ipTargets || []).find(t => t.key === a.dstIpTarget)
         if (a.checkDstIp && ipT) out.push(describe(ipT))
-        if (a.checkDstPort) out.push("dest.port is " + port)
+        if (a.checkDstPort) out.push(a.dstPortRange ? "dest.port in range " + a.dstPortRange : "dest.port is " + port)
         if (a.checkProtocol) {
             const f = protoFamily.toLowerCase()
             out.push("protocol matches ^(" + f + "|" + f + "6)$")
@@ -956,11 +976,41 @@ QQC2.ApplicationWindow {
                                     popup.onAboutToShow: win.interact()
                                 }
                             }
-                            QQC2.CheckBox {
-                                id: portCheck
+                            RowLayout {
+                                id: portRow
                                 visible: win.port > 0 && win._target !== "dst_port"
-                                text: qsTr("Destination port %1").arg(win.port)
-                                onToggled: win.changed()
+                                spacing: Kirigami.Units.smallSpacing
+                                Layout.fillWidth: true
+
+                                QQC2.CheckBox {
+                                    id: portCheck
+                                    text: qsTr("Destination port")
+                                    onToggled: win.changed()
+                                }
+                                // the port, or a range holding it
+                                QQC2.TextField {
+                                    id: portField
+                                    Accessible.name: qsTr("Destination ports")
+                                    Accessible.description: portError.visible ? portError.text : ""
+                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                                    inputMethodHints: Qt.ImhPreferNumbers
+                                    onTextEdited: {
+                                        portCheck.checked = true
+                                        win.changed()
+                                    }
+                                    QQC2.ToolTip.visible: hovered
+                                    QQC2.ToolTip.text: qsTr("Port %1, or a range that includes it, like %2-%3")
+                                        .arg(win.port).arg(Math.max(0, win.port - 5)).arg(Math.min(65535, win.port + 5))
+                                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                                }
+                            }
+                            PlainLabel {
+                                id: portError
+                                visible: portRow.visible && portCheck.checked && win._portRangeInvalid
+                                text: qsTr("Not a range that includes port %1: the rule will match port %1 only.").arg(win.port)
+                                color: Kirigami.Theme.negativeTextColor
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
                             }
                             QQC2.CheckBox {
                                 id: protoCheck
