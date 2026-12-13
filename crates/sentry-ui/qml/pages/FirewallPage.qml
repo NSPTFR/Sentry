@@ -264,11 +264,23 @@ Kirigami.ScrollablePage {
         return out
     }
 
-    /// Policy of the first inet chain with this hook and type ("" if none).
-    function policyOf(cfg, hook, type) {
-        const c = page.allChains(cfg).find(x => page.lower(x.chain.Hook) === hook && page.lower(x.chain.Type) === type
+    /// The chain holding the inbound (filter input) or outbound (mangle
+    /// output) policy: the first inet chain with this hook and type, of
+    /// the table "sentry" if it has one (case insensitive). Another table
+    /// is taken when the configuration has none there: one written before
+    /// Sentry had its own names puts its chains in "opensnitch". The
+    /// policy shown and the one changed are this chain's.
+    function policyChain(cfg, hook, type) {
+        const all = page.allChains(cfg).filter(x => page.lower(x.chain.Hook) === hook && page.lower(x.chain.Type) === type
             && page.lower(x.chain.Family) === "inet")
-        return c ? page.lower(c.chain.Policy) : ""
+        const c = all.find(x => page.lower(x.chain.Table) === "sentry") || all[0]
+        return c ? c.chain : null
+    }
+
+    /// Policy of policyChain() ("" if none).
+    function policyOf(cfg, hook, type) {
+        const c = page.policyChain(cfg, hook, type)
+        return c ? page.lower(c.Policy) : ""
     }
 
     /// The policy shown: the node's, or for "All nodes" the one they have
@@ -281,11 +293,9 @@ Kirigami.ScrollablePage {
         return all.length === 0 ? "" : all.every(p => p === all[0]) ? all[0] : "mixed"
     }
 
-    /// The chain a profile applies to (first match, case insensitive).
+    /// The chain a profile applies to: the one whose policy is shown.
     function profileChain(cfg, p) {
-        const c = page.allChains(cfg).find(x => page.lower(x.chain.Hook) === p.Hook && page.lower(x.chain.Type) === p.Type
-            && page.lower(x.chain.Family) === p.Family && page.lower(x.chain.Table) === p.Table)
-        return c ? c.chain : null
+        return page.policyChain(cfg, p.Hook, p.Type)
     }
 
     /// The chain with exactly the same identity as `like`.
