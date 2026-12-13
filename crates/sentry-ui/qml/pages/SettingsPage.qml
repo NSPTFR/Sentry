@@ -661,6 +661,10 @@ Kirigami.Page {
                         field: "prompt.advancedDstPort"
                     }
                     FlagCheck {
+                        text: qsTr("Protocol")
+                        field: "prompt.advancedProtocol"
+                    }
+                    FlagCheck {
                         text: qsTr("User ID")
                         field: "prompt.advancedUid"
                     }

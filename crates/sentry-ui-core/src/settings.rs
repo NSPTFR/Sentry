@@ -77,6 +77,7 @@ pub struct PromptSettings {
     /// Which advanced conditions are pre-checked.
     pub advanced_dst_ip: bool,
     pub advanced_dst_port: bool,
+    pub advanced_protocol: bool,
     pub advanced_uid: bool,
     pub advanced_checksum: bool,
 }
@@ -93,6 +94,7 @@ impl Default for PromptSettings {
             show_advanced: false,
             advanced_dst_ip: false,
             advanced_dst_port: false,
+            advanced_protocol: false,
             advanced_uid: false,
             advanced_checksum: false,
         }

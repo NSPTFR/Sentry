@@ -280,8 +280,12 @@ most every 3 s while events arrive, and only while it is shown). An empty
 An answer is:
 
 ```
-{id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkUid, checkSum}
+{id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkProtocol, checkUid, checkSum}
 ```
+
+`checkProtocol` adds the connection's protocol over IPv4 and IPv6: the
+daemons name it after the IP version (`udp`, `udp6`), and the condition is
+`protocol` matching `^(udp|udp6)$`.
 
 A rule matches no more than the user chose:
 
@@ -304,7 +308,7 @@ core answers with the default action and the choices last sent to
 ```
 {server: {address, authType, caCert, serverCert, serverKey, nodeTimeoutSecs, maxMessageMiB},
  prompt: {timeoutSecs, defaultAction, defaultDuration, defaultTarget, position, disablePopups,
-          showAdvanced, advancedDstIp, advancedDstPort, advancedUid, advancedChecksum},
+          showAdvanced, advancedDstIp, advancedDstPort, advancedProtocol, advancedUid, advancedChecksum},
  db:     {file, maxDays, maxRows},
  ui:     {notifications, notifyAlerts, notifyMissedPrompts, missedPromptTemplate, notifyNodes,
           closeToTray, startHidden, persistInterception, interceptionEnabled, refreshSecs}}
