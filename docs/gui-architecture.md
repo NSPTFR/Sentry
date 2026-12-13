@@ -280,8 +280,12 @@ most every 3 s while events arrive, and only while it is shown). An empty
 An answer is:
 
 ```
-{id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, checkProtocol, checkUid, checkSum}
+{id, action, duration, target, checkDstIp, dstIpTarget, checkDstPort, dstPortRange, checkProtocol, checkUid, checkSum}
 ```
+
+`dstPortRange` (`first-last`, e.g. `19300-19305`) makes the port condition
+`dest.port` in that range (type `range`). It must hold the connection's
+port and others: anything else gives the port alone.
 
 `checkProtocol` adds the connection's protocol over IPv4 and IPv6: the
 daemons name it after the IP version (`udp`, `udp6`), and the condition is

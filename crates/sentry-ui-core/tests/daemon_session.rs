@@ -195,6 +195,19 @@ async fn full_daemon_session() {
         )
         .unwrap();
     assert_eq!(preview["rule"]["operator"]["operand"], "dest.host");
+    // a range of ports holding the connection's port
+    let preview = core
+        .call(
+            "prompt.preview",
+            json!({"id": id, "action": "allow", "duration": "always", "target": "process_path",
+                   "checkDstPort": true, "dstPortRange": "440 - 450"}),
+        )
+        .unwrap();
+    assert_eq!(
+        preview["summary"],
+        "allow always: dest.port in range 440-450 AND process.path is /usr/bin/wget"
+    );
+    assert_eq!(preview["rule"]["name"], "allow-always-list-usr-bin-wget-440-450");
     assert_eq!(prompt["ipTargets"][0]["key"], "simple_host");
     core.call("prompt.pause", json!({"id": id})).unwrap();
     assert_eq!(core.call("prompt.current", json!({})).unwrap()["paused"], true);
