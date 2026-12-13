@@ -56,13 +56,29 @@ static bool styleSwitchLoop(const QString &msg)
            msg.contains(QStringLiteral("\"handleColor\""));
 }
 
-// Counts QML warnings so `--selftest` fails on any of them. (Those two
+// Kirigami 6.33 decides whether a page slides as pages are pushed (the
+// property "active" of PageRow.qml, line 1061) by looking at the page's
+// background, including its "gradient", a property Qt cannot track. Qt 6.12
+// then reports, at each push: "QQmlExpression: Expression .../org/kde/
+// kirigami/controls/PageRow.qml:1061:25 depends on non-bindable
+// properties:", followed by the properties (QQuickRectangle::gradient), each
+// a message of its own. Seen with Arch Linux's and Fedora's packages in
+// December 2026. Kirigami's own binding, on the style's background: it says
+// nothing about our pages. Recognized by its place and Qt's text (Qt does
+// not translate it); the line is left out, as it changes between versions.
+static bool pageRowNonBindable(const QString &msg)
+{
+    return msg.contains(QStringLiteral("/org/kde/kirigami/controls/PageRow.qml:")) &&
+           msg.contains(QStringLiteral("depends on non-bindable properties"));
+}
+
+// Counts QML warnings so `--selftest` fails on any of them. (Those
 // above are still shown.)
 static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
 {
     if ((type == QtWarningMsg || type == QtCriticalMsg) &&
         (msg.contains(QStringLiteral(".qml:")) || (ctx.category && strcmp(ctx.category, "qml") == 0)) &&
-        !discardedToolBar(ctx, msg) && !styleSwitchLoop(msg)) {
+        !discardedToolBar(ctx, msg) && !styleSwitchLoop(msg) && !pageRowNonBindable(msg)) {
         s_qmlWarnings++;
     }
     if (s_previousHandler) {
