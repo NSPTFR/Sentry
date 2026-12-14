@@ -384,6 +384,7 @@ fn main() {
     }
 
     info!("Listening on queue number {} ...", qnum);
+    dns::resolved::start();
 
     ui.connect();
 
