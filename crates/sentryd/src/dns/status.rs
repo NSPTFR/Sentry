@@ -49,6 +49,9 @@ pub struct Status {
     pub errors: BTreeMap<&'static str, String>,
     /// The daemon sends the DNS queries to it (`DNS.Redirect`).
     pub redirecting: bool,
+    /// Those to IPv6 servers too (else they are refused).
+    #[serde(rename = "RedirectingIPv6")]
+    pub redirecting_ipv6: bool,
     /// The daemon follows what it resolves (its monitor).
     pub following: bool,
 }
@@ -135,6 +138,7 @@ pub fn read() -> Status {
 fn read_from(resolve: &Path, monitor: &Path) -> Status {
     let mut st = Status {
         redirecting: super::redirect::redirecting(),
+        redirecting_ipv6: super::redirect::redirecting_ipv6(),
         following: super::resolved::following(),
         ..Status::default()
     };
@@ -234,6 +238,7 @@ mod tests {
             "Statistics",
             "Errors",
             "Redirecting",
+            "RedirectingIPv6",
             "Following",
         ] {
             assert!(json.get(key).is_some(), "{key}: {json}");

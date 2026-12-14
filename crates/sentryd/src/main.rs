@@ -329,18 +329,19 @@ impl Daemon {
 
 /// `--apply-dns`, `--reset-dns`: the exit status.
 fn apply_dns(config_file: &str, reset: bool) -> i32 {
-    let options = if reset {
+    let options: sentryd::config::DnsOptions = if reset {
         Default::default()
     } else {
         match Config::load(config_file) {
-            Ok((c, _)) => c.dns.resolved,
+            Ok((c, _)) => c.dns,
             Err(e) => {
                 eprintln!("{config_file}: {e}");
                 return 1;
             }
         }
     };
-    match dns::manage::apply(&options, std::path::Path::new("/"), &mut dns::manage::SystemSystemctl) {
+    let (o, stub6) = (&options.resolved, options.redirect_ipv6());
+    match dns::manage::apply(o, stub6, std::path::Path::new("/"), &mut dns::manage::SystemSystemctl) {
         Ok(done) if done.is_empty() => {
             println!("DNS: nothing to change");
             0

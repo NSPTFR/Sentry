@@ -16,7 +16,7 @@ sent to the GUI so you can decide what to do. The two talk over gRPC
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`, and when that is systemd-resolved's stub, `127.0.0.53` or `127.0.0.54`, the servers it forwards to, from `/run/systemd/resolve/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. systemd-resolved (252 or later) also tells the daemon what it resolves, on its monitor (`resolvectl monitor`'s): the names that programs get from it without a DNS packet, through nss-resolve (glibc's module on Arch and Fedora: varlink) or over DNS over TLS, are learned too. A connection to an address without a name waits at most 20 ms for what systemd-resolved has already sent to be read: it can answer a program before the daemon has read the monitor. |
-| DNS through systemd-resolved | `DNS.Redirect`: the firewall sends this host's DNS queries to another server to systemd-resolved's stub instead (IPv4, port 53), and refuses those it cannot send there (port 53 over IPv6, DNS over TLS or QUIC on port 853); systemd-resolved's own queries go their way. The daemon writes each one in its log, and the events name the rule that let it through (`dns-redirected-to-systemd-resolved`) or refused it (`dns-only-through-systemd-resolved`). `DNS.Resolved`: the daemon runs systemd-resolved as the system's resolver, with every setting of resolved.conf (servers, DNS over TLS, DNSSEC, domains, LLMNR, Multicast DNS, cache, stub listener...) from its configuration (the GUI's Node Configuration), and puts back what it changed when told to stop. The GUI shows the state of systemd-resolved, as `resolvectl status`, `show-server-state` and `statistics` do: its settings, global and per interface, its servers, its statistics, and whether the daemon sends the queries to it and follows it. |
+| DNS through systemd-resolved | `DNS.Redirect`: the firewall sends this host's DNS queries to another server to systemd-resolved instead (port 53: to its stub over IPv4, and over IPv6 to [::1]:53, where it listens too when the daemon runs it), and refuses those it cannot send there (port 53 over IPv6 otherwise, DNS over TLS or QUIC on port 853); systemd-resolved's own queries, and those to this host's addresses, go their way. The daemon writes each one in its log, and the events name the rule that let it through (`dns-redirected-to-systemd-resolved`) or refused it (`dns-only-through-systemd-resolved`). `DNS.Resolved`: the daemon runs systemd-resolved as the system's resolver, with every setting of resolved.conf (servers, DNS over TLS, DNSSEC, domains, LLMNR, Multicast DNS, cache, stub listener...) from its configuration (the GUI's Node Configuration), and puts back what it changed when told to stop. The GUI shows the state of systemd-resolved, as `resolvectl status`, `show-server-state` and `statistics` do: its settings, global and per interface, its servers, its statistics, and whether the daemon sends the queries to it and follows it. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
 | System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one, so the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet sentry`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet sentry`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor, node-monitor and resolved-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
@@ -388,10 +388,16 @@ Notable keys of `default-config.json`:
   `MonitorInterval`.
 - `DNS.Redirect` (false by default): sends this host's DNS queries to
   systemd-resolved. The firewall's rules come after the daemon's queue, in
-  its table (`dns_redirect`, a destination NAT of port 53 to 127.0.0.53 over
-  IPv4; `dns_refuse`, which rejects port 53 over IPv6 and port 853), or
-  with iptables in `nat` and `filter` OUTPUT. The queries of the
-  `systemd-resolve` user and those to this host (127.0.0.0/8, ::1) go their
+  its table (`dns_redirect`, a destination NAT of port 53 to 127.0.0.53
+  over IPv4, and to ::1 over IPv6 when the daemon runs systemd-resolved
+  (`DNS.Resolved.Manage`: it then listens on [::1]:53 too);
+  `dns_redirect_source`, which gives the queries sent to the stub
+  127.0.0.1 as their source, since it ignores those from other addresses;
+  `dns_refuse`, which rejects port 853, and port 53 over IPv6 when it is not
+  redirected), or with iptables in `nat` OUTPUT and POSTROUTING and
+  `filter` OUTPUT. The queries of the `systemd-resolve` user and those to
+  this host (any of its addresses: `fib daddr type local`, `-m addrtype
+  --dst-type LOCAL`; a DNS server of its own, as libvirt's dnsmasq) go their
   way. A rule that denies a query still does; otherwise it is allowed,
   without a question: it goes to systemd-resolved, whatever it was sent to.
   It is named after what it asks, and the stub counts as the system's
@@ -418,7 +424,10 @@ Notable keys of `default-config.json`:
     `no`), `Cache` (`yes`, `no-negative`, `no`), `CacheFromLocalhost`,
     `ReadEtcHosts` and `ResolveUnicastSingleLabel` (`yes`, `no`),
     `DNSStubListener` (`yes`, `udp`, `tcp`, `no`), and
-    `StaleRetentionSec` (seconds, systemd 254 or later).
+    `StaleRetentionSec` (seconds, systemd 254 or later);
+  - with `DNS.Redirect`, `DNSStubListenerExtra=[::1]:53` too (added to the
+    listeners of `/etc/systemd/resolved.conf` if `DNSStubListenerExtra` is
+    empty), for the queries to IPv6 servers the firewall sends it.
 
   Empty (or 0), a setting is left to `/etc/systemd/resolved.conf` and
   systemd-resolved's defaults. A wrong one is refused: the GUI gets the
@@ -508,10 +517,13 @@ server and one the input firewall drops name nothing; a query is named after
 its question only toward the resolver; and a query redirected to the
 resolver after the daemon (DNAT) is judged on the address it was sent to,
 while its answer still names the address. With a `systemd-resolve` user,
-`DNS.Redirect` is then turned on: a query to another address reaches
-`dns_test.py` on 127.0.0.53 and its answer names the address, a rule that
-denies a query still does, a datagram to port 853 and a query over IPv6 are
-refused, and the daemon's log tells of both. In every mode, a datagram sent
+`DNS.Redirect` is then turned on: a query to another address (routed through
+lo, not this host's, and sent from an address of lo, as from an interface's)
+reaches `dns_test.py` on 127.0.0.53, which like the stub answers only
+127.0.0.0/8, and its answer names the address; a rule that denies a query
+still does; a connection to port 853 and a query over IPv6 are refused, and
+the daemon's log tells of both; those to an address of this host go their
+way. In every mode, a datagram sent
 from a raw socket, which no process's socket sent, must get the default
 action and a warning in the daemon's log, one from port 53 that looks
 like a DNS answer must go through the rules, and (as real root) one sent from

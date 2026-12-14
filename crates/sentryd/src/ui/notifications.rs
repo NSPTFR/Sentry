@@ -67,7 +67,7 @@ fn gui_may_change(old: &Config, new: &Config, config_file: &str) -> Result<(), S
 fn resolved_settings(old: &Config, new: &Config) -> Result<(), String> {
     let r = &new.dns.resolved;
     if r.manage && *r != old.dns.resolved {
-        crate::dns::manage::drop_in(r)?;
+        crate::dns::manage::drop_in(r, new.dns.redirect_ipv6())?;
     }
     Ok(())
 }

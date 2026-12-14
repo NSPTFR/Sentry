@@ -12,6 +12,7 @@ pub mod iptables;
 pub mod nftables;
 
 use crate::core;
+use crate::dns::redirect::Redirect;
 use config::SystemConfig;
 use notify::{EventKind, RecursiveMode, Watcher};
 use parking_lot::Mutex;
@@ -74,8 +75,8 @@ impl Backend {
             Backend::Nft(n) => {
                 let plan = |queue| {
                     let mut plan = nftables::Plan::new(Some(cfg), queue);
-                    if let Some(uid) = redirect {
-                        plan.add_dns_redirect(uid);
+                    if let Some(r) = redirect {
+                        plan.add_dns_redirect(r);
                     }
                     plan
                 };
@@ -135,8 +136,8 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
-/// systemd-resolved's uid, while the DNS queries are redirected to it.
-static DNS_REDIRECT: Mutex<Option<u32>> = Mutex::new(None);
+/// How the DNS queries are redirected to systemd-resolved, if they are.
+static DNS_REDIRECT: Mutex<Option<Redirect>> = Mutex::new(None);
 
 impl State {
     fn apply(&mut self) -> anyhow::Result<Vec<String>> {
@@ -386,11 +387,11 @@ pub fn disable_interception() -> anyhow::Result<()> {
     st.disable_interception()
 }
 
-/// Redirects the DNS queries of all but systemd-resolved (`resolved_uid`)
-/// to it (`dns::redirect`), or none: the rules change at once if the
-/// firewall runs, else when it starts.
-pub fn set_dns_redirect(resolved_uid: Option<u32>) -> anyhow::Result<()> {
-    if std::mem::replace(&mut *DNS_REDIRECT.lock(), resolved_uid) == resolved_uid {
+/// Redirects the DNS queries of all but systemd-resolved to it
+/// (`dns::redirect`), or none: the rules change at once if the firewall
+/// runs, else when it starts.
+pub fn set_dns_redirect(redirect: Option<Redirect>) -> anyhow::Result<()> {
+    if std::mem::replace(&mut *DNS_REDIRECT.lock(), redirect) == redirect {
         return Ok(());
     }
     match STATE.lock().as_mut().filter(|s| s.running) {

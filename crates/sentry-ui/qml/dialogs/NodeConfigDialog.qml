@@ -847,7 +847,7 @@ Kirigami.Dialog {
                 QQC2.ToolTip.text: qsTr("DNS.Redirect: needs the firewall (nftables or iptables) and systemd-resolved.")
             }
             Hint {
-                text: qsTr("A query to another server goes to systemd-resolved instead; one that cannot (over IPv6, or DNS over TLS to another server) is refused. Both are in the daemon's log and in the events.")
+                text: qsTr("A query to another server goes to systemd-resolved instead: over IPv6 too when Sentry manages systemd-resolved (it then listens on [::1]:53), else one over IPv6 is refused, as DNS over TLS to another server is. Queries to this computer's own addresses go their way. All are in the daemon's log and in the events.")
             }
 
             QQC2.CheckBox {

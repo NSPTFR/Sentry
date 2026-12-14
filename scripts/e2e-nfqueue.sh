@@ -35,8 +35,9 @@
 #  - (iptables, nftables, with a systemd-resolve user) with DNS.Redirect, a
 #    query to another server goes to systemd-resolved's stub (dns_test.py
 #    on 127.0.0.53), whose answer names the address, unless a rule denies
-#    it; DNS over TLS or QUIC (port 853), and a query over IPv6, are
-#    refused; the daemon writes both in its log;
+#    it; DNS over TLS or QUIC (port 853), and a query over IPv6 (the daemon
+#    does not run systemd-resolved here), are refused; the daemon writes
+#    both in its log; those to an address of this host go their way;
 #  - (iptables, nftables) rejecting a connection leaves another one with the
 #    same ports alone;
 #  - (iptables, nftables) FwOptions.QueueNum changed while the daemon runs
@@ -114,6 +115,12 @@ cat > "$WORK/rules/005-deny-10.99.0.21-53.json" <<'JSON'
    {"type":"simple","operand":"dest.ip","data":"10.99.0.21","sensitive":false},
    {"type":"simple","operand":"dest.port","data":"53","sensitive":false}]}}
 JSON
+cat > "$WORK/rules/007-deny-10.98.0.21-53.json" <<'JSON'
+{"name":"007-deny-10.98.0.21-53","enabled":true,"action":"deny","duration":"always",
+ "operator":{"type":"list","operand":"list","data":"","sensitive":false,"list":[
+   {"type":"simple","operand":"dest.ip","data":"10.98.0.21","sensitive":false},
+   {"type":"simple","operand":"dest.port","data":"53","sensitive":false}]}}
+JSON
 if add_nss_user; then
     cat > "$WORK/rules/006-deny-nss-user.json" <<JSON
 {"name":"006-deny-nss-user","enabled":true,"action":"deny","duration":"always",
@@ -151,7 +158,7 @@ elif [[ "$RESOLVER" != 127.* ]]; then
 fi
 # lo, with addresses names can resolve to (those of 127.0.0.0/8 are not
 # recorded by the daemon), and two that are redirected to the resolver
-python3 "$HERE/lo_up.py" "${LO_ADDRESSES[@]}" 10.99.0.{8..18} 10.99.0.20 10.99.0.21
+python3 "$HERE/lo_up.py" "${LO_ADDRESSES[@]}" 10.99.0.{8..21}
 case "$FW" in
     none) iptables -A OUTPUT -p udp --dport 9990:9999 -j NFQUEUE --queue-num 0 ;;
     iptables) iptables -A INPUT -p udp --dport 9996 -j DROP ;;
@@ -203,10 +210,41 @@ dns_checks() {
     expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
 }
 
-# DNS.Redirect: the queries go to systemd-resolved's stub, played by
-# dns_test.py (the daemon believes it while redirecting); those that cannot
-# go there are refused
+# refused <address> <port>: a TCP connection there (DNS over TLS, or a
+# query over TCP); REFUSED if it is rejected, by the daemon (it destroys the
+# socket: ECONNABORTED) or by the firewall (a reset: ECONNREFUSED), BLOCKED
+# if nothing answers
+refused() {
+    python3 -I - "$1" "$2" <<'PY'
+import socket, sys
+a, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.5)
+try:
+    s.connect((a, port))
+    fate = "CONNECTED"
+except (ConnectionRefusedError, ConnectionAbortedError):
+    fate = "REFUSED"
+except socket.timeout:
+    fate = "BLOCKED"
+except OSError as e:
+    fate = str(e)
+print(f"{a} port {port}: {fate}")
+PY
+}
+
+# DNS.Redirect: the queries to another server go to systemd-resolved's stub,
+# played by dns_test.py (the daemon believes it while redirecting); those
+# that cannot go there are refused. The other servers are on 10.98.0.0/24
+# and fd98::/64, routed through lo but not this host's: the queries to them
+# are sent from an address of lo (10.99.0.8, fd99::8), as from that of an
+# interface. Those of lo are this host's: their queries go their way.
 redirect_checks() {
+    ip route add 10.98.0.0/24 dev lo
+    local ipv6=
+    if ip -6 addr add fd99::8/128 dev lo nodad 2> /dev/null && ip -6 route add fd98::/64 dev lo; then
+        ipv6=yes
+    fi
     python3 -I - "$WORK/config.json" <<'PY'
 import json, os, sys
 cfg = json.load(open(sys.argv[1]))
@@ -216,19 +254,31 @@ json.dump(cfg, open(sys.argv[1] + ".new", "w"), separators=(",", ":"))
 os.replace(sys.argv[1] + ".new", sys.argv[1])
 PY
     sleep 2
-    expect "$(learned blocked.test 10.99.0.17 --server 127.0.0.53 --ask 10.99.0.8)" \
+    # (sent from the address of an interface: the stub answers it, as it is
+    # given 127.0.0.1 as its source)
+    expect "$(learned blocked.test 10.99.0.17 --server 127.0.0.53 --ask 10.98.0.8 --client 0.0.0.0)" \
         "DELIVERED; then 10.99.0.17 port 9997: BLOCKED"
-    # rule 005 denies 10.99.0.21 port 53: still
-    expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.18 --server 127.0.0.53 --ask 10.99.0.21)" BLOCKED
-    expect "$(python3 "$HERE/udp_test.py" 853 10.99.0.8)" BLOCKED
+    # rule 007 denies 10.98.0.21 port 53: still
+    expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.18 --server 127.0.0.53 --ask 10.98.0.21 --client 0.0.0.0)" BLOCKED
+    # a DNS server of this host: not redirected, and not the system's resolver
+    expect "$(learned blocked.test 10.99.0.19 --server 10.99.0.8)" "DELIVERED; then 10.99.0.19 port 9997: DELIVERED"
+    expect "$(python3 "$HERE/udp_test.py" 853 10.99.0.8)" DELIVERED
     expect "$(python3 "$HERE/udp_test.py" 9997 10.99.0.8)" DELIVERED
-    if ip -6 addr add fd99::8/128 dev lo nodad 2> /dev/null; then
-        expect "$(python3 "$HERE/udp_test.py" 53 fd99::8)" BLOCKED
+    expect "$(refused 10.98.0.8 853)" REFUSED
+    if [[ -n "$ipv6" ]]; then
+        expect "$(python3 "$HERE/udp_test.py" 53 fd99::8)" DELIVERED
+        expect "$(refused fd98::8 53)" REFUSED
     fi
-    grep -q 'blocked.test (10.99.0.8):53: DNS query redirected to systemd-resolved' "$WORK/daemon.log" ||
+    grep -q 'blocked.test (10.98.0.8):53: DNS query redirected to systemd-resolved' "$WORK/daemon.log" ||
         FAILED+=("the redirected query is not in the daemon's log")
-    grep -q '10.99.0.8:853: DNS query refused' "$WORK/daemon.log" ||
+    grep -q '10.98.0.8:853: DNS query refused' "$WORK/daemon.log" ||
         FAILED+=("the refused query is not in the daemon's log")
+    if [[ -n "$ipv6" ]] && ! grep -q 'fd98::8:53: DNS query refused' "$WORK/daemon.log"; then
+        FAILED+=("the refused query over IPv6 is not in the daemon's log")
+    fi
+    if grep -qE '10\.99\.0\.8\)?:(53|853): DNS query|fd99::8\)?:53: DNS query' "$WORK/daemon.log"; then
+        FAILED+=("a query to this host was redirected or refused")
+    fi
 }
 
 DAEMON_ARGS=("$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug)
