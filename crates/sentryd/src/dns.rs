@@ -1,13 +1,18 @@
 //! DNS answer tracking: remembers which name an address was given for, so
 //! that connections can be matched by `dest.host` (port of `daemon/dns`).
 //!
-//! Only what the system's resolvers (the nameservers of /etc/resolv.conf)
+//! Only what the system's resolvers (the nameservers of /etc/resolv.conf,
+//! and when that is systemd-resolved's stub, the servers it forwards to)
 //! answered this host is believed. The firewall queues only replies in
 //! connections this host started, after its filter chains; the daemon
 //! checks that the host that really answered (conntrack's, whatever NAT did
 //! to the packet: a redirection of every query to a local resolver, say) is
 //! one of them. Of an answer, only the addresses its question resolved to
 //! (through its CNAME chain) are kept, under the question's name.
+//!
+//! systemd-resolved also tells the daemon what it resolves ([`resolved`]):
+//! the programs that ask it through nss-resolve (varlink, no DNS packet)
+//! and its answers over DNS over TLS have no packet to learn from.
 
 use crate::packet::{self, ParsedPacket};
 use parking_lot::{Mutex, RwLock};
@@ -16,6 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
+
+pub mod resolved;
 
 /// Addresses remembered at most; then the least recently used quarter goes.
 const MAX_ENTRIES: usize = 100_000;
@@ -64,24 +71,53 @@ fn evict(names: &mut HashMap<IpAddr, Entry>) {
     names.retain(|_, e| e.used.load(Ordering::Relaxed) > cut);
 }
 
+/// How long a lookup that finds no name waits for what systemd-resolved
+/// already said to be learned, at most.
+const CATCH_UP: Duration = Duration::from_millis(20);
+
+fn name_of(ip: &IpAddr) -> Option<String> {
+    let names = NAMES.read();
+    let e = names.get(&ip.to_canonical())?;
+    e.used.store(tick(), Ordering::Relaxed);
+    Some(e.name.to_string())
+}
+
 /// The name `ip` was given for, or `or` when unknown.
 pub fn host_or(ip: &IpAddr, or: &str) -> String {
-    match NAMES.read().get(&ip.to_canonical()) {
-        Some(e) => {
-            e.used.store(tick(), Ordering::Relaxed);
-            e.name.to_string()
-        }
-        None => or.to_string(),
+    if let Some(name) = name_of(ip) {
+        return name;
     }
+    // systemd-resolved may have answered the program before the daemon
+    // read what it said
+    if resolved::catch_up(CATCH_UP) {
+        if let Some(name) = name_of(ip) {
+            return name;
+        }
+    }
+    or.to_string()
 }
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// The servers systemd-resolved forwards queries to, which it writes down.
+const RESOLVED_UPLINK: &str = "/run/systemd/resolve/resolv.conf";
+/// The addresses of systemd-resolved's stubs.
+const RESOLVED_STUBS: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54)),
+];
 
-/// The nameservers of /etc/resolv.conf, read again when it changes.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &str) -> Stamp {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// The system's resolvers, read again when the files change.
 #[derive(Default)]
 struct Resolvers {
     checked: Option<Instant>,
-    stamp: Option<(SystemTime, u64)>,
+    stamps: Option<(Stamp, Stamp)>,
     list: Vec<IpAddr>,
 }
 
@@ -92,18 +128,30 @@ pub fn is_resolver(ip: &IpAddr) -> bool {
     let mut r = RESOLVERS.lock();
     if r.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
         r.checked = Some(Instant::now());
-        let stamp = std::fs::metadata(RESOLV_CONF)
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())));
-        if stamp.is_none() || stamp != r.stamp {
-            r.stamp = stamp;
-            r.list = std::fs::read_to_string(RESOLV_CONF)
-                .map(|t| nameservers(&t))
-                .unwrap_or_default();
+        let stamps = (stamp(RESOLV_CONF), stamp(RESOLVED_UPLINK));
+        if stamps.0.is_none() || r.stamps != Some(stamps) {
+            r.stamps = Some(stamps);
+            let read = |path| std::fs::read_to_string(path).ok();
+            r.list = resolvers(read(RESOLV_CONF).as_deref(), || read(RESOLVED_UPLINK));
             crate::debug!("DNS resolvers of the system: {:?}", r.list);
         }
     }
     r.list.contains(&ip.to_canonical())
+}
+
+/// The nameservers of the system's resolv.conf, and when systemd-resolved's
+/// stub is one, those of `uplink`, the servers it forwards to: the program
+/// that asks the stub gets their answers.
+fn resolvers(system: Option<&str>, uplink: impl FnOnce() -> Option<String>) -> Vec<IpAddr> {
+    let mut list = system.map(nameservers).unwrap_or_default();
+    if list.iter().any(|ip| RESOLVED_STUBS.contains(ip)) {
+        for ip in uplink().as_deref().map(nameservers).unwrap_or_default() {
+            if !list.contains(&ip) {
+                list.push(ip);
+            }
+        }
+    }
+    list
 }
 
 /// The `nameserver` addresses of a resolv.conf.
@@ -262,6 +310,15 @@ impl Message {
         }
         Some(msg)
     }
+}
+
+/// A name as systemd-resolved writes it (as text, perhaps with the final
+/// dot), if a DNS message could carry it ([`read_name`]): printable ASCII,
+/// no dot in a label (nor an escape), 253 characters at most.
+fn text_name(text: &str) -> Option<&str> {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    (name.len() <= MAX_NAME_LEN && name.split('.').all(label)).then_some(name)
 }
 
 /// Reads a (possibly compressed) domain name; returns it and the offset
@@ -554,6 +611,42 @@ mod tests {
             .map(|a| a.parse().unwrap())
             .collect();
         assert_eq!(nameservers(text), expected);
+    }
+
+    /// With systemd-resolved's stub as the system's resolver, the servers
+    /// it forwards to answer too.
+    #[test]
+    fn resolved_uplink() {
+        let ips = |list: &[&str]| list.iter().map(|a| a.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let uplink = || Some("nameserver 192.168.1.1\nnameserver 2001:db8::53\nnameserver 127.0.0.53\n".to_string());
+        assert_eq!(
+            resolvers(Some("nameserver 127.0.0.53\n"), uplink),
+            ips(&["127.0.0.53", "192.168.1.1", "2001:db8::53"])
+        );
+        assert_eq!(
+            resolvers(Some("nameserver 127.0.0.54\n"), uplink),
+            ips(&["127.0.0.54", "192.168.1.1", "2001:db8::53", "127.0.0.53"])
+        );
+        assert_eq!(
+            resolvers(Some("nameserver 127.0.0.53\n"), || None),
+            ips(&["127.0.0.53"])
+        );
+        // another resolver: its forwarders are its own business
+        let not_read = || -> Option<String> { panic!("read") };
+        assert_eq!(resolvers(Some("nameserver 10.0.0.1\n"), not_read), ips(&["10.0.0.1"]));
+        assert_eq!(resolvers(None, not_read), ips(&[]));
+    }
+
+    #[test]
+    fn text_names() {
+        assert_eq!(text_name("www.example.org."), Some("www.example.org"));
+        assert_eq!(text_name("Edge.CDN.test"), Some("Edge.CDN.test"));
+        for odd in ["", ".", "a..b", "a\\.b.test", "café.test", "a b.test", &"a".repeat(64)] {
+            assert_eq!(text_name(odd), None, "{odd}");
+        }
+        let longest = format!("{}.{}", vec!["a".repeat(63); 3].join("."), "a".repeat(61));
+        assert_eq!(text_name(&longest), Some(longest.as_str()));
+        assert_eq!(text_name(&format!("{longest}a")), None);
     }
 
     #[test]
