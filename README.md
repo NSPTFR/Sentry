@@ -16,10 +16,10 @@ sent to the GUI so you can decide what to do. The two talk over gRPC
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`, and when that is systemd-resolved's stub, `127.0.0.53` or `127.0.0.54`, the servers it forwards to, from `/run/systemd/resolve/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. systemd-resolved (252 or later) also tells the daemon what it resolves, on its monitor (`resolvectl monitor`'s): the names that programs get from it without a DNS packet, through nss-resolve (glibc's module on Arch and Fedora: varlink) or over DNS over TLS, are learned too. A connection to an address without a name waits at most 20 ms for what systemd-resolved has already sent to be read: it can answer a program before the daemon has read the monitor. |
-| DNS through systemd-resolved | `DNS.Redirect`: the firewall sends this host's DNS queries to another server to systemd-resolved's stub instead (IPv4, port 53), and refuses those it cannot send there (port 53 over IPv6, DNS over TLS or QUIC on port 853); systemd-resolved's own queries go their way. The daemon writes each one in its log, and the events name the rule that let it through (`dns-redirected-to-systemd-resolved`) or refused it (`dns-only-through-systemd-resolved`). `DNS.Resolved`: the daemon runs systemd-resolved as the system's resolver, with every setting of resolved.conf (servers, DNS over TLS, DNSSEC, domains, LLMNR, Multicast DNS, cache, stub listener...) from its configuration (the GUI's Node Configuration), and puts back what it changed when told to stop. |
+| DNS through systemd-resolved | `DNS.Redirect`: the firewall sends this host's DNS queries to another server to systemd-resolved's stub instead (IPv4, port 53), and refuses those it cannot send there (port 53 over IPv6, DNS over TLS or QUIC on port 853); systemd-resolved's own queries go their way. The daemon writes each one in its log, and the events name the rule that let it through (`dns-redirected-to-systemd-resolved`) or refused it (`dns-only-through-systemd-resolved`). `DNS.Resolved`: the daemon runs systemd-resolved as the system's resolver, with every setting of resolved.conf (servers, DNS over TLS, DNSSEC, domains, LLMNR, Multicast DNS, cache, stub listener...) from its configuration (the GUI's Node Configuration), and puts back what it changed when told to stop. The GUI shows the state of systemd-resolved, as `resolvectl status`, `show-server-state` and `statistics` do: its settings, global and per interface, its servers, its statistics, and whether the daemon sends the queries to it and follows it. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
 | System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one, so the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet sentry`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet sentry`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
-| Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
+| Tasks | pid-monitor, sockets-monitor, node-monitor and resolved-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
 | Event loggers | syslog, remote and remote_syslog (TCP/UDP, IPv4 or IPv6), in CSV, JSON, RFC5424 or RFC3164 format. An event is always one line: separators, quotes and control characters in a value (a command line, a path) are quoted or escaped. |
 | Socket kill / conntrack flush | `SOCK_DESTROY` of the rejected connection's socket (matched by addresses and ports) for `reject` verdicts, and conntrack flush (`FlushConnsOnStart`). |
 
@@ -69,7 +69,8 @@ The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
 - **Rules:** manage rules on every node; create, edit, duplicate,
   enable/disable, apply to other nodes, import and export as JSON files.
 - **Nodes:** per-daemon status, configuration, interception pause/resume,
-  live system monitor, sockets view and process details.
+  live system monitor, sockets view, systemd-resolved's state and process
+  details.
 - **System firewall:** the nftables configuration of each node (policies,
   chains, rules).
 - **Desktop integration:** Plasma system tray (StatusNotifierItem), desktop
@@ -121,6 +122,7 @@ crates/sentryd              the daemon (library + `sentryd` binary)
   src/netstat.rs            /proc/net parser (fallback of the socket lookups)
   src/packet.rs, dns.rs     IPv4/IPv6/TCP/UDP/... decoding, DNS parsing & tracking
     dns/resolved.rs         names from systemd-resolved's monitor (varlink)
+    dns/status.rs           systemd-resolved's settings, servers and statistics (varlink)
   src/procmon               /proc inspection, inode -> pid lookup, process cache
     ebpf/                   eBPF monitor: BPF assembler, kernel BTF reader, probes, exec tracking, bpf(2) calls
   src/conman.rs             connection = packet + process
@@ -434,6 +436,9 @@ Notable keys of `default-config.json`:
   tries itself). Its output: `journalctl -u sentryd-dns`.
   `sentryd --reset-dns` puts everything back (`scripts/install.sh uninstall`
   and the Arch package do it).
+  The node's “systemd-resolved” action, in the GUI, shows its state, managed
+  or not: its settings (systemd 258 or later), its servers and its
+  statistics (255 or later).
 - `Rules.Path` (`/etc/sentryd/rules` if empty), `Rules.EnableChecksums`,
   `Stats`, `Server.Loggers`, `Internal.FlushConnsOnStart`,
   `Tasks.ConfigPath`.

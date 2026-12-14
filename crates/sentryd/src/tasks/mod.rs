@@ -6,13 +6,15 @@
 //! errors through the channel returned by [`TaskManager::add_task`].
 //!
 //! The name of a task instance is its unique key in the manager:
-//! `pid-monitor-1234`, `node-monitor-<node>`, `sockets-monitor`, ...
+//! `pid-monitor-1234`, `node-monitor-<node>`, `sockets-monitor`,
+//! `resolved-monitor`...
 
 pub mod config;
 mod load;
 pub mod looptask;
 pub mod nodemonitor;
 pub mod pidmonitor;
+pub mod resolvedmonitor;
 pub mod scheduler;
 pub mod socketsmonitor;
 
@@ -287,6 +289,10 @@ pub fn from_notification(name: &str, data: &Value) -> anyhow::Result<(String, Bo
             let t = socketsmonitor::SocketsMonitor::from_data(data)?;
             Ok((socketsmonitor::NAME.to_string(), Box::new(t)))
         }
+        resolvedmonitor::NAME => {
+            let t = resolvedmonitor::ResolvedMonitor::from_data(data)?;
+            Ok((resolvedmonitor::NAME.to_string(), Box::new(t)))
+        }
         _ => anyhow::bail!("unknown task: {name}"),
     }
 }
@@ -297,6 +303,7 @@ pub fn task_key_for_stop(name: &str, data: &Value) -> Option<String> {
         pidmonitor::NAME => pidmonitor::parse_pid(data).ok().map(pidmonitor::key),
         nodemonitor::NAME => str_param(data, "node").map(|n| nodemonitor::key(&n)),
         socketsmonitor::NAME => Some(socketsmonitor::NAME.to_string()),
+        resolvedmonitor::NAME => Some(resolvedmonitor::NAME.to_string()),
         _ => None,
     }
 }

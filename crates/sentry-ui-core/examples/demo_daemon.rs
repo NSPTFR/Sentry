@@ -155,6 +155,33 @@ fn task_reply(name: &str, tick: u64) -> String {
                             {"Name": "42", "SymLink": "socket:[123456]", "Size": 0, "ModTime": "2026-10-11T09:00:00Z"}],
             "Starttime": 1, "Root": "/", "RealPath": "/usr/lib/firefox/firefox"})
         .to_string(),
+        "resolved-monitor" => json!({"Running": true, "Redirecting": true, "Following": true, "Errors": {},
+            "Configuration": [
+                {"resolvConfMode": "stub", "dnssec": "allow-downgrade", "dnsOverTLS": "yes", "llmnr": "resolve", "mDNS": "no",
+                 "currentServer": {"addressString": "9.9.9.9", "address": [9, 9, 9, 9], "family": 2, "port": 53, "name": "dns.quad9.net", "accessible": true},
+                 "servers": [{"addressString": "9.9.9.9", "address": [9, 9, 9, 9], "family": 2, "port": 53, "name": "dns.quad9.net", "accessible": true},
+                             {"addressString": "2620:fe::fe", "family": 10, "port": 853, "name": "dns.quad9.net", "accessible": true}],
+                 "fallbackServers": [],
+                 "searchDomains": [{"name": "lan", "routeOnly": false}, {"name": ".", "routeOnly": true}],
+                 "negativeTrustAnchors": ["home.arpa", "168.192.in-addr.arpa", "lan", "local", "test"],
+                 "scopes": [{"protocol": "dns", "dnssec": "allow-downgrade", "dnsOverTLS": "yes"}]},
+                {"ifname": "enp1s0", "ifindex": 2, "defaultRoute": false, "dnssec": "allow-downgrade", "dnsOverTLS": "yes", "llmnr": "resolve", "mDNS": "no",
+                 "currentServer": {"addressString": "192.168.1.1", "address": [192, 168, 1, 1], "family": 2, "port": 53, "ifindex": 2, "accessible": true},
+                 "servers": [{"addressString": "192.168.1.1", "address": [192, 168, 1, 1], "family": 2, "port": 53, "ifindex": 2, "accessible": true}],
+                 "searchDomains": [{"name": "home.arpa", "routeOnly": false, "ifindex": 2}],
+                 "scopes": [{"protocol": "dns", "ifindex": 2, "ifname": "enp1s0"}, {"protocol": "llmnr", "family": 2, "ifindex": 2, "ifname": "enp1s0"}]},
+                {"ifname": "lo", "ifindex": 1, "defaultRoute": false, "dnssec": "allow-downgrade", "dnsOverTLS": "yes", "llmnr": "resolve", "mDNS": "no"}],
+            "Servers": [
+                {"Server": "9.9.9.9#dns.quad9.net", "Type": "system", "VerifiedFeatureLevel": "TLS+EDNS0+DO", "PossibleFeatureLevel": "TLS+EDNS0+DO",
+                 "DNSSECMode": "allow-downgrade", "DNSSECSupported": true, "ReceivedUDPFragmentMax": 512, "FailedUDPAttempts": 0, "FailedTCPAttempts": 0,
+                 "PacketTruncated": false, "PacketBadOpt": false, "PacketRRSIGMissing": false, "PacketInvalid": false, "PacketDoOff": false},
+                {"Server": "192.168.1.1", "Type": "link", "Interface": "enp1s0", "InterfaceIndex": 2, "VerifiedFeatureLevel": "n/a", "PossibleFeatureLevel": "TLS+EDNS0+DO",
+                 "DNSSECMode": "allow-downgrade", "DNSSECSupported": false, "ReceivedUDPFragmentMax": 512, "FailedUDPAttempts": 2, "FailedTCPAttempts": 0,
+                 "PacketTruncated": false, "PacketBadOpt": false, "PacketRRSIGMissing": true, "PacketInvalid": false, "PacketDoOff": false}],
+            "Statistics": {"transactions": {"currentTransactions": 1, "totalTransactions": 1520 + tick, "totalTimeouts": 4, "totalTimeoutsServedStale": 1,
+                                            "totalFailedResponses": 2, "totalFailedResponsesServedStale": 0},
+                           "cache": {"size": 312, "hits": 980 + tick, "misses": 540}, "dnssec": {"secure": 230, "insecure": 800, "bogus": 0, "indeterminate": 3}}})
+        .to_string(),
         _ => json!({"Table": [
             {"Socket": {"ID": {"SourcePort": 40001, "DestinationPort": 443, "Source": "192.168.1.23", "Destination": "198.51.100.10", "Interface": 0, "Cookie": [1, 2]},
                         "Family": 2, "State": 1, "UID": 1000, "INode": 123456, "Timer": 0, "Retrans": 0, "Expires": 0, "RQueue": 0, "WQueue": 0},

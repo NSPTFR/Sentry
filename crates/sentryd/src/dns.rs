@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub mod manage;
 pub mod redirect;
 pub mod resolved;
+pub mod status;
 
 /// Addresses remembered at most; then the least recently used quarter goes.
 const MAX_ENTRIES: usize = 100_000;

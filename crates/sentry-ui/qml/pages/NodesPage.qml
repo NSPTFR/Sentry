@@ -509,6 +509,13 @@ Kirigami.ScrollablePage {
                         onTriggered: applicationWindow().pushPage("NetstatPage", { node: card.addr })
                     },
                     Kirigami.Action {
+                        text: qsTr("systemd-resolved")
+                        icon.name: "network-server-database"
+                        tooltip: qsTr("Show the state of systemd-resolved on this node: its settings, servers and statistics")
+                        enabled: card.online
+                        onTriggered: applicationWindow().pushPage("ResolvedPage", { node: card.addr })
+                    },
+                    Kirigami.Action {
                         text: qsTr("Show Events")
                         icon.name: "view-list-details"
                         tooltip: qsTr("Show the connections of this node")

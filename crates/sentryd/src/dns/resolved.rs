@@ -207,6 +207,12 @@ fn wait_readable(fd: RawFd) -> io::Result<()> {
     }
 }
 
+/// Whether the daemon follows what systemd-resolved resolves: subscribed
+/// to its monitor.
+pub fn following() -> bool {
+    LINK.lock().fd.is_some()
+}
+
 /// Waits, `at_most`, for what systemd-resolved already sent to be learned:
 /// it can answer a program before the daemon has read what it told the
 /// monitor, and the program connect. Whether there was something to wait
