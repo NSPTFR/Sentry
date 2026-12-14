@@ -116,6 +116,36 @@ pub struct AuditConfig {
     pub audisp_socket_path: String,
 }
 
+/// How the host resolves names (`DNS`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct DnsOptions {
+    /// Sends this host's DNS queries to systemd-resolved, and refuses those
+    /// that cannot go there (`dns::redirect`).
+    pub redirect: bool,
+    pub resolved: ResolvedOptions,
+}
+
+/// systemd-resolved's settings, when the daemon manages it
+/// (`dns::manage`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct ResolvedOptions {
+    /// Runs systemd-resolved, as the system's resolver (its stub in
+    /// /etc/resolv.conf), with these settings.
+    pub manage: bool,
+    /// The servers it asks (`DNS=` of resolved.conf): `address[:port][%interface][#name]`.
+    /// None: those of the network.
+    #[serde(deserialize_with = "null_default")]
+    pub servers: Vec<String>,
+    /// `no`, `opportunistic` or `yes` (`DNSOverTLS=`); empty: its default.
+    #[serde(rename = "DNSOverTLS")]
+    pub dns_over_tls: String,
+    /// `no`, `allow-downgrade` or `yes` (`DNSSEC=`); empty: its default.
+    #[serde(rename = "DNSSEC")]
+    pub dnssec: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Config {
@@ -137,6 +167,8 @@ pub struct Config {
     #[serde(rename = "LogUTC")]
     pub log_utc: bool,
     pub log_micro: bool,
+    #[serde(rename = "DNS")]
+    pub dns: DnsOptions,
 }
 
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -208,6 +240,23 @@ mod tests {
         assert_eq!(c.server.allowed_uids, [1000, 1001]);
         assert!(Config::parse(r#"{"Server":{"AllowedUIDs":[-1]}}"#).is_err());
         assert!(Config::parse(r#"{"Server":{"AllowedUIDs":"1000"}}"#).is_err());
+    }
+
+    #[test]
+    fn dns_options() {
+        let c = Config::parse(
+            r#"{"DNS":{"Redirect":true,"Resolved":{"Manage":true,"Servers":["9.9.9.9#dns.quad9.net"],
+                "DNSOverTLS":"yes","DNSSEC":"allow-downgrade"}}}"#,
+        )
+        .unwrap();
+        assert!(c.dns.redirect && c.dns.resolved.manage);
+        assert_eq!(c.dns.resolved.servers, ["9.9.9.9#dns.quad9.net"]);
+        assert_eq!(
+            (c.dns.resolved.dns_over_tls.as_str(), c.dns.resolved.dnssec.as_str()),
+            ("yes", "allow-downgrade")
+        );
+        let c = Config::parse(r#"{"DNS":{"Resolved":{"Servers":null}}}"#).unwrap();
+        assert_eq!(c.dns, DnsOptions::default());
     }
 
     #[test]

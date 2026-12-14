@@ -24,6 +24,8 @@ use std::time::Duration;
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/sentryd/system-fw.json";
 pub const INTERCEPTION_KEY: &str = "sentry-key-interception";
 pub const SYSTEM_KEY: &str = "sentry-key-system";
+/// The rules of `DNS.Redirect` (`dns::redirect`).
+pub const DNS_KEY: &str = "sentry-key-dns";
 
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -67,27 +69,35 @@ impl Backend {
     /// the system rules that couldn't be added; fails if the interception
     /// rules couldn't be added.
     fn apply(&mut self, cfg: &SystemConfig, intercept: bool) -> anyhow::Result<Vec<String>> {
+        let redirect = *DNS_REDIRECT.lock();
         match self {
             Backend::Nft(n) => {
+                let plan = |queue| {
+                    let mut plan = nftables::Plan::new(Some(cfg), queue);
+                    if let Some(uid) = redirect {
+                        plan.add_dns_redirect(uid);
+                    }
+                    plan
+                };
                 let queue = intercept.then_some((n.queue_num, n.bypass));
-                let res = n.apply(nftables::Plan::new(Some(cfg), queue));
+                let res = n.apply(plan(queue));
                 if res.is_err() && intercept {
                     // without interception, the system rules may still be added
-                    match n.apply(nftables::Plan::new(Some(cfg), None)) {
+                    match n.apply(plan(None)) {
                         Ok(errors) => errors.iter().for_each(|e| crate::warning!("{}", e)),
                         Err(e) => crate::error!("Error adding the system firewall rules: {}", e),
                     }
                 }
                 res
             }
-            Backend::Ipt(i) => i.apply(cfg, intercept),
+            Backend::Ipt(i) => i.apply(cfg, intercept, redirect),
         }
     }
 
     /// Like `apply`, but adding every rule again.
     fn reload(&mut self, cfg: &SystemConfig, intercept: bool) -> anyhow::Result<Vec<String>> {
         match self {
-            Backend::Ipt(i) => i.reload(cfg, intercept),
+            Backend::Ipt(i) => i.reload(cfg, intercept, *DNS_REDIRECT.lock()),
             Backend::Nft(_) => self.apply(cfg, intercept),
         }
     }
@@ -125,6 +135,8 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// systemd-resolved's uid, while the DNS queries are redirected to it.
+static DNS_REDIRECT: Mutex<Option<u32>> = Mutex::new(None);
 
 impl State {
     fn apply(&mut self) -> anyhow::Result<Vec<String>> {
@@ -372,6 +384,19 @@ pub fn disable_interception() -> anyhow::Result<()> {
         return Ok(());
     }
     st.disable_interception()
+}
+
+/// Redirects the DNS queries of all but systemd-resolved (`resolved_uid`)
+/// to it (`dns::redirect`), or none: the rules change at once if the
+/// firewall runs, else when it starts.
+pub fn set_dns_redirect(resolved_uid: Option<u32>) -> anyhow::Result<()> {
+    if std::mem::replace(&mut *DNS_REDIRECT.lock(), resolved_uid) == resolved_uid {
+        return Ok(());
+    }
+    match STATE.lock().as_mut().filter(|s| s.running) {
+        Some(st) => st.apply().map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// The system firewall configuration, as sent to the GUI.

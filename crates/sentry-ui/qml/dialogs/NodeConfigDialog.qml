@@ -41,6 +41,8 @@ Kirigami.Dialog {
     readonly property bool addressValid: String(dialog.values["Server.Address"] || "").trim().length > 0
     readonly property bool serverChanged: dialog.changedKeys.some(k => k.startsWith("Server.Address") || k.startsWith("Server.Authentication"))
     readonly property bool tls: authCombo.currentValue === "tls-simple" || authCombo.currentValue === "tls-mutual"
+    /// The first of the DNS servers that is not one, if any.
+    readonly property string badServer: dialog.serverList(dnsServers.text).find(s => !dialog.isServer(s)) || ""
 
     readonly property var monitorMethods: [
         { value: "proc", text: qsTr("/proc") },
@@ -66,6 +68,18 @@ Kirigami.Dialog {
         { value: "verify-cert", text: qsTr("Verify the certificate if given") },
         { value: "req-and-verify-cert", text: qsTr("Require and verify a certificate") }
     ]
+    readonly property var dotModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "no", text: qsTr("No") },
+        { value: "opportunistic", text: qsTr("When the server supports it") },
+        { value: "yes", text: qsTr("Always (no answer otherwise)") }
+    ]
+    readonly property var dnssecModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "no", text: qsTr("No") },
+        { value: "allow-downgrade", text: qsTr("When the server supports it") },
+        { value: "yes", text: qsTr("Always (no answer otherwise)") }
+    ]
     readonly property var firewalls: [
         { value: "nftables", text: qsTr("nftables") },
         { value: "iptables", text: qsTr("iptables") },
@@ -87,7 +101,7 @@ Kirigami.Dialog {
             text: applyAll.checked ? qsTr("Apply to All Nodes") : qsTr("Apply")
             icon.name: "dialog-ok-apply"
             enabled: dialog.node !== "" && dialog.configValid && !dialog.busy && dialog.addressValid
-                && dialog.changedKeys.length > 0
+                && dialog.badServer === "" && dialog.changedKeys.length > 0
             onTriggered: dialog.apply()
         }
     ]
@@ -104,6 +118,27 @@ Kirigami.Dialog {
             o = o[parts[i]]
         }
         o[parts[parts.length - 1]] = value
+    }
+
+    /// The DNS servers of a text: separated by spaces or commas.
+    function serverList(text) {
+        return String(text || "").split(/[\s,]+/).filter(s => s.length > 0)
+    }
+
+    /// Whether `s` is a server as systemd-resolved takes them:
+    /// address[:port][%interface][#name] (the daemon checks it too).
+    function isServer(s) {
+        const m = /^(?:\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?|([0-9.]+)(?::(\d{1,5}))?|([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*))(?:%[\w.-]{1,15})?(?:#[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/.exec(s)
+        if (!m) {
+            return false
+        }
+        const port = m[2] || m[4]
+        if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) {
+            return false
+        }
+        const v4 = m[3]
+        return v4 === undefined || /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(v4)
+            && v4.split(".").every(b => Number(b) <= 255)
     }
 
     /// Seconds of a Go duration ("15s", "1m30s", "500ms"); NaN if invalid.
@@ -221,6 +256,14 @@ Kirigami.Dialog {
         // the daemons' default)
         blockOnCrash.checked = fw.QueueBypass !== true
 
+        const dns = dialog.isObject(cfg.DNS) ? cfg.DNS : {}
+        const resolved = dialog.isObject(dns.Resolved) ? dns.Resolved : {}
+        dnsRedirect.checked = dns.Redirect === true
+        resolvedManage.checked = resolved.Manage === true
+        dnsServers.text = (Array.isArray(resolved.Servers) ? resolved.Servers : []).join(" ")
+        setCombo(dotCombo, dialog.dotModes, resolved.DNSOverTLS || "")
+        setCombo(dnssecCombo, dialog.dnssecModes, resolved.DNSSEC || "")
+
         const internal = dialog.isObject(cfg.Internal) ? cfg.Internal : {}
         flushConns.checked = internal.FlushConnsOnStart === true
         gcPercent.value = internal.GCPercent !== undefined ? Number(internal.GCPercent) : 100
@@ -243,6 +286,11 @@ Kirigami.Dialog {
             "Firewall": firewallCombo.currentValue,
             "FwOptions.MonitorInterval": monitorInterval.value + "s",
             "FwOptions.QueueBypass": !blockOnCrash.checked,
+            "DNS.Redirect": dnsRedirect.checked,
+            "DNS.Resolved.Manage": resolvedManage.checked,
+            "DNS.Resolved.Servers": dialog.serverList(dnsServers.text).join(" "),
+            "DNS.Resolved.DNSOverTLS": dotCombo.currentValue,
+            "DNS.Resolved.DNSSEC": dnssecCombo.currentValue,
             "Rules.Path": rulesPath.text,
             "Rules.EnableChecksums": checksums.checked,
             "Internal.FlushConnsOnStart": flushConns.checked,
@@ -266,7 +314,9 @@ Kirigami.Dialog {
     function build(base, keys) {
         const cfg = JSON.parse(JSON.stringify(base))
         for (const k of keys) {
-            dialog.setPath(cfg, k, dialog.values[k])
+            // (a list in the configuration, a text in the form)
+            const v = k === "DNS.Resolved.Servers" ? dialog.serverList(dialog.values[k]) : dialog.values[k]
+            dialog.setPath(cfg, k, v)
         }
         return cfg
     }
@@ -644,6 +694,85 @@ Kirigami.Dialog {
                 QQC2.ToolTip.visible: hovered
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 QQC2.ToolTip.text: qsTr("Without it, connections bypass the daemon's queue while it isn't running (QueueBypass).")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("DNS")
+            }
+
+            QQC2.CheckBox {
+                id: dnsRedirect
+                Kirigami.FormData.label: qsTr("Queries:")
+                text: qsTr("Send all DNS queries to systemd-resolved")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("DNS.Redirect: needs the firewall (nftables or iptables) and systemd-resolved.")
+            }
+            PlainLabel {
+                text: qsTr("A query to another server goes to systemd-resolved instead; one that cannot (over IPv6, or DNS over TLS to another server) is refused. Both are in the daemon's log and in the events.")
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+
+            QQC2.CheckBox {
+                id: resolvedManage
+                Kirigami.FormData.label: qsTr("Resolver:")
+                text: qsTr("Manage systemd-resolved")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("DNS.Resolved: applied by sentryd-dns.service; see journalctl -u sentryd-dns.")
+            }
+            PlainLabel {
+                text: qsTr("The daemon runs systemd-resolved as the system's resolver (/etc/resolv.conf points to it) with these settings. Unchecked, what it changed is put back.")
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+
+            QQC2.TextField {
+                id: dnsServers
+                Kirigami.FormData.label: qsTr("Servers:")
+                enabled: resolvedManage.checked
+                placeholderText: qsTr("Those of the network")
+                Layout.fillWidth: true
+            }
+            PlainLabel {
+                visible: dialog.badServer !== ""
+                text: qsTr("Not a server: %1").arg(dialog.badServer)
+                color: Kirigami.Theme.negativeTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            PlainLabel {
+                text: qsTr("Addresses separated by spaces, each followed if need be by :port, %interface, and #name: the name in the server's certificate, for DNS over TLS (1.1.1.1#cloudflare-dns.com).")
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+
+            QQC2.ComboBox {
+                id: dotCombo
+                Kirigami.FormData.label: qsTr("DNS over TLS:")
+                enabled: resolvedManage.checked
+                model: dialog.dotModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: dnssecCombo
+                Kirigami.FormData.label: qsTr("DNSSEC:")
+                enabled: resolvedManage.checked
+                model: dialog.dnssecModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
 
             Kirigami.Separator {

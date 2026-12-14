@@ -2,7 +2,7 @@
 //! tagging every rule with a comment so that they can be found and deleted.
 
 use super::config::{FwRule, SystemConfig};
-use super::{INTERCEPTION_KEY, SYSTEM_KEY};
+use super::{DNS_KEY, INTERCEPTION_KEY, SYSTEM_KEY};
 use crate::core;
 
 pub const NAME: &str = "iptables";
@@ -89,6 +89,41 @@ pub fn conn_rule(queue_num: u16, bypass: bool) -> IptRule {
     }
 }
 
+/// DNS.Redirect (`dns::redirect`), for iptables then ip6tables: the queries
+/// of all but systemd-resolved (`resolved_uid`) to port 53 of another host
+/// go to its stub over IPv4 (nat OUTPUT, after the queue of mangle OUTPUT);
+/// over IPv6, and to port 853, they are refused (filter OUTPUT).
+pub fn dns_redirect_rules(resolved_uid: u32) -> [Vec<IptRule>; 2] {
+    use crate::dns::redirect::{DNS_PORT, DOT_PORT, STUB};
+    let rule = |table: &str, proto: &str, port: u16, here: &str, target: &[&str]| {
+        let mut spec = strings(&["-p", proto, "--dport", &port.to_string(), "!", "-d", here]);
+        spec.extend(strings(&["-m", "owner", "!", "--uid-owner", &resolved_uid.to_string()]));
+        spec.extend(comment(DNS_KEY));
+        spec.extend(strings(target));
+        IptRule {
+            table: table.to_string(),
+            chain: "OUTPUT".to_string(),
+            spec,
+        }
+    };
+    let stub = STUB.to_string();
+    let to_stub = ["-j", "DNAT", "--to-destination", stub.as_str()];
+    let reset = ["-j", "REJECT", "--reject-with", "tcp-reset"];
+    let ipv4 = vec![
+        rule("nat", "udp", DNS_PORT, "127.0.0.0/8", &to_stub),
+        rule("nat", "tcp", DNS_PORT, "127.0.0.0/8", &to_stub),
+        rule("filter", "udp", DOT_PORT, "127.0.0.0/8", &["-j", "REJECT"]),
+        rule("filter", "tcp", DOT_PORT, "127.0.0.0/8", &reset),
+    ];
+    let ipv6 = vec![
+        rule("filter", "udp", DNS_PORT, "::1", &["-j", "REJECT"]),
+        rule("filter", "tcp", DNS_PORT, "::1", &reset),
+        rule("filter", "udp", DOT_PORT, "::1", &["-j", "REJECT"]),
+        rule("filter", "tcp", DOT_PORT, "::1", &reset),
+    ];
+    [ipv4, ipv6]
+}
+
 /// The legacy `Rule` entries of the configuration (iptables ignores chains).
 pub fn system_rules(cfg: &SystemConfig) -> (Vec<IptRule>, Vec<String>) {
     let (mut rules, mut errors) = (Vec::new(), Vec::new());
@@ -138,7 +173,7 @@ pub fn system_rule(r: &FwRule) -> Result<IptRule, String> {
 pub fn tagged_rules(table: &str, listing: &str, key: Option<&str>) -> Vec<Vec<String>> {
     let ours = |c: &str| match key {
         Some(k) => c == k,
-        None => c == INTERCEPTION_KEY || c == SYSTEM_KEY,
+        None => c == INTERCEPTION_KEY || c == SYSTEM_KEY || c == DNS_KEY,
     };
     listing
         .lines()
@@ -194,6 +229,8 @@ pub struct Ipt {
     dns_table: &'static str,
     /// System rules currently loaded.
     system: Option<Vec<IptRule>>,
+    /// The DNS.Redirect rules loaded, for systemd-resolved's uid.
+    redirect: Option<Option<u32>>,
 }
 
 impl Ipt {
@@ -210,6 +247,7 @@ impl Ipt {
             intercepting: false,
             dns_table: DNS_TABLE,
             system: None,
+            redirect: None,
         }
     }
 
@@ -240,8 +278,23 @@ impl Ipt {
         }
     }
 
-    pub fn apply(&mut self, cfg: &SystemConfig, intercept: bool) -> anyhow::Result<Vec<String>> {
+    pub fn apply(&mut self, cfg: &SystemConfig, intercept: bool, redirect: Option<u32>) -> anyhow::Result<Vec<String>> {
         let (rules, mut errors) = system_rules(cfg);
+        if self.redirect != Some(redirect) {
+            self.sweep(Some(DNS_KEY));
+            if let Some(uid) = redirect {
+                for (bin, family) in self.bins.iter().zip(dns_redirect_rules(uid)) {
+                    for r in &family {
+                        let args = r.args("-I");
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if let Err(e) = core::exec(bin, &args) {
+                            errors.push(format!("DNS.Redirect: {e}"));
+                        }
+                    }
+                }
+            }
+            self.redirect = Some(redirect);
+        }
         if self.system.as_ref() != Some(&rules) {
             self.sweep(Some(SYSTEM_KEY));
             // inserted in reverse order, so they end up on top in the configured order
@@ -277,9 +330,14 @@ impl Ipt {
     }
 
     /// Deletes and adds again every rule.
-    pub fn reload(&mut self, cfg: &SystemConfig, intercept: bool) -> anyhow::Result<Vec<String>> {
+    pub fn reload(
+        &mut self,
+        cfg: &SystemConfig,
+        intercept: bool,
+        redirect: Option<u32>,
+    ) -> anyhow::Result<Vec<String>> {
         self.clear();
-        self.apply(cfg, intercept)
+        self.apply(cfg, intercept, redirect)
     }
 
     /// Removes every rule we added, stale ones included.
@@ -287,6 +345,7 @@ impl Ipt {
         self.sweep(None);
         self.intercepting = false;
         self.system = None;
+        self.redirect = None;
     }
 
     pub fn interception_loaded(&self) -> bool {
@@ -322,6 +381,36 @@ mod tests {
             "-t mangle -A OUTPUT -m conntrack --ctstate NEW,RELATED -m comment --comment sentry-key-interception \
              -j NFQUEUE --queue-num 2"
         );
+    }
+
+    #[test]
+    fn dns_redirect() {
+        let [ipv4, ipv6] = dns_redirect_rules(977);
+        let all = |rules: &[IptRule]| rules.iter().map(|r| join(&r.args("-I"))).collect::<Vec<_>>();
+        let tail = "-m owner ! --uid-owner 977 -m comment --comment sentry-key-dns -j";
+        assert_eq!(
+            all(&ipv4),
+            [
+                format!("-t nat -I OUTPUT -p udp --dport 53 ! -d 127.0.0.0/8 {tail} DNAT --to-destination 127.0.0.53"),
+                format!("-t nat -I OUTPUT -p tcp --dport 53 ! -d 127.0.0.0/8 {tail} DNAT --to-destination 127.0.0.53"),
+                format!("-t filter -I OUTPUT -p udp --dport 853 ! -d 127.0.0.0/8 {tail} REJECT"),
+                format!(
+                    "-t filter -I OUTPUT -p tcp --dport 853 ! -d 127.0.0.0/8 {tail} REJECT --reject-with tcp-reset"
+                ),
+            ]
+        );
+        assert_eq!(
+            all(&ipv6),
+            [
+                format!("-t filter -I OUTPUT -p udp --dport 53 ! -d ::1 {tail} REJECT"),
+                format!("-t filter -I OUTPUT -p tcp --dport 53 ! -d ::1 {tail} REJECT --reject-with tcp-reset"),
+                format!("-t filter -I OUTPUT -p udp --dport 853 ! -d ::1 {tail} REJECT"),
+                format!("-t filter -I OUTPUT -p tcp --dport 853 ! -d ::1 {tail} REJECT --reject-with tcp-reset"),
+            ]
+        );
+        // removed with the others
+        let listing = format!("-A OUTPUT -p udp --dport 53 ! -d ::1 {tail} REJECT\n");
+        assert_eq!(tagged_rules("filter", &listing, None).len(), 1);
     }
 
     #[test]
