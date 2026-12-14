@@ -73,6 +73,12 @@ QQC2.ApplicationWindow {
     /// The protocol without its IP version ("UDP" for UDP6): the protocol
     /// condition matches it over IPv4 and IPv6.
     readonly property string protoFamily: /^[A-Z0-9]+$/.test(proto) ? proto.replace(/6$/, "") : ""
+    /// The protocols the protocol condition can match, without their IP
+    /// version ("tcp", "udp"...: the core's offered_protocols).
+    readonly property var protocolChoices: prompt && Array.isArray(prompt.protocols) && prompt.protocols.length > 0
+        ? prompt.protocols : ownProtocols()
+    /// Those checked, in that order.
+    property var protoSet: []
     readonly property string md5: conn.processChecksums ? (conn.processChecksums["process.hash.md5"] || "") : ""
     readonly property string node: prompt ? prompt.node || "" : ""
     /// Rules of the node expecting another checksum for this executable.
@@ -140,7 +146,11 @@ QQC2.ApplicationWindow {
     /// Neither the port nor such a range is typed: the rule will have the
     /// port alone.
     readonly property bool _portRangeInvalid: portField.text.trim() !== String(port) && _portRange === ""
-    readonly property bool _withProto: protoCheck.checked && protoFamily !== ""
+    readonly property bool _withProto: protoCheck.checked && protoSet.length > 0
+    /// The connection's protocol is not checked: the rule will not match
+    /// connections like this one.
+    readonly property bool _protoMissesOwn: _withProto && protoFamily !== ""
+        && protoSet.indexOf(protoFamily.toLowerCase()) < 0
     readonly property bool _withUid: uidCheck.checked && _target !== "user_id"
     readonly property bool _withSum: sumCheck.checked && md5 !== ""
     readonly property int extraConditions: (_withDstIp ? 1 : 0) + (_withPort ? 1 : 0) + (_withProto ? 1 : 0)
@@ -192,6 +202,8 @@ QQC2.ApplicationWindow {
         portCheck.checked = d.checkDstPort === true
         portField.text = String(port)
         protoCheck.checked = d.checkProtocol === true
+        const protocols = Array.isArray(d.protocols) ? protocolChoices.filter(p => d.protocols.indexOf(p) >= 0) : []
+        protoSet = protocols.length > 0 ? protocols : ownProtocols()
         uidCheck.checked = d.checkUid === true
         sumCheck.checked = d.checkSum === true
         remaining = p.timeout > 0 && !p.paused ? Math.max(0, p.remaining || 0) : 0
@@ -280,6 +292,7 @@ QQC2.ApplicationWindow {
                 ...networks, ...hostTargets, ...prefixes
             ],
             ipTargets: [...hostTargets, t("dst_ip", "to " + ip, "simple", "dest.ip", ip), ...prefixes, ...networks],
+            protocols: ["tcp", "udp", "udplite", "sctp", "icmp"],
             checksumMismatch: [{ name: pinned(md5).name, expected: oldMd5, rule: pinned(md5) }],
             defaults: {
                 id: 0,
@@ -290,6 +303,7 @@ QQC2.ApplicationWindow {
                 dstIpTarget: "simple_host",
                 checkDstPort: s.advancedDstPort === true,
                 checkProtocol: s.advancedProtocol === true,
+                protocols: ["tcp"],
                 checkUid: s.advancedUid === true,
                 checkSum: s.advancedChecksum === true
             }
@@ -314,6 +328,23 @@ QQC2.ApplicationWindow {
 
     /// "first-last" for a range holding the port and others ("19300 -
     /// 19305" too), "" otherwise.
+    /// The connection's protocol, as the only one checked.
+    function ownProtocols() {
+        return protoFamily !== "" ? [protoFamily.toLowerCase()] : []
+    }
+
+    /// The name shown for a protocol of `protocolChoices`.
+    function protocolLabel(p) {
+        return p === "udplite" ? "UDP-Lite" : p.toUpperCase()
+    }
+
+    /// Checks or unchecks protocol `p`; the condition is on while one is.
+    function toggleProtocol(p, on) {
+        protoSet = protocolChoices.filter(x => x === p ? on : protoSet.indexOf(x) >= 0)
+        protoCheck.checked = protoSet.length > 0
+        changed()
+    }
+
     function portRangeOf(text) {
         const m = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(text)
         if (!m) {
@@ -377,6 +408,7 @@ QQC2.ApplicationWindow {
             checkDstPort: _withPort,
             dstPortRange: _withPort ? _portRange : "",
             checkProtocol: _withProto,
+            protocols: _withProto ? protoSet : [],
             checkUid: _withUid,
             checkSum: _withSum
         }
@@ -501,8 +533,7 @@ QQC2.ApplicationWindow {
         if (a.checkDstIp && ipT) out.push(describe(ipT))
         if (a.checkDstPort) out.push(a.dstPortRange ? "dest.port in range " + a.dstPortRange : "dest.port is " + port)
         if (a.checkProtocol) {
-            const f = protoFamily.toLowerCase()
-            out.push("protocol matches ^(" + f + "|" + f + "6)$")
+            out.push("protocol matches ^(" + a.protocols.map(f => f + "|" + f + "6").join("|") + ")$")
         }
         if (a.checkUid) out.push("user.id is " + conn.userId)
         if (a.checkSum) out.push("process.hash.md5 is " + md5)
@@ -944,7 +975,7 @@ QQC2.ApplicationWindow {
                             // its own (the check boxes).
                             Kirigami.FormData.label: qsTr("Also match:")
                             Kirigami.FormData.buddyFor: dstIpRow.visible ? dstIpRow
-                                : portCheck.visible ? portCheck : protoCheck.visible ? protoCheck
+                                : portCheck.visible ? portCheck : protoRow.visible ? protoCheck
                                 : uidCheck.visible ? uidCheck : sumCheck
                             visible: advancedButton.checked
                             spacing: 0
@@ -1012,14 +1043,54 @@ QQC2.ApplicationWindow {
                                 wrapMode: Text.Wrap
                                 Layout.fillWidth: true
                             }
-                            QQC2.CheckBox {
-                                id: protoCheck
-                                visible: win.protoFamily !== ""
-                                text: qsTr("Protocol %1").arg(win.protoFamily)
-                                onToggled: win.changed()
-                                QQC2.ToolTip.visible: hovered
-                                QQC2.ToolTip.text: qsTr("%1 over IPv4 and IPv6").arg(win.protoFamily)
-                                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                            RowLayout {
+                                id: protoRow
+                                visible: win.protocolChoices.length > 0
+                                spacing: Kirigami.Units.largeSpacing
+                                Layout.fillWidth: true
+
+                                QQC2.CheckBox {
+                                    id: protoCheck
+                                    text: qsTr("Protocol")
+                                    Layout.alignment: Qt.AlignTop
+                                    onToggled: {
+                                        if (checked && win.protoSet.length === 0) {
+                                            win.protoSet = win.ownProtocols()
+                                        }
+                                        win.changed()
+                                    }
+                                    QQC2.ToolTip.visible: hovered
+                                    QQC2.ToolTip.text: qsTr("The protocols checked beside, over IPv4 and IPv6")
+                                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                                }
+                                // any protocol, this connection's checked first
+                                Flow {
+                                    spacing: Kirigami.Units.smallSpacing
+                                    Layout.fillWidth: true
+
+                                    Repeater {
+                                        model: win.protocolChoices
+
+                                        QQC2.CheckBox {
+                                            required property string modelData
+                                            text: win.protocolLabel(modelData)
+                                            checked: win.protoSet.indexOf(modelData) >= 0
+                                            Accessible.name: qsTr("Protocol %1").arg(text)
+                                            onToggled: {
+                                                win.toggleProtocol(modelData, checked)
+                                                // (toggling replaced the binding)
+                                                checked = Qt.binding(() => win.protoSet.indexOf(modelData) >= 0)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PlainLabel {
+                                visible: protoRow.visible && win._protoMissesOwn
+                                text: qsTr("%1 is not checked: the rule will not match connections like this one, which will be asked about again.").arg(win.protoFamily)
+                                color: Kirigami.Theme.neutralTextColor
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
                             }
                             QQC2.CheckBox {
                                 id: uidCheck

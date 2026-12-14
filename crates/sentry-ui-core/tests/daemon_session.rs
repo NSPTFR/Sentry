@@ -209,6 +209,21 @@ async fn full_daemon_session() {
     );
     assert_eq!(preview["rule"]["name"], "allow-always-list-usr-bin-wget-440-450");
     assert_eq!(prompt["ipTargets"][0]["key"], "simple_host");
+    // any protocol, not only the connection's (TCP)
+    assert_eq!(prompt["protocols"], json!(["tcp", "udp", "udplite", "sctp", "icmp"]));
+    assert_eq!(prompt["defaults"]["protocols"], json!(["tcp"]));
+    let preview = core
+        .call(
+            "prompt.preview",
+            json!({"id": id, "action": "allow", "duration": "always", "target": "process_path",
+                   "checkProtocol": true, "protocols": ["udp", "tcp"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        preview["summary"],
+        "allow always: protocol matches ^(tcp|tcp6|udp|udp6)$ AND process.path is /usr/bin/wget"
+    );
+    assert_eq!(preview["rule"]["name"], "allow-always-list-usr-bin-wget-tcp-udp");
     core.call("prompt.pause", json!({"id": id})).unwrap();
     assert_eq!(core.call("prompt.current", json!({})).unwrap()["paused"], true);
     core.call(
