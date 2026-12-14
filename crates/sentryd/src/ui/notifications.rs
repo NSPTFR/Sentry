@@ -62,6 +62,16 @@ fn gui_may_change(old: &Config, new: &Config, config_file: &str) -> Result<(), S
     }
 }
 
+/// A wrong systemd-resolved setting is refused before anything is applied
+/// or saved: otherwise only sentryd-dns.service would find it, later.
+fn resolved_settings(old: &Config, new: &Config) -> Result<(), String> {
+    let r = &new.dns.resolved;
+    if r.manage && *r != old.dns.resolved {
+        crate::dns::manage::drop_in(r)?;
+    }
+    Ok(())
+}
+
 fn log_file_for_gui(path: &str) -> bool {
     path.is_empty()
         || path == crate::log::STDOUT_FILE
@@ -258,7 +268,11 @@ impl Client {
                     Ok(c) => c,
                     Err(e) => return Some(e.to_string()),
                 };
-                if let Err(e) = gui_may_change(&self.config.read(), &cfg, &self.config_file) {
+                let checked = {
+                    let old = self.config.read();
+                    gui_may_change(&old, &cfg, &self.config_file).and_then(|()| resolved_settings(&old, &cfg))
+                };
+                if let Err(e) = checked {
                     crate::warning!("[notification] {}", e);
                     return Some(e);
                 }
@@ -401,5 +415,26 @@ mod tests {
             let e = change(&|c| c.server.log_file = refused.into()).unwrap_err();
             assert!(e.contains("/dev/stdout or a .log file of /var/log"), "{refused}: {e}");
         }
+    }
+
+    #[test]
+    fn wrong_resolved_settings_are_refused() {
+        let mut old = Config::default();
+        old.dns.resolved.domains = vec!["a b".into()];
+        let mut new = old.clone();
+        // kept as it is while not managed
+        new.dns.resolved.cache = "no".into();
+        assert!(resolved_settings(&old, &new).is_ok());
+        new.dns.resolved.manage = true;
+        let e = resolved_settings(&old, &new).unwrap_err();
+        assert!(e.starts_with("DNS.Resolved.Domains: "), "{e}");
+        new.dns.resolved.domains = vec!["lan".into()];
+        assert!(resolved_settings(&old, &new).is_ok());
+        // unchanged: left to the unit, which says it
+        old.dns.resolved = new.dns.resolved.clone();
+        old.dns.resolved.cache = "x".into();
+        new.dns.resolved.cache = "x".into();
+        new.log_utc = true;
+        assert!(resolved_settings(&old, &new).is_ok());
     }
 }

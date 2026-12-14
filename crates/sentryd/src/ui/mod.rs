@@ -531,6 +531,8 @@ impl Client {
             return None;
         } else if cfg.firewall == FIREWALL_NONE {
             "the firewall is off (Firewall: none)"
+        } else if cfg.dns.resolved.stub_off() {
+            "systemd-resolved's stub is off (DNS.Resolved.DNSStubListener: no)"
         } else {
             match crate::rule::operator::lookup_uid(crate::dns::redirect::RESOLVED_USER) {
                 Some(uid) => {
@@ -640,7 +642,9 @@ impl Client {
         }
 
         // DNS.Redirect: set before the firewall (re)starts, which applies it
-        let redirect = self.dns_redirect(&new, !reload || new.dns.redirect != old.dns.redirect);
+        let redirect_changed = !reload
+            || (new.dns.redirect, new.dns.resolved.stub_off()) != (old.dns.redirect, old.dns.resolved.stub_off());
+        let redirect = self.dns_redirect(&new, redirect_changed);
         crate::dns::redirect::set(redirect);
         if let Err(e) = firewall::set_dns_redirect(redirect) {
             crate::error!("[config] DNS.Redirect: {}", e);
