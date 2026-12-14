@@ -16,7 +16,7 @@
 //! comes first): it tells which ones will be, writes them in its log, and
 //! the events name the rule that let them through, or refused them.
 
-use crate::rule::operator::{Operator, OP_TRUE, SIMPLE};
+use crate::rule::builtin::rule as builtin;
 use crate::rule::{self, Rule};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -143,19 +143,6 @@ fn host_addresses() -> Vec<IpAddr> {
     // SAFETY: the list getifaddrs gave, freed once.
     unsafe { libc::freeifaddrs(first) };
     list
-}
-
-fn builtin(name: &str, description: &str, action: &str) -> Arc<Rule> {
-    Arc::new(Rule::create(
-        name,
-        description,
-        true,
-        false,
-        false,
-        action,
-        rule::ALWAYS,
-        Operator::new(SIMPLE, false, OP_TRUE, ""),
-    ))
 }
 
 /// What the events name a redirected query after: unless a rule denies it,

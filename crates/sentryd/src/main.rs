@@ -236,7 +236,8 @@ impl Daemon {
     }
 
     fn accept_or_deny(&self, pkt: &mut Packet, con: &mut Connection) -> Option<Arc<Rule>> {
-        let r = match self.rules.find_first_match(con) {
+        // (the user's rules first, then the daemon's own)
+        let r = match self.rules.find_first_match(con).or_else(|| rule::builtin::find(con)) {
             Some(r) => r,
             None => {
                 let asking = self.ui.connected().then(|| self.ui.try_start_asking()).flatten();

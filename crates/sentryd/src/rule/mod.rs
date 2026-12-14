@@ -1,6 +1,7 @@
 //! Firewall rules (port of `daemon/rule`).
 
 pub mod aliases;
+pub mod builtin;
 pub mod lists;
 pub mod loader;
 pub mod operator;
