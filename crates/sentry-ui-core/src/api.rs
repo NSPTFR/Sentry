@@ -1586,6 +1586,7 @@ impl Core {
                     "answer": ans,
                     "targets": rulebuilder::targets(&c),
                     "ipTargets": ip_targets,
+                    "protocols": rulebuilder::offered_protocols(&c),
                 }))
             }
             "users.name" => {

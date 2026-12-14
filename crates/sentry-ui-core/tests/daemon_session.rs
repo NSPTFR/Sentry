@@ -2783,6 +2783,36 @@ async fn rule_from_event_answer_matches_the_rule() {
         "allow always: dest.port is 4451 AND protocol matches ^(udp|udp6)$ AND process.path is /usr/lib/firefox/firefox"
     );
     assert_eq!(r["answer"]["checkProtocol"], true);
+    assert_eq!(r["answer"]["protocols"], json!(["udp"]));
+    assert_eq!(r["protocols"], json!(["tcp", "udp", "udplite", "sctp", "icmp"]));
+    // any protocols, several too, the event's or not
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": udp6, "action": "allow", "target": "process_path", "checkDstPort": true,
+                   "checkProtocol": true, "protocols": ["udp", "tcp"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        r["summary"],
+        "allow always: dest.port is 4451 AND protocol matches ^(tcp|tcp6|udp|udp6)$ AND process.path is /usr/lib/firefox/firefox"
+    );
+    assert_eq!(
+        r["rule"]["name"],
+        "allow-always-list-usr-lib-firefox-firefox-4451-tcp-udp"
+    );
+    assert_eq!(r["answer"]["protocols"], json!(["tcp", "udp"]));
+    let r = core
+        .call(
+            "rules.fromEvent",
+            json!({"event": udp6, "action": "allow", "target": "process_path",
+                   "checkProtocol": true, "protocols": ["sctp"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        r["summary"],
+        "allow always: protocol matches ^(sctp|sctp6)$ AND process.path is /usr/lib/firefox/firefox"
+    );
     // an event without a protocol: no condition
     let r = core
         .call(

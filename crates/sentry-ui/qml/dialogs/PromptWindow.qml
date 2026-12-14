@@ -333,11 +333,6 @@ QQC2.ApplicationWindow {
         return protoFamily !== "" ? [protoFamily.toLowerCase()] : []
     }
 
-    /// The name shown for a protocol of `protocolChoices`.
-    function protocolLabel(p) {
-        return p === "udplite" ? "UDP-Lite" : p.toUpperCase()
-    }
-
     /// Checks or unchecks protocol `p`; the condition is on while one is.
     function toggleProtocol(p, on) {
         protoSet = protocolChoices.filter(x => x === p ? on : protoSet.indexOf(x) >= 0)
@@ -1073,12 +1068,12 @@ QQC2.ApplicationWindow {
 
                                         QQC2.CheckBox {
                                             required property string modelData
-                                            text: win.protocolLabel(modelData)
+                                            text: Format.protocolName(modelData)
                                             checked: win.protoSet.indexOf(modelData) >= 0
                                             Accessible.name: qsTr("Protocol %1").arg(text)
                                             onToggled: {
                                                 win.toggleProtocol(modelData, checked)
-                                                // (toggling replaced the binding)
+                                                // (keeps following the choices)
                                                 checked = Qt.binding(() => win.protoSet.indexOf(modelData) >= 0)
                                             }
                                         }
