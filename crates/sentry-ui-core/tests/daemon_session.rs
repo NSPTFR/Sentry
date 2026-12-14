@@ -146,7 +146,7 @@ async fn full_daemon_session() {
         .ping(pb::PingRequest {
             id: 77,
             stats: Some(pb::Statistics {
-                daemon_version: "1.9.0".into(),
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
                 connections: 3,
                 events: vec![event("a.com", "allow"), event("b.com", "deny"), event("a.com", "allow")],
                 ..Default::default()
