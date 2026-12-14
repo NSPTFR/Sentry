@@ -16,6 +16,7 @@ sent to the GUI so you can decide what to do. The two talk over gRPC
 | Rules | All operator types (`simple`, `regexp`, `network`, `list`, `lists`, `range`) and all operands: `process.*`, `user.*` (a `user.name` is resolved as the system does, through NSS: users of LDAP, sssd or systemd-homed too), `dest.*`, `source.*`, `protocol`, `iface.*`, `process.env.*`, hashes, lists. Rule precedence, temporary rules (`5m`, `1h`, …), `once` (an answer to the GUI's question, for that connection only: a GUI's rule change to `once` is refused) / `until restart` / `always`, live reload of the rules directory, network aliases (`LAN`, `MULTICAST`). |
 | Blocklists | Domain (hosts format, `*.wildcard`, globs), regexp, IP, network and MD5 lists, reloaded when the files change. |
 | DNS | Learns from DNS answers (A/AAAA, through CNAME chains) which name each address was given for, to match connections by hostname. Only the system's resolvers are believed (the nameservers of `/etc/resolv.conf`, and when that is systemd-resolved's stub, `127.0.0.53` or `127.0.0.54`, the servers it forwards to, from `/run/systemd/resolve/resolv.conf`), answering this host's queries: the firewall queues only the replies of connections this host started, after its input filter chains, and the daemon asks conntrack which host really answered, whatever NAT did to the packet. Of an answer, only the addresses its question resolved to are kept, under the question's name. A DNS query is named after its question only when it goes to the system's resolver. systemd-resolved (252 or later) also tells the daemon what it resolves, on its monitor (`resolvectl monitor`'s): the names that programs get from it without a DNS packet, through nss-resolve (glibc's module on Arch and Fedora: varlink) or over DNS over TLS, are learned too. A connection to an address without a name waits at most 20 ms for what systemd-resolved has already sent to be read: it can answer a program before the daemon has read the monitor. |
+| DNS through systemd-resolved | `DNS.Redirect`: the firewall sends this host's DNS queries to another server to systemd-resolved's stub instead (IPv4, port 53), and refuses those it cannot send there (port 53 over IPv6, DNS over TLS or QUIC on port 853); systemd-resolved's own queries go their way. The daemon writes each one in its log, and the events name the rule that let it through (`dns-redirected-to-systemd-resolved`) or refused it (`dns-only-through-systemd-resolved`). `DNS.Resolved`: the daemon runs systemd-resolved as the system's resolver, with the servers, DNS over TLS and DNSSEC settings of its configuration (the GUI's Node Configuration), and puts back what it changed when told to stop. |
 | GUI protocol | Ping with statistics, AskRule, Subscribe, PostAlert (gzip) and the bidirectional Notifications stream: rule changes, config changes, interception on/off, firewall reload, tasks. Unix, abstract unix and TCP sockets, with optional TLS (`tls-simple`, `tls-mutual`). |
 | System firewall | nftables (applied atomically via `nft -f`) or iptables interception rules, plus the user chains and rules from `system-fw.json`: tcp/udp/sctp/dccp ports, ip/ip6 addresses, interfaces, meta, ct, icmp, log, limit, quota, counters, notrack, ether, and verdicts including NAT, redirect, tproxy, jump and queue. A `reject with tcp reset`, to which nft adds a match for TCP only, is followed by a plain `reject` of the rest of what the rule matches, and in inet, bridge and netdev tables a `reject with icmp` (IPv4 only) or `icmpv6` (IPv6 only) by the closest `icmpx` one, so the rule takes every packet it matches. What the daemon cannot translate as written is an error, not rewritten: an unknown chain hook or type, and a definition of the interception chains (`mangle_output`, `dns_input` of `inet sentry`) that would move them. Rules a tool flushes are re-applied by a periodic checker. Only the daemon's own table (`inet sentry`) is replaced as a whole; in any other table, the daemon adds and deletes only its own chains and rules, so what someone else put there stays. It never flushes the ruleset. |
 | Tasks | pid-monitor, sockets-monitor and node-monitor started from the GUI, plus the tasks file (`Tasks.ConfigPath`) with live reload. |
@@ -310,6 +311,9 @@ it, so `sentryd.service` limits what a flaw in it could do:
 
 So `Rules.Path`, `Server.LogFile` and the firewall configuration have to stay
 in `/etc/sentryd` or `/var/log`. Elsewhere, the daemon can't write them.
+What `DNS.Resolved` changes in `/etc` is done by `sentryd-dns.service`, a
+unit the daemon starts, which can write `/etc` but has no capabilities and
+no network.
 `/tmp` is the system's, for the GUI's default address
 (`unix:///tmp/sentry-ui.sock`).
 
@@ -380,6 +384,36 @@ Notable keys of `default-config.json`:
   the same priority, which of the two comes first is undefined.
 - `FwOptions`: `ConfigPath` (system-fw.json), `QueueNum`, `QueueBypass`,
   `MonitorInterval`.
+- `DNS.Redirect` (false by default): sends this host's DNS queries to
+  systemd-resolved. The firewall's rules come after the daemon's queue, in
+  its table (`dns_redirect`, a destination NAT of port 53 to 127.0.0.53 over
+  IPv4; `dns_refuse`, which rejects port 53 over IPv6 and port 853), or
+  with iptables in `nat` and `filter` OUTPUT. The queries of the
+  `systemd-resolve` user and those to this host (127.0.0.0/8, ::1) go their
+  way. A rule that denies a query still does; otherwise it is allowed,
+  without a question: it goes to systemd-resolved, whatever it was sent to.
+  It is named after what it asks, and the stub counts as the system's
+  resolver, whatever `/etc/resolv.conf` says. It needs the firewall
+  (`nftables` or `iptables`) and systemd-resolved. It replaces a
+  redirection of your own (see `Firewall` above), which you can then remove.
+- `DNS.Resolved`: with `Manage` (false by default), systemd-resolved is the
+  system's resolver: enabled and started, `/etc/resolv.conf` a link to its
+  stub (NetworkManager is reloaded, and then hands it the network's
+  settings), and `/etc/systemd/resolved.conf.d/50-sentry.conf` holding
+  `Servers` (`DNS=`, as `address[:port][%interface][#name]`, the name
+  checked in the certificate with DNS over TLS; with `Domains=~.`, so that
+  the network's servers are not asked instead), `DNSOverTLS` (`no`,
+  `opportunistic` or `yes`) and `DNSSEC` (`no`, `allow-downgrade` or
+  `yes`); empty, systemd-resolved's defaults. A change restarts it. What was
+  there before is kept in `/etc/sentryd/dns-state.json`: with `Manage` off
+  again, the drop-in goes, `/etc/resolv.conf` is put back (unless someone
+  changed it in between) and systemd-resolved disabled again if it was.
+  The daemon's sandbox keeps it from changing the system: it starts
+  `sentryd-dns.service`, which runs `sentryd --apply-dns` with the default
+  configuration file (with another one, or without that unit, the daemon
+  tries itself). Its output: `journalctl -u sentryd-dns`.
+  `sentryd --reset-dns` puts everything back (`scripts/install.sh uninstall`
+  and the Arch package do it).
 - `Rules.Path` (`/etc/sentryd/rules` if empty), `Rules.EnableChecksums`,
   `Stats`, `Server.Loggers`, `Internal.FlushConnsOnStart`,
   `Tasks.ConfigPath`.
@@ -448,7 +482,11 @@ gives then matches rules; an answer nobody asked for, one from another
 server and one the input firewall drops name nothing; a query is named after
 its question only toward the resolver; and a query redirected to the
 resolver after the daemon (DNAT) is judged on the address it was sent to,
-while its answer still names the address. In every mode, a datagram sent
+while its answer still names the address. With a `systemd-resolve` user,
+`DNS.Redirect` is then turned on: a query to another address reaches
+`dns_test.py` on 127.0.0.53 and its answer names the address, a rule that
+denies a query still does, a datagram to port 853 and a query over IPv6 are
+refused, and the daemon's log tells of both. In every mode, a datagram sent
 from a raw socket, which no process's socket sent, must get the default
 action and a warning in the daemon's log, one from port 53 that looks
 like a DNS answer must go through the rules, and (as real root) one sent from

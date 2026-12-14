@@ -32,6 +32,11 @@
 #    query is named after its question only toward the resolver; a query
 #    redirected to the resolver after the daemon (DNAT) is judged on the
 #    address it was sent to, and its answer still names the address;
+#  - (iptables, nftables, with a systemd-resolve user) with DNS.Redirect, a
+#    query to another server goes to systemd-resolved's stub (dns_test.py
+#    on 127.0.0.53), whose answer names the address, unless a rule denies
+#    it; DNS over TLS or QUIC (port 853), and a query over IPv6, are
+#    refused; the daemon writes both in its log;
 #  - (iptables, nftables) rejecting a connection leaves another one with the
 #    same ports alone;
 #  - (iptables, nftables) FwOptions.QueueNum changed while the daemon runs
@@ -146,7 +151,7 @@ elif [[ "$RESOLVER" != 127.* ]]; then
 fi
 # lo, with addresses names can resolve to (those of 127.0.0.0/8 are not
 # recorded by the daemon), and two that are redirected to the resolver
-python3 "$HERE/lo_up.py" "${LO_ADDRESSES[@]}" 10.99.0.{8..16} 10.99.0.20 10.99.0.21
+python3 "$HERE/lo_up.py" "${LO_ADDRESSES[@]}" 10.99.0.{8..18} 10.99.0.20 10.99.0.21
 case "$FW" in
     none) iptables -A OUTPUT -p udp --dport 9990:9999 -j NFQUEUE --queue-num 0 ;;
     iptables) iptables -A INPUT -p udp --dport 9996 -j DROP ;;
@@ -198,6 +203,34 @@ dns_checks() {
     expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
 }
 
+# DNS.Redirect: the queries go to systemd-resolved's stub, played by
+# dns_test.py (the daemon believes it while redirecting); those that cannot
+# go there are refused
+redirect_checks() {
+    python3 -I - "$WORK/config.json" <<'PY'
+import json, os, sys
+cfg = json.load(open(sys.argv[1]))
+cfg["DNS"] = {"Redirect": True}
+# (compact, as written above: a later check edits it with sed)
+json.dump(cfg, open(sys.argv[1] + ".new", "w"), separators=(",", ":"))
+os.replace(sys.argv[1] + ".new", sys.argv[1])
+PY
+    sleep 2
+    expect "$(learned blocked.test 10.99.0.17 --server 127.0.0.53 --ask 10.99.0.8)" \
+        "DELIVERED; then 10.99.0.17 port 9997: BLOCKED"
+    # rule 005 denies 10.99.0.21 port 53: still
+    expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.18 --server 127.0.0.53 --ask 10.99.0.21)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 853 10.99.0.8)" BLOCKED
+    expect "$(python3 "$HERE/udp_test.py" 9997 10.99.0.8)" DELIVERED
+    if ip -6 addr add fd99::8/128 dev lo nodad 2> /dev/null; then
+        expect "$(python3 "$HERE/udp_test.py" 53 fd99::8)" BLOCKED
+    fi
+    grep -q 'blocked.test (10.99.0.8):53: DNS query redirected to systemd-resolved' "$WORK/daemon.log" ||
+        FAILED+=("the redirected query is not in the daemon's log")
+    grep -q '10.99.0.8:853: DNS query refused' "$WORK/daemon.log" ||
+        FAILED+=("the refused query is not in the daemon's log")
+}
+
 DAEMON_ARGS=("$BIN" --config-file "$WORK/config.json" --aliases-file "$WORK/aliases.json" --log-file "$WORK/daemon.log" --debug)
 start_daemon "${DAEMON_ARGS[@]}"
 sleep 1.5
@@ -232,6 +265,11 @@ if [[ "$FW" != none ]]; then
     expect "$(python3 "$HERE/udp_test.py" 9997 10.99.0.8)" DELIVERED
     if [[ -n "$RESOLVER" ]]; then
         dns_checks
+    fi
+    if getent passwd systemd-resolve > /dev/null; then
+        redirect_checks
+    else
+        echo "no systemd-resolve user: the DNS.Redirect checks are skipped"
     fi
     expect "$(python3 "$HERE/tcp_reject_test.py")" "reject: OK"
     # nobody reads queue 1: with QueueBypass, all would pass

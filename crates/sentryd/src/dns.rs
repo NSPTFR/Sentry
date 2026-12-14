@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub mod manage;
+pub mod redirect;
 pub mod resolved;
 
 /// Addresses remembered at most; then the least recently used quarter goes.
@@ -123,8 +125,12 @@ struct Resolvers {
 
 static RESOLVERS: LazyLock<Mutex<Resolvers>> = LazyLock::new(Mutex::default);
 
-/// Whether `ip` is one of the system's resolvers.
+/// Whether `ip` is one of the system's resolvers (systemd-resolved's stub
+/// is, while the queries are redirected to it).
 pub fn is_resolver(ip: &IpAddr) -> bool {
+    if redirect::redirecting() && ip.to_canonical() == IpAddr::V4(redirect::STUB) {
+        return true;
+    }
     let mut r = RESOLVERS.lock();
     if r.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
         r.checked = Some(Instant::now());

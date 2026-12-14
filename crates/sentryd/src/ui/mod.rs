@@ -500,6 +500,56 @@ impl Client {
         }
     }
 
+    /// Brings systemd-resolved in line with `o` (`dns::manage`), from a
+    /// thread: one change at a time, in order.
+    fn sync_resolved(&self, o: crate::config::ResolvedOptions) {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let (me, config_file) = (self.arc(), self.config_file.clone());
+        let spawned = std::thread::Builder::new().name("dns-resolved".into()).spawn(move || {
+            let _one = ONE_AT_A_TIME.lock();
+            match crate::dns::manage::sync(&config_file, &o) {
+                Ok(done) => crate::important!("DNS.Resolved: {}", done),
+                Err(e) => {
+                    let msg = format!("DNS.Resolved: {e}");
+                    crate::warning!("{}", msg);
+                    me.send_warning_alert(&msg);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            crate::error!("DNS.Resolved: unable to start a thread: {}", e);
+        }
+    }
+
+    /// systemd-resolved's uid if `cfg` redirects the DNS queries to it and
+    /// can. Says it, or why not, if `changed`.
+    fn dns_redirect(&self, cfg: &Config, changed: bool) -> Option<u32> {
+        let why_not = if !cfg.dns.redirect {
+            if changed {
+                crate::important!("DNS queries are not redirected to systemd-resolved");
+            }
+            return None;
+        } else if cfg.firewall == FIREWALL_NONE {
+            "the firewall is off (Firewall: none)"
+        } else {
+            match crate::rule::operator::lookup_uid(crate::dns::redirect::RESOLVED_USER) {
+                Some(uid) => {
+                    if changed {
+                        crate::important!("DNS queries are redirected to systemd-resolved (DNS.Redirect)");
+                    }
+                    return Some(uid);
+                }
+                None => "no systemd-resolve user (is systemd-resolved installed?)",
+            }
+        };
+        if changed {
+            let msg = format!("DNS.Redirect: {why_not}; the DNS queries are not redirected");
+            crate::warning!("{}", msg);
+            self.send_warning_alert(&msg);
+        }
+        None
+    }
+
     /// Applies a new configuration, reloading only what changed.
     pub fn apply_configuration(&self, reload: bool, new: Config) -> Result<(), String> {
         // May run on watcher threads: tasks need the runtime in scope.
@@ -581,6 +631,20 @@ impl Client {
                 crate::warning!("{}", e);
                 self.send_warning_alert(&e);
             }
+        }
+
+        // DNS.Resolved: changed by a unit outside the sandbox, which takes
+        // its time
+        if (!reload || new.dns.resolved != old.dns.resolved) && crate::dns::manage::needed(&new.dns.resolved) {
+            self.sync_resolved(new.dns.resolved.clone());
+        }
+
+        // DNS.Redirect: set before the firewall (re)starts, which applies it
+        let redirect = self.dns_redirect(&new, !reload || new.dns.redirect != old.dns.redirect);
+        crate::dns::redirect::set(redirect);
+        if let Err(e) = firewall::set_dns_redirect(redirect) {
+            crate::error!("[config] DNS.Redirect: {}", e);
+            err = Some(format!("firewall error: {e}"));
         }
 
         let old_fw = if old.firewall.is_empty() {

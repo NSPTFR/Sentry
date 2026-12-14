@@ -16,7 +16,7 @@
 //! have.
 
 use super::config::{FwChain, SystemConfig};
-use super::{exprs, INTERCEPTION_KEY, SYSTEM_KEY};
+use super::{exprs, DNS_KEY, INTERCEPTION_KEY, SYSTEM_KEY};
 use crate::core;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -28,6 +28,9 @@ pub const NAME: &str = "nftables";
 pub const TABLE: &str = "sentry";
 pub const CHAIN_DNS_INPUT: &str = "dns_input";
 pub const CHAIN_MANGLE_OUTPUT: &str = "mangle_output";
+/// DNS.Redirect: the queries to send to systemd-resolved, and those to refuse.
+pub const CHAIN_DNS_REDIRECT: &str = "dns_redirect";
+pub const CHAIN_DNS_REFUSE: &str = "dns_refuse";
 /// After the chains of priority `filter` (0), firewalld's (`filter + 10`)
 /// and `security` (50), before those of source NAT (100), so that the order
 /// with them is known.
@@ -287,6 +290,48 @@ impl Plan {
             .push(rule(syn, format!("tcp flags & (fin|syn|rst|ack) == syn {queue}")));
     }
 
+    /// DNS.Redirect: the queries of all but systemd-resolved (`resolved_uid`)
+    /// to port 53 of another host go to its stub, over IPv4 (destination
+    /// NAT); over IPv6, and to port 853 (DNS over TLS or QUIC), they are
+    /// refused, after the filter rules. Both come after the queue of
+    /// mangle_output (-150): the daemon sees where a query was sent.
+    pub fn add_dns_redirect(&mut self, resolved_uid: u32) {
+        use crate::dns::redirect::{DNS_PORT as DNS, DOT_PORT as DOT, STUB};
+        let table = TableId::sentry();
+        let own = format!("meta skuid {resolved_uid} return");
+        let nat = [
+            own.clone(),
+            "ip daddr 127.0.0.0/8 return".to_string(),
+            format!("meta nfproto ipv4 udp dport {DNS} dnat ip to {STUB}"),
+            format!("meta nfproto ipv4 tcp dport {DNS} dnat ip to {STUB}"),
+        ];
+        let refuse = [
+            own,
+            "ip daddr 127.0.0.0/8 return".to_string(),
+            "ip6 daddr ::1 return".to_string(),
+            format!("meta nfproto ipv6 udp dport {DNS} reject"),
+            format!("meta nfproto ipv6 tcp dport {DNS} reject with tcp reset"),
+            format!("udp dport {DOT} reject"),
+            format!("tcp dport {DOT} reject with tcp reset"),
+        ];
+        for (name, base, rules) in [
+            (CHAIN_DNS_REDIRECT, BaseChain::new("nat", "output", -100), &nat[..]),
+            (CHAIN_DNS_REFUSE, BaseChain::new("filter", "output", 0), &refuse[..]),
+        ] {
+            let rules: Vec<RulePlan> = rules
+                .iter()
+                .map(|text| RulePlan {
+                    n: self.next(),
+                    text: text.clone(),
+                    key: DNS_KEY,
+                    id: "DNS.Redirect".to_string(),
+                    counters: Vec::new(),
+                })
+                .collect();
+            self.chain(&table, name, Some(base)).rules.extend(rules);
+        }
+    }
+
     /// Some kernels (4.x) refuse `type route` chains; use `type filter` instead.
     fn downgrade_route(&mut self) -> bool {
         let mut changed = false;
@@ -424,7 +469,7 @@ pub struct LRule {
 
 impl LRule {
     fn ours(&self) -> bool {
-        matches!(self.comment.as_deref(), Some(INTERCEPTION_KEY | SYSTEM_KEY))
+        matches!(self.comment.as_deref(), Some(INTERCEPTION_KEY | SYSTEM_KEY | DNS_KEY))
     }
 }
 
@@ -1003,7 +1048,7 @@ impl Nft {
             .chains()
             .filter(|c| keep_chain(c))
             .flat_map(|c| &c.rules)
-            .filter(|r| r.key == SYSTEM_KEY)
+            .filter(|r| r.key == SYSTEM_KEY || r.key == DNS_KEY)
         {
             if let Err(e) = self.run(&self.script(&plan, &cur, &keep_chain, &|x| x.n == r.n).text, true) {
                 errors.push(format!("{} ({})", e, r.id));
@@ -1044,7 +1089,7 @@ impl Nft {
         }
         let keep_chain = |c: &ChainPlan| chains.contains(&c.n);
         let candidates = plan.chains().filter(|c| keep_chain(c)).flat_map(|c| &c.rules);
-        for r in candidates.filter(|r| r.key == SYSTEM_KEY && !bad_rules.contains(&r.n)) {
+        for r in candidates.filter(|r| (r.key == SYSTEM_KEY || r.key == DNS_KEY) && !bad_rules.contains(&r.n)) {
             cur = self.list()?;
             let s = self.script(&plan, &cur, &keep_chain, &|x| x.n == r.n || rules.contains(&x.n));
             match self.run(&s.text, false) {
@@ -1137,6 +1182,40 @@ mod tests {
             version: 1,
             system_rules: vec![FwChains { rule: None, chains }],
         }
+    }
+
+    /// DNS.Redirect: in the daemon's table, after its queue.
+    #[test]
+    fn dns_redirect_script() {
+        let mut plan = Plan::new(None, Some((0, true)));
+        plan.add_dns_redirect(977);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        let expected = "\tchain dns_redirect {
+\t\ttype nat hook output priority -100; policy accept;
+\t\tmeta skuid 977 return comment \"sentry-key-dns\"
+\t\tip daddr 127.0.0.0/8 return comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv4 udp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv4 tcp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t}
+\tchain dns_refuse {
+\t\ttype filter hook output priority 0; policy accept;
+\t\tmeta skuid 977 return comment \"sentry-key-dns\"
+\t\tip daddr 127.0.0.0/8 return comment \"sentry-key-dns\"
+\t\tip6 daddr ::1 return comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv6 udp dport 53 reject comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv6 tcp dport 53 reject with tcp reset comment \"sentry-key-dns\"
+\t\tudp dport 853 reject comment \"sentry-key-dns\"
+\t\ttcp dport 853 reject with tcp reset comment \"sentry-key-dns\"
+\t}
+}
+";
+        assert!(s.text.ends_with(expected), "{}", s.text);
+        assert!(s.text.contains("\tchain mangle_output {"));
+        // without interception too
+        let mut plan = Plan::new(None, None);
+        plan.add_dns_redirect(977);
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        assert!(s.text.ends_with(expected) && !s.text.contains("queue"), "{}", s.text);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use clap::Parser;
 use sentryd::config::{self, Config};
 use sentryd::conman::{self, Connection, Unmatched};
+use sentryd::dns::redirect::Fate;
 use sentryd::loggers::LoggerManager;
 use sentryd::netfilter::{self, Packet, Verdict};
 use sentryd::rule::{self, Loader, Rule};
@@ -38,6 +39,13 @@ struct Args {
     /// Path to the daemon configuration file.
     #[arg(long, default_value = config::DEFAULT_CONFIG_FILE)]
     config_file: String,
+    /// Bring systemd-resolved in line with DNS.Resolved of the configuration
+    /// file, and exit (as sentryd-dns.service does for the daemon).
+    #[arg(long)]
+    apply_dns: bool,
+    /// Put back what DNS.Resolved changed, and exit (before uninstalling).
+    #[arg(long)]
+    reset_dns: bool,
     /// Path to the network aliases file.
     #[arg(long, default_value = config::DEFAULT_ALIASES_FILE)]
     aliases_file: String,
@@ -171,7 +179,27 @@ impl Daemon {
             pkt.set_verdict(Verdict::Accept);
             return;
         }
-        let matched = self.accept_or_deny(&mut pkt, &mut con);
+        let matched = match dns::redirect::fate(&con.protocol, &con.dst_ip, con.dst_port, con.user_id) {
+            None => self.accept_or_deny(&mut pkt, &mut con),
+            Some(Fate::Redirected) => {
+                // it goes to the system's resolver: named after what it asks
+                if let Some(q) = dns::query_name(&pkt.data, &parsed) {
+                    con.dst_host = q;
+                }
+                self.redirect_dns(&mut pkt, &con)
+            }
+            Some(Fate::Refused) => {
+                let r = dns::redirect::REFUSED.clone();
+                important!(
+                    "{} {} -> {}:{}: DNS query refused, it can only go through systemd-resolved",
+                    log::bold(&log::red("✘")),
+                    log::bold(&con.process.path),
+                    con.to(),
+                    con.dst_port
+                );
+                self.enforce(&mut pkt, &con, r)
+            }
+        };
         if matched.as_ref().is_some_and(|r| r.nolog) {
             return;
         }
@@ -234,6 +262,31 @@ impl Daemon {
             }
         };
 
+        self.enforce(pkt, con, r)
+    }
+
+    /// A DNS query the firewall sends to systemd-resolved: a rule may deny
+    /// it; otherwise it goes there, whatever it was sent to.
+    fn redirect_dns(&self, pkt: &mut Packet, con: &Connection) -> Option<Arc<Rule>> {
+        let denied = self
+            .rules
+            .find_first_match(con)
+            .filter(|r| r.enabled && r.action != rule::ALLOW);
+        if let Some(r) = denied {
+            return self.enforce(pkt, con, r);
+        }
+        important!(
+            "{} {} -> {}:{}: DNS query redirected to systemd-resolved",
+            log::bold(&log::green("↪")),
+            log::bold(&con.process.path),
+            con.to(),
+            con.dst_port
+        );
+        self.enforce(pkt, con, dns::redirect::REDIRECTED.clone())
+    }
+
+    /// Gives the packet the verdict of `r`.
+    fn enforce(&self, pkt: &mut Packet, con: &Connection, r: Arc<Rule>) -> Option<Arc<Rule>> {
         let dst = format!("{}:{}", con.to(), con.dst_port);
         if !r.enabled {
             self.apply_default_action(pkt, Some(con));
@@ -274,6 +327,35 @@ impl Daemon {
     }
 }
 
+/// `--apply-dns`, `--reset-dns`: the exit status.
+fn apply_dns(config_file: &str, reset: bool) -> i32 {
+    let options = if reset {
+        Default::default()
+    } else {
+        match Config::load(config_file) {
+            Ok((c, _)) => c.dns.resolved,
+            Err(e) => {
+                eprintln!("{config_file}: {e}");
+                return 1;
+            }
+        }
+    };
+    match dns::manage::apply(&options, std::path::Path::new("/"), &mut dns::manage::SystemSystemctl) {
+        Ok(done) if done.is_empty() => {
+            println!("DNS: nothing to change");
+            0
+        }
+        Ok(done) => {
+            done.iter().for_each(|d| println!("DNS: {d}"));
+            0
+        }
+        Err(e) => {
+            eprintln!("DNS: {e}");
+            1
+        }
+    }
+}
+
 /// A worker: gives a verdict to the packets of the queue until it closes.
 /// A panic while handling one must not end the worker (once the last one is
 /// gone, the packets wait in the kernel for nobody); the packet at hand is
@@ -302,6 +384,9 @@ fn main() {
     if args.check_requirements {
         core::check_sys_requirements();
         return;
+    }
+    if args.apply_dns || args.reset_dns {
+        std::process::exit(apply_dns(&args.config_file, args.reset_dns));
     }
 
     setup_logging(&args);

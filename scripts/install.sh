@@ -71,6 +71,7 @@ BIN=$DESTDIR/usr/local/bin
 SHARE=$DESTDIR/usr/local/share
 ETC=$DESTDIR/etc/sentryd
 UNIT=$DESTDIR/etc/systemd/system/sentryd.service
+DNS_UNIT=$DESTDIR/etc/systemd/system/sentryd-dns.service
 cd "$ROOT"
 
 # ---- build (as the user) ---------------------------------------------------
@@ -208,6 +209,7 @@ install_daemon() {
     fi
 
     put 644 data/init/sentryd.service "$UNIT"
+    put 644 data/init/sentryd-dns.service "$DNS_UNIT"
     relabel
     if [[ -n $DESTDIR ]]; then
         return
@@ -274,7 +276,11 @@ uninstall_daemon() {
             STATUS=1
         fi
     fi
-    drop "$UNIT" "$BIN/sentryd"
+    # what DNS.Resolved changed (systemd-resolved, /etc/resolv.conf) is put back
+    if [[ -e $ETC/dns-state.json && -x $BIN/sentryd ]]; then
+        "$BIN/sentryd" --reset-dns || { warn "the DNS settings could not be put back"; STATUS=1; }
+    fi
+    drop "$UNIT" "$DNS_UNIT" "$BIN/sentryd"
     if systemd; then systemctl daemon-reload; fi
     ((DROPPED)) || echo "    nothing to remove"
     if [[ -d $ETC ]]; then

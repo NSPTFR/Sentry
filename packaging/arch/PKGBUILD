@@ -79,6 +79,10 @@ package_sentryd() {
         data/init/sentryd.service > "$srcdir/sentryd.service"
     grep -q '^ExecStart=/usr/bin/sentryd ' "$srcdir/sentryd.service"
     install -Dm644 "$srcdir/sentryd.service" -t "$pkgdir/usr/lib/systemd/system"
+    sed 's|^ExecStart=/usr/local/bin/sentryd |ExecStart=/usr/bin/sentryd |' \
+        data/init/sentryd-dns.service > "$srcdir/sentryd-dns.service"
+    grep -q '^ExecStart=/usr/bin/sentryd ' "$srcdir/sentryd-dns.service"
+    install -Dm644 "$srcdir/sentryd-dns.service" -t "$pkgdir/usr/lib/systemd/system"
     install -Dm644 README.md -t "$pkgdir/usr/share/doc/sentryd"
 }
 

@@ -22,3 +22,10 @@ post_upgrade() {
         echo "==> sentryd runs the new version once restarted: systemctl restart sentryd"
     fi
 }
+
+pre_remove() {
+    # what DNS.Resolved changed (systemd-resolved, /etc/resolv.conf) is put back
+    if [ -e /etc/sentryd/dns-state.json ]; then
+        /usr/bin/sentryd --reset-dns || echo "==> The DNS settings could not be put back"
+    fi
+}
