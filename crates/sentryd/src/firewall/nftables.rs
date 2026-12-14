@@ -18,6 +18,7 @@
 use super::config::{FwChain, SystemConfig};
 use super::{exprs, DNS_KEY, INTERCEPTION_KEY, SYSTEM_KEY};
 use crate::core;
+use crate::dns::redirect::Redirect;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Write};
@@ -28,8 +29,10 @@ pub const NAME: &str = "nftables";
 pub const TABLE: &str = "sentry";
 pub const CHAIN_DNS_INPUT: &str = "dns_input";
 pub const CHAIN_MANGLE_OUTPUT: &str = "mangle_output";
-/// DNS.Redirect: the queries to send to systemd-resolved, and those to refuse.
+/// DNS.Redirect: the queries to send to systemd-resolved, the source they
+/// are given there, and those to refuse.
 pub const CHAIN_DNS_REDIRECT: &str = "dns_redirect";
+pub const CHAIN_DNS_REDIRECT_SOURCE: &str = "dns_redirect_source";
 pub const CHAIN_DNS_REFUSE: &str = "dns_refuse";
 /// After the chains of priority `filter` (0), firewalld's (`filter + 10`)
 /// and `security` (50), before those of source NAT (100), so that the order
@@ -290,32 +293,51 @@ impl Plan {
             .push(rule(syn, format!("tcp flags & (fin|syn|rst|ack) == syn {queue}")));
     }
 
-    /// DNS.Redirect: the queries of all but systemd-resolved (`resolved_uid`)
-    /// to port 53 of another host go to its stub, over IPv4 (destination
-    /// NAT); over IPv6, and to port 853 (DNS over TLS or QUIC), they are
-    /// refused, after the filter rules. Both come after the queue of
-    /// mangle_output (-150): the daemon sees where a query was sent.
-    pub fn add_dns_redirect(&mut self, resolved_uid: u32) {
-        use crate::dns::redirect::{DNS_PORT as DNS, DOT_PORT as DOT, STUB};
+    /// DNS.Redirect: the queries of all but systemd-resolved to port 53 of
+    /// another host go to its stub (destination NAT): over IPv4, and over
+    /// IPv6 if `r.ipv6`; else, and to port 853 (DNS over TLS or QUIC), they
+    /// are refused, after the filter rules. Both come after the queue of
+    /// mangle_output (-150): the daemon sees where a query was sent. Those
+    /// to this host go their way: the loopback addresses (also when `fib`
+    /// is missing), and the others (`fib daddr type local`). A query sent
+    /// to the stub gets 127.0.0.1 as its source, which it answers
+    /// (`dns::redirect::STUB_SOURCE`).
+    pub fn add_dns_redirect(&mut self, r: Redirect) {
+        use crate::dns::redirect::{DNS_PORT as DNS, DOT_PORT as DOT, STUB, STUB6, STUB_SOURCE};
         let table = TableId::sentry();
-        let own = format!("meta skuid {resolved_uid} return");
-        let nat = [
-            own.clone(),
-            "ip daddr 127.0.0.0/8 return".to_string(),
-            format!("meta nfproto ipv4 udp dport {DNS} dnat ip to {STUB}"),
-            format!("meta nfproto ipv4 tcp dport {DNS} dnat ip to {STUB}"),
-        ];
-        let refuse = [
-            own,
+        let mut nat = vec![
+            format!("meta skuid {} return", r.resolved_uid),
             "ip daddr 127.0.0.0/8 return".to_string(),
             "ip6 daddr ::1 return".to_string(),
-            format!("meta nfproto ipv6 udp dport {DNS} reject"),
-            format!("meta nfproto ipv6 tcp dport {DNS} reject with tcp reset"),
-            format!("udp dport {DOT} reject"),
-            format!("tcp dport {DOT} reject with tcp reset"),
+            "fib daddr type local return".to_string(),
         ];
+        let mut refuse = nat.clone();
+        for proto in ["udp", "tcp"] {
+            nat.push(format!("meta nfproto ipv4 {proto} dport {DNS} dnat ip to {STUB}"));
+        }
+        if r.ipv6 {
+            for proto in ["udp", "tcp"] {
+                nat.push(format!("meta nfproto ipv6 {proto} dport {DNS} dnat ip6 to {STUB6}"));
+            }
+        } else {
+            refuse.push(format!("meta nfproto ipv6 udp dport {DNS} reject"));
+            refuse.push(format!("meta nfproto ipv6 tcp dport {DNS} reject with tcp reset"));
+        }
+        refuse.push(format!("udp dport {DOT} reject"));
+        refuse.push(format!("tcp dport {DOT} reject with tcp reset"));
+        let source: Vec<String> = ["udp", "tcp"]
+            .iter()
+            .map(|proto| {
+                format!("ip daddr {STUB} ip saddr != 127.0.0.0/8 {proto} dport {DNS} ct status dnat snat ip to {STUB_SOURCE}")
+            })
+            .collect();
         for (name, base, rules) in [
             (CHAIN_DNS_REDIRECT, BaseChain::new("nat", "output", -100), &nat[..]),
+            (
+                CHAIN_DNS_REDIRECT_SOURCE,
+                BaseChain::new("nat", "postrouting", 100),
+                &source[..],
+            ),
             (CHAIN_DNS_REFUSE, BaseChain::new("filter", "output", 0), &refuse[..]),
         ] {
             let rules: Vec<RulePlan> = rules
@@ -1187,35 +1209,69 @@ mod tests {
     /// DNS.Redirect: in the daemon's table, after its queue.
     #[test]
     fn dns_redirect_script() {
+        let v4 = Redirect {
+            resolved_uid: 977,
+            ipv6: false,
+        };
         let mut plan = Plan::new(None, Some((0, true)));
-        plan.add_dns_redirect(977);
+        plan.add_dns_redirect(v4);
         let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
-        let expected = "\tchain dns_redirect {
-\t\ttype nat hook output priority -100; policy accept;
-\t\tmeta skuid 977 return comment \"sentry-key-dns\"
-\t\tip daddr 127.0.0.0/8 return comment \"sentry-key-dns\"
-\t\tmeta nfproto ipv4 udp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
-\t\tmeta nfproto ipv4 tcp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
-\t}
-\tchain dns_refuse {
-\t\ttype filter hook output priority 0; policy accept;
-\t\tmeta skuid 977 return comment \"sentry-key-dns\"
+        let ours = "\t\tmeta skuid 977 return comment \"sentry-key-dns\"
 \t\tip daddr 127.0.0.0/8 return comment \"sentry-key-dns\"
 \t\tip6 daddr ::1 return comment \"sentry-key-dns\"
-\t\tmeta nfproto ipv6 udp dport 53 reject comment \"sentry-key-dns\"
+\t\tfib daddr type local return comment \"sentry-key-dns\"
+";
+        let source = "\tchain dns_redirect_source {
+\t\ttype nat hook postrouting priority 100; policy accept;
+\t\tip daddr 127.0.0.53 ip saddr != 127.0.0.0/8 udp dport 53 ct status dnat snat ip to 127.0.0.1 comment \"sentry-key-dns\"
+\t\tip daddr 127.0.0.53 ip saddr != 127.0.0.0/8 tcp dport 53 ct status dnat snat ip to 127.0.0.1 comment \"sentry-key-dns\"
+\t}
+";
+        let expected = format!(
+            "\tchain dns_redirect {{
+\t\ttype nat hook output priority -100; policy accept;
+{ours}\t\tmeta nfproto ipv4 udp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv4 tcp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t}}
+{source}\tchain dns_refuse {{
+\t\ttype filter hook output priority 0; policy accept;
+{ours}\t\tmeta nfproto ipv6 udp dport 53 reject comment \"sentry-key-dns\"
 \t\tmeta nfproto ipv6 tcp dport 53 reject with tcp reset comment \"sentry-key-dns\"
 \t\tudp dport 853 reject comment \"sentry-key-dns\"
 \t\ttcp dport 853 reject with tcp reset comment \"sentry-key-dns\"
-\t}
-}
-";
-        assert!(s.text.ends_with(expected), "{}", s.text);
+\t}}
+}}
+"
+        );
+        assert!(s.text.ends_with(&expected), "{}", s.text);
         assert!(s.text.contains("\tchain mangle_output {"));
         // without interception too
         let mut plan = Plan::new(None, None);
-        plan.add_dns_redirect(977);
+        plan.add_dns_redirect(v4);
         let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
-        assert!(s.text.ends_with(expected) && !s.text.contains("queue"), "{}", s.text);
+        assert!(s.text.ends_with(&expected) && !s.text.contains("queue"), "{}", s.text);
+
+        // over IPv6 too, to [::1]:53
+        let mut plan = Plan::new(None, None);
+        plan.add_dns_redirect(Redirect { ipv6: true, ..v4 });
+        let s = Nft::default().script(&plan, &Ruleset::default(), &|_| true, &|_| true);
+        let expected = format!(
+            "\tchain dns_redirect {{
+\t\ttype nat hook output priority -100; policy accept;
+{ours}\t\tmeta nfproto ipv4 udp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv4 tcp dport 53 dnat ip to 127.0.0.53 comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv6 udp dport 53 dnat ip6 to ::1 comment \"sentry-key-dns\"
+\t\tmeta nfproto ipv6 tcp dport 53 dnat ip6 to ::1 comment \"sentry-key-dns\"
+\t}}
+{source}\tchain dns_refuse {{
+\t\ttype filter hook output priority 0; policy accept;
+{ours}\t\tudp dport 853 reject comment \"sentry-key-dns\"
+\t\ttcp dport 853 reject with tcp reset comment \"sentry-key-dns\"
+\t}}
+}}
+"
+        );
+        assert!(s.text.ends_with(&expected), "{}", s.text);
     }
 
     #[test]

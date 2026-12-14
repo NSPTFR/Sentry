@@ -370,9 +370,11 @@ Kirigami.ScrollablePage {
             }
             Value {
                 Kirigami.FormData.label: qsTr("DNS queries:")
-                text: page.status && page.status.Redirecting === true
+                text: !(page.status && page.status.Redirecting === true)
+                    ? qsTr("Sent where the programs send them")
+                    : page.status.RedirectingIPv6 === true
                     ? qsTr("All sent to it by the firewall")
-                    : qsTr("Sent where the programs send them")
+                    : qsTr("Sent to it by the firewall; those to IPv6 servers are refused (it listens on [::1]:53 for them only when Sentry manages it)")
             }
             Value {
                 Kirigami.FormData.label: qsTr("Names of connections:")

@@ -155,7 +155,7 @@ fn task_reply(name: &str, tick: u64) -> String {
                             {"Name": "42", "SymLink": "socket:[123456]", "Size": 0, "ModTime": "2026-10-11T09:00:00Z"}],
             "Starttime": 1, "Root": "/", "RealPath": "/usr/lib/firefox/firefox"})
         .to_string(),
-        "resolved-monitor" => json!({"Running": true, "Redirecting": true, "Following": true, "Errors": {},
+        "resolved-monitor" => json!({"Running": true, "Redirecting": true, "RedirectingIPv6": true, "Following": true, "Errors": {},
             "Configuration": [
                 {"resolvConfMode": "stub", "dnssec": "allow-downgrade", "dnsOverTLS": "yes", "llmnr": "resolve", "mDNS": "no",
                  "currentServer": {"addressString": "9.9.9.9", "address": [9, 9, 9, 9], "family": 2, "port": 53, "name": "dns.quad9.net", "accessible": true},

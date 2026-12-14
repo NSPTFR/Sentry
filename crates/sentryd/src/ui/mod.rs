@@ -500,14 +500,14 @@ impl Client {
         }
     }
 
-    /// Brings systemd-resolved in line with `o` (`dns::manage`), from a
+    /// Brings systemd-resolved in line with `dns` (`dns::manage`), from a
     /// thread: one change at a time, in order.
-    fn sync_resolved(&self, o: crate::config::ResolvedOptions) {
+    fn sync_resolved(&self, dns: crate::config::DnsOptions) {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let (me, config_file) = (self.arc(), self.config_file.clone());
         let spawned = std::thread::Builder::new().name("dns-resolved".into()).spawn(move || {
             let _one = ONE_AT_A_TIME.lock();
-            match crate::dns::manage::sync(&config_file, &o) {
+            match crate::dns::manage::sync(&config_file, &dns.resolved, dns.redirect_ipv6()) {
                 Ok(done) => crate::important!("DNS.Resolved: {}", done),
                 Err(e) => {
                     let msg = format!("DNS.Resolved: {e}");
@@ -521,9 +521,9 @@ impl Client {
         }
     }
 
-    /// systemd-resolved's uid if `cfg` redirects the DNS queries to it and
-    /// can. Says it, or why not, if `changed`.
-    fn dns_redirect(&self, cfg: &Config, changed: bool) -> Option<u32> {
+    /// How `cfg` redirects the DNS queries to systemd-resolved, if it does
+    /// and can. Says it, or why not, if `changed`.
+    fn dns_redirect(&self, cfg: &Config, changed: bool) -> Option<crate::dns::redirect::Redirect> {
         let why_not = if !cfg.dns.redirect {
             if changed {
                 crate::important!("DNS queries are not redirected to systemd-resolved");
@@ -536,10 +536,21 @@ impl Client {
         } else {
             match crate::rule::operator::lookup_uid(crate::dns::redirect::RESOLVED_USER) {
                 Some(uid) => {
+                    let ipv6 = cfg.dns.redirect_ipv6();
                     if changed {
-                        crate::important!("DNS queries are redirected to systemd-resolved (DNS.Redirect)");
+                        crate::important!(
+                            "DNS queries are redirected to systemd-resolved (DNS.Redirect){}",
+                            if ipv6 {
+                                ", those to IPv6 servers too"
+                            } else {
+                                "; those to IPv6 servers are refused: it listens on [::1]:53 for them when the daemon runs it (DNS.Resolved.Manage)"
+                            }
+                        );
                     }
-                    return Some(uid);
+                    return Some(crate::dns::redirect::Redirect {
+                        resolved_uid: uid,
+                        ipv6,
+                    });
                 }
                 None => "no systemd-resolve user (is systemd-resolved installed?)",
             }
@@ -637,13 +648,17 @@ impl Client {
 
         // DNS.Resolved: changed by a unit outside the sandbox, which takes
         // its time
-        if (!reload || new.dns.resolved != old.dns.resolved) && crate::dns::manage::needed(&new.dns.resolved) {
-            self.sync_resolved(new.dns.resolved.clone());
+        // (with DNS.Redirect, it listens on [::1]:53 too)
+        let resolved_changed =
+            new.dns.resolved != old.dns.resolved || new.dns.redirect_ipv6() != old.dns.redirect_ipv6();
+        if (!reload || resolved_changed) && crate::dns::manage::needed(&new.dns.resolved) {
+            self.sync_resolved(new.dns.clone());
         }
 
         // DNS.Redirect: set before the firewall (re)starts, which applies it
         let redirect_changed = !reload
-            || (new.dns.redirect, new.dns.resolved.stub_off()) != (old.dns.redirect, old.dns.resolved.stub_off());
+            || (new.dns.redirect, new.dns.resolved.stub_off(), new.dns.redirect_ipv6())
+                != (old.dns.redirect, old.dns.resolved.stub_off(), old.dns.redirect_ipv6());
         let redirect = self.dns_redirect(&new, redirect_changed);
         crate::dns::redirect::set(redirect);
         if let Err(e) = firewall::set_dns_redirect(redirect) {

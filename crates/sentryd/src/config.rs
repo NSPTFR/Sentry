@@ -224,6 +224,14 @@ impl ResolvedOptions {
     }
 }
 
+impl DnsOptions {
+    /// Whether the queries to IPv6 servers go to systemd-resolved too: the
+    /// daemon runs it, and has it listen on [::1]:53 for them.
+    pub fn redirect_ipv6(&self) -> bool {
+        self.redirect && self.resolved.manage && !self.resolved.stub_off()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Config {
@@ -328,6 +336,7 @@ mod tests {
         )
         .unwrap();
         assert!(c.dns.redirect && c.dns.resolved.manage);
+        assert!(c.dns.redirect_ipv6(), "systemd-resolved run by the daemon");
         assert_eq!(c.dns.resolved.servers, ["9.9.9.9#dns.quad9.net"]);
         assert_eq!(
             (c.dns.resolved.dns_over_tls.as_str(), c.dns.resolved.dnssec.as_str()),
@@ -348,6 +357,16 @@ mod tests {
         .unwrap();
         let r = &c.dns.resolved;
         assert!(!r.servers_only && r.stub_off());
+        // not without its stub, nor when the daemon does not run it
+        let mut d = DnsOptions {
+            redirect: true,
+            ..c.dns.clone()
+        };
+        assert!(!d.redirect_ipv6());
+        d.resolved.stub_listener = String::new();
+        assert!(d.redirect_ipv6());
+        d.resolved.manage = false;
+        assert!(!d.redirect_ipv6());
         assert_eq!(r.fallback_servers.as_deref(), Some(&[][..]));
         assert_eq!(r.domains, ["lan", "~corp.example"]);
         assert_eq!(

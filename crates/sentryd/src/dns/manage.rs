@@ -9,7 +9,8 @@
 //!   setting of resolved.conf that `DNS.Resolved` sets (`DNS=`, with
 //!   `Domains=~.` so that the network's servers are not asked too, unless
 //!   told otherwise); a list replaces those of resolved.conf, it is not
-//!   added to them;
+//!   added to them; with `DNS.Redirect`, a listener on [::1]:53 too, for
+//!   the queries over IPv6 the firewall sends it;
 //! - systemd-resolved enabled and started, restarted when the drop-in
 //!   changes;
 //! - /etc/resolv.conf, a link to its stub's (NetworkManager, reloaded, then
@@ -19,6 +20,7 @@
 //!   kept in /etc/sentryd/dns-state.json to put them back.
 
 use crate::config::ResolvedOptions;
+use crate::dns::redirect::STUB6_LISTENER;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -185,8 +187,9 @@ fn push_list(text: &mut String, key: &str, values: &[String]) {
     }
 }
 
-/// The drop-in for `o`, or what is wrong with it.
-pub fn drop_in(o: &ResolvedOptions) -> Result<String, String> {
+/// The drop-in for `o`, or what is wrong with it. With `stub6`,
+/// systemd-resolved listens on [::1]:53 too (`dns::redirect::STUB6`).
+pub fn drop_in(o: &ResolvedOptions, stub6: bool) -> Result<String, String> {
     const SERVER: &str = "address[:port][%interface][#name]";
     check("Servers", &o.servers, valid_server, SERVER)?;
     check(
@@ -238,11 +241,21 @@ pub fn drop_in(o: &ResolvedOptions) -> Result<String, String> {
         if !value.is_empty() {
             text.push_str(&format!("{key}={value}\n"));
         }
-        if key == "DNSStubListener" && !o.stub_listener_extra.is_empty() {
-            // (one address each)
-            text.push_str("DNSStubListenerExtra=\n");
-            for extra in &o.stub_listener_extra {
-                text.push_str(&format!("DNSStubListenerExtra={extra}\n"));
+        if key == "DNSStubListener" {
+            if !o.stub_listener_extra.is_empty() {
+                // (one address each)
+                text.push_str("DNSStubListenerExtra=\n");
+                for extra in &o.stub_listener_extra {
+                    text.push_str(&format!("DNSStubListenerExtra={extra}\n"));
+                }
+            }
+            // (added to those of resolved.conf if there are none here)
+            let stub6_set = o
+                .stub_listener_extra
+                .iter()
+                .any(|e| ["::1", STUB6_LISTENER].contains(&e.as_str()));
+            if stub6 && !stub6_set {
+                text.push_str(&format!("DNSStubListenerExtra={STUB6_LISTENER}\n"));
             }
         }
     }
@@ -324,9 +337,9 @@ fn must(sc: &mut dyn Systemctl, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Brings the system under `root` in line with `o`. What it did, or why it
-/// stopped.
-pub fn apply(o: &ResolvedOptions, root: &Path, sc: &mut dyn Systemctl) -> Result<Vec<String>, String> {
+/// Brings the system under `root` in line with `o` (and `stub6`, see
+/// [`drop_in`]). What it did, or why it stopped.
+pub fn apply(o: &ResolvedOptions, stub6: bool, root: &Path, sc: &mut dyn Systemctl) -> Result<Vec<String>, String> {
     let (state_path, drop_in_path, resolv) = (root.join(STATE), root.join(DROP_IN), root.join(RESOLV_CONF));
     let mut done = Vec::new();
     if !o.manage {
@@ -336,7 +349,7 @@ pub fn apply(o: &ResolvedOptions, root: &Path, sc: &mut dyn Systemctl) -> Result
         };
     }
     // a wrong setting changes nothing
-    let conf = drop_in(o)?;
+    let conf = drop_in(o, stub6)?;
     let enabled = match sc.run(&["is-enabled", RESOLVED]) {
         (_, s) if s == "masked" => return Err(format!("{RESOLVED} is masked: unmask it first")),
         (true, _) => true,
@@ -425,10 +438,11 @@ pub fn needed(o: &ResolvedOptions) -> bool {
     o.manage || Path::new("/").join(STATE).exists()
 }
 
-/// Has the system brought in line with `o`, from `config_file`: by
-/// sentryd-dns.service (outside the daemon's sandbox) if it is installed
-/// and reads that file (the default one), here otherwise. What happened.
-pub fn sync(config_file: &str, o: &ResolvedOptions) -> Result<String, String> {
+/// Has the system brought in line with `o` and `stub6` ([`apply`]), from
+/// `config_file`: by sentryd-dns.service (outside the daemon's sandbox) if
+/// it is installed and reads that file (the default one), here otherwise.
+/// What happened.
+pub fn sync(config_file: &str, o: &ResolvedOptions, stub6: bool) -> Result<String, String> {
     if config_file == crate::config::DEFAULT_CONFIG_FILE {
         match SystemSystemctl.run(&["start", UNIT]) {
             (true, _) => return Ok(format!("applied by {UNIT} (journalctl -u {UNIT})")),
@@ -438,7 +452,7 @@ pub fn sync(config_file: &str, o: &ResolvedOptions) -> Result<String, String> {
             _ => {}
         }
     }
-    let done = apply(o, Path::new("/"), &mut SystemSystemctl)?;
+    let done = apply(o, stub6, Path::new("/"), &mut SystemSystemctl)?;
     Ok(if done.is_empty() {
         "nothing to change".to_string()
     } else {
@@ -573,30 +587,64 @@ mod tests {
         }
     }
 
+    /// With DNS.Redirect, it listens on [::1]:53 too, for the queries over
+    /// IPv6: added to the listeners of resolved.conf, or to those set here.
+    #[test]
+    fn listens_on_ipv6_for_the_redirect() {
+        const HEAD: &str =
+            "# Written by sentryd, from DNS.Resolved in its configuration: change it there.\n[Resolve]\n";
+        assert_eq!(
+            drop_in(&opts(&[], "", ""), true).unwrap(),
+            format!("{HEAD}DNSStubListenerExtra=[::1]:53\n")
+        );
+        let mut o = opts(&[], "", "");
+        o.stub_listener = "yes".into();
+        o.stub_listener_extra = vec!["192.168.1.2".into()];
+        assert_eq!(
+            drop_in(&o, true).unwrap(),
+            format!(
+                "{HEAD}DNSStubListener=yes\nDNSStubListenerExtra=\nDNSStubListenerExtra=192.168.1.2\n\
+                 DNSStubListenerExtra=[::1]:53\n"
+            )
+        );
+        for already in ["::1", "[::1]:53"] {
+            o.stub_listener_extra = vec![already.into()];
+            assert_eq!(
+                drop_in(&o, true).unwrap(),
+                format!("{HEAD}DNSStubListener=yes\nDNSStubListenerExtra=\nDNSStubListenerExtra={already}\n")
+            );
+        }
+        o.stub_listener_extra = vec!["udp:[::1]:53".into()];
+        assert!(drop_in(&o, true).unwrap().ends_with("DNSStubListenerExtra=[::1]:53\n"));
+    }
+
     #[test]
     fn drop_ins() {
         const HEAD: &str =
             "# Written by sentryd, from DNS.Resolved in its configuration: change it there.\n[Resolve]\n";
         assert_eq!(
-            drop_in(&opts(
-                &["9.9.9.9#dns.quad9.net", "2620:fe::fe#dns.quad9.net"],
-                "yes",
-                "allow-downgrade"
-            ))
+            drop_in(
+                &opts(
+                    &["9.9.9.9#dns.quad9.net", "2620:fe::fe#dns.quad9.net"],
+                    "yes",
+                    "allow-downgrade"
+                ),
+                false
+            )
             .unwrap(),
             format!(
                 "{HEAD}DNS=\nDNS=9.9.9.9#dns.quad9.net 2620:fe::fe#dns.quad9.net\nDomains=~.\n\
                  DNSSEC=allow-downgrade\nDNSOverTLS=yes\n"
             )
         );
-        assert_eq!(drop_in(&opts(&[], "", "")).unwrap(), HEAD);
+        assert_eq!(drop_in(&opts(&[], "", ""), false).unwrap(), HEAD);
         assert_eq!(
-            drop_in(&opts(&[], "opportunistic", "")).unwrap(),
+            drop_in(&opts(&[], "opportunistic", ""), false).unwrap(),
             format!("{HEAD}DNSOverTLS=opportunistic\n")
         );
-        assert!(drop_in(&opts(&["x"], "", "")).is_err());
-        assert!(drop_in(&opts(&[], "maybe", "")).is_err());
-        assert!(drop_in(&opts(&[], "", "true")).is_err());
+        assert!(drop_in(&opts(&["x"], "", ""), false).is_err());
+        assert!(drop_in(&opts(&[], "maybe", ""), false).is_err());
+        assert!(drop_in(&opts(&[], "", "true"), false).is_err());
 
         // all of them
         let all = ResolvedOptions {
@@ -616,7 +664,7 @@ mod tests {
             ..opts(&["9.9.9.9"], "opportunistic", "no")
         };
         assert_eq!(
-            drop_in(&all).unwrap(),
+            drop_in(&all, false).unwrap(),
             format!(
                 "{HEAD}DNS=\nDNS=9.9.9.9\nFallbackDNS=\nFallbackDNS=1.1.1.1#cloudflare-dns.com\n\
                  Domains=\nDomains=lan ~corp.example\nLLMNR=resolve\nMulticastDNS=no\nDNSSEC=no\n\
@@ -632,7 +680,7 @@ mod tests {
             ..opts(&["9.9.9.9"], "", "")
         };
         assert_eq!(
-            drop_in(&with_domains).unwrap(),
+            drop_in(&with_domains, false).unwrap(),
             format!("{HEAD}DNS=\nDNS=9.9.9.9\nDomains=\nDomains=lan ~.\n")
         );
         let none = ResolvedOptions {
@@ -641,7 +689,7 @@ mod tests {
             ..opts(&["9.9.9.9"], "", "")
         };
         assert_eq!(
-            drop_in(&none).unwrap(),
+            drop_in(&none, false).unwrap(),
             format!("{HEAD}DNS=\nDNS=9.9.9.9\nFallbackDNS=\nDomains=\nDomains=~.\n")
         );
 
@@ -724,14 +772,17 @@ mod tests {
                 "RefuseRecordTypes",
             ),
         ] {
-            let e = drop_in(&bad).unwrap_err();
+            let e = drop_in(&bad, false).unwrap_err();
             assert!(e.starts_with(&format!("DNS.Resolved.{key}: ")), "{e}");
         }
         assert_eq!(
-            drop_in(&ResolvedOptions {
-                cache: "x".into(),
-                ..all
-            })
+            drop_in(
+                &ResolvedOptions {
+                    cache: "x".into(),
+                    ..all
+                },
+                false
+            )
             .unwrap_err(),
             "DNS.Resolved.Cache: \"x\" is not yes, no-negative or no"
         );
@@ -750,7 +801,7 @@ mod tests {
         };
 
         let o = opts(&["9.9.9.9#dns.quad9.net"], "yes", "");
-        let done = apply(&o, root, &mut sc).unwrap();
+        let done = apply(&o, false, root, &mut sc).unwrap();
         assert_eq!(done.len(), 4, "{done:?}");
         assert_eq!(
             sc.calls,
@@ -772,15 +823,15 @@ mod tests {
 
         // again: nothing changes
         sc.calls.clear();
-        assert!(apply(&o, root, &mut sc).unwrap().is_empty());
+        assert!(apply(&o, false, root, &mut sc).unwrap().is_empty());
         assert_eq!(sc.calls.len(), 2, "{:?}", sc.calls);
         // a new setting: restarted
         sc.calls.clear();
         let o2 = opts(&["9.9.9.9#dns.quad9.net"], "opportunistic", "");
-        assert_eq!(apply(&o2, root, &mut sc).unwrap().len(), 2);
+        assert_eq!(apply(&o2, false, root, &mut sc).unwrap().len(), 2);
         assert_eq!(sc.calls.last().unwrap(), "restart systemd-resolved.service");
         // a wrong one changes nothing
-        assert!(apply(&opts(&["nope"], "", ""), root, &mut sc).is_err());
+        assert!(apply(&opts(&["nope"], "", ""), false, root, &mut sc).is_err());
         assert!(std::fs::read_to_string(root.join(DROP_IN))
             .unwrap()
             .contains("opportunistic"));
@@ -788,7 +839,7 @@ mod tests {
         // off: all back as it was, systemd-resolved disabled again
         sc.calls.clear();
         let off = ResolvedOptions::default();
-        let done = apply(&off, root, &mut sc).unwrap();
+        let done = apply(&off, false, root, &mut sc).unwrap();
         assert_eq!(done.len(), 3, "{done:?}");
         assert!(!root.join(DROP_IN).exists());
         assert!(!root.join(STATE).exists());
@@ -799,7 +850,7 @@ mod tests {
         assert_eq!(sc.calls[0], "disable --now systemd-resolved.service");
         // nothing more to put back
         sc.calls.clear();
-        assert!(apply(&off, root, &mut sc).unwrap().is_empty());
+        assert!(apply(&off, false, root, &mut sc).unwrap().is_empty());
         assert!(sc.calls.is_empty());
     }
 
@@ -814,9 +865,9 @@ mod tests {
             enabled: true,
             active: true,
         };
-        apply(&opts(&[], "", "yes"), root, &mut sc).unwrap();
+        apply(&opts(&[], "", "yes"), false, root, &mut sc).unwrap();
         assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
-        apply(&ResolvedOptions::default(), root, &mut sc).unwrap();
+        apply(&ResolvedOptions::default(), false, root, &mut sc).unwrap();
         assert_eq!(
             std::fs::read_link(root.join(RESOLV_CONF)).unwrap(),
             Path::new("/run/NetworkManager/resolv.conf")
@@ -824,10 +875,10 @@ mod tests {
         assert!(sc.calls.contains(&"try-restart systemd-resolved.service".to_string()));
 
         // changed by someone else in between: left as it is
-        apply(&opts(&[], "", "yes"), root, &mut sc).unwrap();
+        apply(&opts(&[], "", "yes"), false, root, &mut sc).unwrap();
         std::fs::remove_file(root.join(RESOLV_CONF)).unwrap();
         std::fs::write(root.join(RESOLV_CONF), "nameserver 10.0.0.1\n").unwrap();
-        apply(&ResolvedOptions::default(), root, &mut sc).unwrap();
+        apply(&ResolvedOptions::default(), false, root, &mut sc).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join(RESOLV_CONF)).unwrap(),
             "nameserver 10.0.0.1\n"
@@ -849,18 +900,18 @@ mod tests {
             stub_listener: "no".into(),
             ..opts(&["9.9.9.9"], "", "")
         };
-        let done = apply(&off, root, &mut sc).unwrap();
+        let done = apply(&off, false, root, &mut sc).unwrap();
         assert!(
             done.contains(&format!("/{RESOLV_CONF} links to {SERVERS_LINK}")),
             "{done:?}"
         );
         assert!(links_to(&root.join(RESOLV_CONF), SERVERS_LINK));
         // on again: the stub
-        apply(&opts(&["9.9.9.9"], "", ""), root, &mut sc).unwrap();
+        apply(&opts(&["9.9.9.9"], "", ""), false, root, &mut sc).unwrap();
         assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
         // off, then no longer managed: as it was (the stub's)
-        apply(&off, root, &mut sc).unwrap();
-        apply(&ResolvedOptions::default(), root, &mut sc).unwrap();
+        apply(&off, false, root, &mut sc).unwrap();
+        apply(&ResolvedOptions::default(), false, root, &mut sc).unwrap();
         assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
         assert!(!root.join(STATE).exists());
     }
@@ -877,7 +928,7 @@ mod tests {
             }
         }
         let root = tempfile::tempdir().unwrap();
-        let e = apply(&opts(&[], "", ""), root.path(), &mut Missing).unwrap_err();
+        let e = apply(&opts(&[], "", ""), false, root.path(), &mut Missing).unwrap_err();
         assert!(e.starts_with("is systemd-resolved installed?"), "{e}");
         assert!(!root.path().join(STATE).exists());
     }

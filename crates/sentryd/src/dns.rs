@@ -127,10 +127,13 @@ struct Resolvers {
 static RESOLVERS: LazyLock<Mutex<Resolvers>> = LazyLock::new(Mutex::default);
 
 /// Whether `ip` is one of the system's resolvers (systemd-resolved's stub
-/// is, while the queries are redirected to it).
+/// is, while the queries are redirected to it; [::1] too, while those over
+/// IPv6 are).
 pub fn is_resolver(ip: &IpAddr) -> bool {
-    if redirect::redirecting() && ip.to_canonical() == IpAddr::V4(redirect::STUB) {
-        return true;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if v4 == redirect::STUB && redirect::redirecting() => return true,
+        IpAddr::V6(v6) if v6 == redirect::STUB6 && redirect::redirecting_ipv6() => return true,
+        _ => {}
     }
     let mut r = RESOLVERS.lock();
     if r.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {

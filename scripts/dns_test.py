@@ -1,8 +1,11 @@
-# dns_test.py NAME ADDRESS [--server IP] [--ask IP] [--client-port N] [--unsolicited]
+# dns_test.py NAME ADDRESS [--server IP] [--ask IP] [--client IP] [--client-port N] [--unsolicited]
 # A resolver on SERVER port 53 that answers "NAME is at ADDRESS", and a client
-# (on 127.0.0.1) that asks it, through ASK (the address the query is sent to,
-# SERVER by default: another one is redirected to SERVER by the caller). Tells
-# whether the answer arrived; the daemon may learn the name from it.
+# (on 127.0.0.1, or CLIENT: 0.0.0.0 for the address the kernel picks) that
+# asks it, through ASK (the address the query is sent to, SERVER by default:
+# another one is redirected to SERVER by the caller). Tells whether the
+# answer arrived; the daemon may learn the name from it. On 127.0.0.53, as
+# systemd-resolved's stub, the resolver ignores the queries from other
+# addresses than 127.0.0.0/8.
 # SERVER is by default the first IPv4 nameserver of /etc/resolv.conf: the
 # system's resolver, whose answers the daemon believes. With --unsolicited,
 # the resolver sends its answer to the client, which asked nothing.
@@ -13,6 +16,7 @@ args.add_argument("name")
 args.add_argument("addr")
 args.add_argument("--server")
 args.add_argument("--ask")
+args.add_argument("--client", default="127.0.0.1")
 args.add_argument("--client-port", type=int, default=0)
 args.add_argument("--unsolicited", action="store_true")
 a = args.parse_args()
@@ -43,14 +47,17 @@ def answer(query):
 srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 srv.bind((server, 53))
 cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-cli.bind(("127.0.0.1", a.client_port))
+cli.bind((a.client, a.client_port))
 cli.settimeout(2)
 if a.unsolicited:
     srv.sendto(answer(query), cli.getsockname())
 else:
     def serve():
-        q, peer = srv.recvfrom(512)
-        srv.sendto(answer(q), peer)
+        while True:
+            q, peer = srv.recvfrom(512)
+            if server != "127.0.0.53" or peer[0].startswith("127."):
+                srv.sendto(answer(q), peer)
+                return
     threading.Thread(target=serve, daemon=True).start()
     cli.sendto(query, (ask, 53))
 
@@ -59,6 +66,10 @@ if a.server:
     what += f" from {server}"
 if a.ask:
     what += f" (asked {ask})"
+if a.client == "0.0.0.0":
+    what += " from this host's address"
+elif a.client != "127.0.0.1":
+    what += f" from {a.client}"
 if a.client_port:
     what += f" to port {a.client_port}"
 if a.unsolicited:
