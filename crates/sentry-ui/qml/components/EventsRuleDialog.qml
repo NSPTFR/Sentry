@@ -33,9 +33,15 @@ Kirigami.Dialog {
     property bool checkDstIp: false
     property bool allNodes: false
 
-    /// {rule, summary, answer, targets, ipTargets} from rules.fromEvent.
+    /// {rule, summary, answer, targets, ipTargets, protocols} from
+    /// rules.fromEvent.
     property var preview: null
     property var targets: []
+    /// The protocols the protocol condition can match, without their IP
+    /// version ("tcp", "udp"...: the core's offered_protocols).
+    property var protocolChoices: []
+    /// Those checked, in that order.
+    property var protoSet: []
     property bool saving: false
     /// Why the daemons would refuse the rule (rules.validate), or "".
     property string ruleError: ""
@@ -49,6 +55,10 @@ Kirigami.Dialog {
         const p = String(event.protocol || "").toUpperCase()
         return /^[A-Z0-9]+$/.test(p) ? p.replace(/6$/, "") : ""
     }
+    /// The event's protocol is not checked: the rule will not match
+    /// connections like this one.
+    readonly property bool protoMissesOwn: checkProtocol && protoSet.length > 0 && protoFamily !== ""
+        && protoSet.indexOf(protoFamily.toLowerCase()) < 0
     readonly property bool targetIsDestination: /^(dst_ip|simple_host|regex_host:|regex_ip:|dst_network:)/.test(target)
 
     title: qsTr("Create Rule")
@@ -83,6 +93,7 @@ Kirigami.Dialog {
         dialog.target = target || ""
         dialog.checkDstPort = false
         dialog.checkProtocol = false
+        dialog.protoSet = dialog.ownProtocols()
         dialog.checkUid = false
         dialog.checkDstIp = false
         dialog.allNodes = false
@@ -90,7 +101,21 @@ Kirigami.Dialog {
         dialog.targets = []
         dialog.rebuild()
         dialog.targets = dialog.preview ? dialog.preview.targets : []
+        dialog.protocolChoices = dialog.preview && dialog.preview.protocols ? dialog.preview.protocols
+            : dialog.ownProtocols()
         dialog.open()
+    }
+
+    /// The event's protocol, as the only one checked.
+    function ownProtocols() {
+        return dialog.protoFamily !== "" ? [dialog.protoFamily.toLowerCase()] : []
+    }
+
+    /// Checks or unchecks protocol `p`; the condition is on while one is.
+    function toggleProtocol(p, on) {
+        dialog.protoSet = dialog.protocolChoices.filter(x => x === p ? on : dialog.protoSet.indexOf(x) >= 0)
+        dialog.checkProtocol = dialog.protoSet.length > 0
+        dialog.rebuild()
     }
 
     function rebuild() {
@@ -100,7 +125,8 @@ Kirigami.Dialog {
             duration: dialog.duration,
             target: dialog.target,
             checkDstPort: dialog.checkDstPort && dialog.target !== "dst_port" && (dialog.event.dst_port || 0) > 0,
-            checkProtocol: dialog.checkProtocol && dialog.protoFamily !== "",
+            checkProtocol: dialog.checkProtocol && dialog.protoSet.length > 0,
+            protocols: dialog.protoSet,
             checkUid: dialog.checkUid && dialog.target !== "user_id",
             checkDstIp: dialog.checkDstIp && !dialog.targetIsDestination
         })
@@ -220,7 +246,7 @@ Kirigami.Dialog {
             // the label stays
             ColumnLayout {
                 Kirigami.FormData.label: qsTr("Also require:")
-                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : protoCheck.visible ? protoCheck
+                Kirigami.FormData.buddyFor: portCheck.visible ? portCheck : protoRow.visible ? protoCheck
                     : uidCheck.visible ? uidCheck : dstCheck
                 spacing: 0
                 QQC2.CheckBox {
@@ -234,18 +260,59 @@ Kirigami.Dialog {
                         dialog.rebuild()
                     }
                 }
-                QQC2.CheckBox {
-                    id: protoCheck
-                    visible: dialog.protoFamily !== ""
-                    text: qsTr("Protocol %1").arg(dialog.protoFamily)
-                    checked: dialog.checkProtocol
-                    onToggled: {
-                        dialog.checkProtocol = checked
-                        dialog.rebuild()
+                RowLayout {
+                    id: protoRow
+                    visible: dialog.protocolChoices.length > 0
+                    spacing: Kirigami.Units.largeSpacing
+                    Layout.fillWidth: true
+
+                    QQC2.CheckBox {
+                        id: protoCheck
+                        text: qsTr("Protocol")
+                        Layout.alignment: Qt.AlignTop
+                        checked: dialog.checkProtocol
+                        onToggled: {
+                            if (checked && dialog.protoSet.length === 0) {
+                                dialog.protoSet = dialog.ownProtocols()
+                            }
+                            dialog.checkProtocol = checked
+                            // (the protocols' boxes change it too)
+                            checked = Qt.binding(() => dialog.checkProtocol)
+                            dialog.rebuild()
+                        }
+                        QQC2.ToolTip.visible: hovered
+                        QQC2.ToolTip.text: qsTr("The protocols checked beside, over IPv4 and IPv6")
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                     }
-                    QQC2.ToolTip.visible: hovered
-                    QQC2.ToolTip.text: qsTr("%1 over IPv4 and IPv6").arg(dialog.protoFamily)
-                    QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                    // any protocol, the event's checked first
+                    Flow {
+                        spacing: Kirigami.Units.smallSpacing
+                        Layout.fillWidth: true
+
+                        Repeater {
+                            model: dialog.protocolChoices
+
+                            QQC2.CheckBox {
+                                required property string modelData
+                                text: Format.protocolName(modelData)
+                                checked: dialog.protoSet.indexOf(modelData) >= 0
+                                Accessible.name: qsTr("Protocol %1").arg(text)
+                                onToggled: {
+                                    dialog.toggleProtocol(modelData, checked)
+                                    // (keeps following the choices)
+                                    checked = Qt.binding(() => dialog.protoSet.indexOf(modelData) >= 0)
+                                }
+                            }
+                        }
+                    }
+                }
+                PlainLabel {
+                    visible: protoRow.visible && dialog.protoMissesOwn
+                    text: qsTr("%1 is not checked: the rule will not match connections like this one.").arg(dialog.protoFamily)
+                    color: Kirigami.Theme.neutralTextColor
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 20
                 }
                 QQC2.CheckBox {
                     id: uidCheck

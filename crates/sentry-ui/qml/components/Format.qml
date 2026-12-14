@@ -63,6 +63,12 @@ QtObject {
         return host && host.length ? host : ip
     }
 
+    /// The name shown for a protocol as rules name it without its IP
+    /// version ("udplite"): "UDP-Lite".
+    function protocolName(p) {
+        return p === "udplite" ? "UDP-Lite" : String(p).toUpperCase()
+    }
+
     function actionColor(action) {
         switch (action) {
         case "allow": return Kirigami.Theme.positiveTextColor

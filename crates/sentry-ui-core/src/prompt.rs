@@ -158,6 +158,7 @@ impl Request {
             "display": rulebuilder::connection_to_json(&display_connection(&self.conn)),
             "targets": display_targets(rulebuilder::targets(&self.conn)),
             "ipTargets": display_targets(rulebuilder::ip_targets(&self.conn)),
+            "protocols": rulebuilder::offered_protocols(&self.conn),
             "defaults": rulebuilder::default_answer(&settings.prompt, &self.conn),
             "checksumMismatch": mismatches,
         })

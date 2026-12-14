@@ -353,8 +353,13 @@ pub struct Answer {
     /// range holding the connection's port. Empty, or anything else, for
     /// that port alone (see [`port_range`]).
     pub dst_port_range: String,
-    /// Add the protocol, over IPv4 and IPv6 (see [`protocol_operator`]).
+    /// Add the protocol condition, over IPv4 and IPv6 (see
+    /// [`protocol_operator`]).
     pub check_protocol: bool,
+    /// Its protocols, without their IP version: some of [`PROTOCOLS`], or
+    /// the connection's own. Empty, or none of those, for the
+    /// connection's (see [`protocol_families`]).
+    pub protocols: Vec<String>,
     pub check_uid: bool,
     pub check_sum: bool,
 }
@@ -695,6 +700,7 @@ pub fn default_answer(p: &PromptSettings, c: &pb::Connection) -> Answer {
         check_dst_port: p.advanced_dst_port,
         dst_port_range: String::new(),
         check_protocol: p.advanced_protocol,
+        protocols: protocol_family(c).into_iter().collect(),
         check_uid: p.advanced_uid,
         check_sum: p.advanced_checksum,
     }
@@ -766,20 +772,54 @@ pub fn port_range(s: &str, port: u32) -> Option<(u16, u16)> {
     (first < last && u32::from(first) <= port && port <= u32::from(last)).then_some((first, last))
 }
 
-/// The protocol condition of a connection, with the protocol's name
-/// without its IP version ("udp" for udp and udp6): the protocol over IPv4
-/// and IPv6, as the daemons name it for each ("udp", "udp6"), so that the
-/// same program reaching the same port over the other IP version is not
-/// asked about again. The rule editor shows it as "UDP, UDP6". None for a
-/// connection without a protocol name.
-fn protocol_operator(c: &pb::Connection) -> Option<(String, pb::Operator)> {
+/// The protocols a rule can match, by their names without the IP version,
+/// which the daemon names connections with ("tcp", "tcp6", ..., "icmp",
+/// "icmp6"). The prompt offers them all for its protocol condition.
+pub const PROTOCOLS: [&str; 5] = ["tcp", "udp", "udplite", "sctp", "icmp"];
+
+/// The connection's protocol without its IP version ("udp" for udp and
+/// udp6). None for a connection without a protocol name.
+fn protocol_family(c: &pb::Connection) -> Option<String> {
     let p = c.protocol.trim().to_ascii_lowercase();
     let family = p.strip_suffix('6').unwrap_or(&p);
-    if family.is_empty() || !family.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+    (!family.is_empty() && family.chars().all(|ch| ch.is_ascii_alphanumeric())).then(|| family.to_string())
+}
+
+/// The protocols the prompt offers for its protocol condition:
+/// [`PROTOCOLS`], and the connection's own if it is not one of them.
+pub fn offered_protocols(c: &pb::Connection) -> Vec<String> {
+    let mut all: Vec<String> = PROTOCOLS.iter().map(|p| p.to_string()).collect();
+    if let Some(own) = protocol_family(c).filter(|own| !all.contains(own)) {
+        all.push(own);
+    }
+    all
+}
+
+/// The protocols of the protocol condition: those of `asked` that a rule
+/// can match ([`PROTOCOLS`], in that order, and the connection's own), the
+/// connection's if none. Empty only for a connection without a protocol
+/// name, when nothing else was asked for.
+pub fn protocol_families(asked: &[String], c: &pb::Connection) -> Vec<String> {
+    let own = protocol_family(c);
+    let wanted = |p: &str| asked.iter().any(|a| a.trim().eq_ignore_ascii_case(p));
+    let mut out: Vec<String> = PROTOCOLS.iter().filter(|p| wanted(p)).map(|p| p.to_string()).collect();
+    match own {
+        Some(own) if out.is_empty() || (wanted(&own) && !out.contains(&own)) => out.push(own),
+        _ => {}
+    }
+    out
+}
+
+/// The protocol condition: `families` over IPv4 and IPv6, as the daemons
+/// name them for each ("udp", "udp6"), so that the same program reaching
+/// the same port over the other IP version is not asked about again. The
+/// rule editor shows `^(udp|udp6)$` as "UDP, UDP6". None without families.
+fn protocol_operator(families: &[String]) -> Option<pb::Operator> {
+    if families.is_empty() {
         return None;
     }
-    let data = format!("^({family}|{family}6)$");
-    Some((family.to_string(), op("regexp", "protocol", &data)))
+    let names: Vec<String> = families.iter().map(|f| format!("{f}|{f}6")).collect();
+    Some(op("regexp", "protocol", &format!("^({})$", names.join("|"))))
 }
 
 /// JSON of a list operator's children, as upstream stores it in `data`.
@@ -818,7 +858,11 @@ pub fn normalize(a: &Answer, c: &pb::Connection) -> Answer {
         Some((first, last)) if n.check_dst_port => format!("{first}-{last}"),
         _ => String::new(),
     };
-    n.check_protocol &= protocol_operator(c).is_some();
+    n.protocols = protocol_families(&n.protocols, c);
+    n.check_protocol &= !n.protocols.is_empty();
+    if !n.check_protocol {
+        n.protocols.clear();
+    }
     n.check_uid &= n.target != "user_id";
     n.check_sum &= c
         .process_checksums
@@ -908,9 +952,10 @@ fn build_named(
         name = slugify(&format!("{name} {ports}"));
     }
     if a.check_protocol {
-        if let Some((family, o)) = protocol_operator(c) {
+        let families = protocol_families(&a.protocols, c);
+        if let Some(o) = protocol_operator(&families) {
             list.push(o);
-            name = slugify(&format!("{name} {family}"));
+            name = slugify(&format!("{name} {}", families.join(" ")));
         }
     }
     if (a.check_uid || pin_user) && main_key != "user_id" {
@@ -1192,6 +1237,7 @@ mod tests {
             check_dst_port: true,
             dst_port_range: String::new(),
             check_protocol: true,
+            protocols: vec![],
             check_uid: true,
             check_sum: true,
         };
@@ -1352,6 +1398,73 @@ mod tests {
         };
         assert!(default_answer(&p, &conn()).check_protocol);
         assert!(!default_answer(&PromptSettings::default(), &conn()).check_protocol);
+        assert_eq!(default_answer(&p, &conn()).protocols, ["tcp"]);
+    }
+
+    /// Any protocol can be chosen, several too, whatever the connection's.
+    #[test]
+    fn chosen_protocols() {
+        let none = BTreeMap::new();
+        let mut c = conn();
+        c.dst_port = 443;
+        let mut a = ans("allow", "always", "process_path");
+        a.check_dst_port = true;
+        a.check_protocol = true;
+        let list = |r: &pb::Rule| r.operator.as_ref().unwrap().list[1].data.clone();
+
+        // the connection's and another, in the order offered
+        a.protocols = vec!["UDP".into(), " tcp ".into()];
+        let r = build(&c, &a, &none);
+        assert_eq!(r.name, "allow-always-list-usr-bin-curl-443-tcp-udp");
+        assert_eq!(list(&r), "^(tcp|tcp6|udp|udp6)$");
+        assert!(validate(&r).is_ok());
+        assert_eq!(normalize(&a, &c).protocols, ["tcp", "udp"]);
+        let re = regex::Regex::new(&format!("(?i){}", list(&r))).unwrap();
+        for (p, m) in [("tcp", true), ("udp6", true), ("udplite", false), ("icmp", false)] {
+            assert_eq!(re.is_match(p), m, "{p}");
+        }
+
+        // another than the connection's alone
+        a.protocols = vec!["icmp".into()];
+        let r = build(&c, &a, &none);
+        assert_eq!(r.name, "allow-always-list-usr-bin-curl-443-icmp");
+        assert_eq!(list(&r), "^(icmp|icmp6)$");
+
+        // all of them
+        a.protocols = PROTOCOLS.iter().rev().map(|p| p.to_string()).collect();
+        assert_eq!(
+            list(&build(&c, &a, &none)),
+            "^(tcp|tcp6|udp|udp6|udplite|udplite6|sctp|sctp6|icmp|icmp6)$"
+        );
+
+        // nothing a rule can match: the connection's
+        for asked in [
+            vec![],
+            vec!["".to_string()],
+            vec!["gre".into(), "tcp|udp".into(), "^tcp".into()],
+        ] {
+            a.protocols = asked.clone();
+            assert_eq!(list(&build(&c, &a, &none)), "^(tcp|tcp6)$", "{asked:?}");
+            assert_eq!(normalize(&a, &c).protocols, ["tcp"], "{asked:?}");
+        }
+
+        // a protocol of the connection not among PROTOCOLS is offered too
+        c.protocol = "dccp6".into();
+        assert_eq!(offered_protocols(&c), ["tcp", "udp", "udplite", "sctp", "icmp", "dccp"]);
+        a.protocols = vec!["dccp".into(), "udp".into()];
+        assert_eq!(list(&build(&c, &a, &none)), "^(udp|udp6|dccp|dccp6)$");
+        assert_eq!(offered_protocols(&conn()), PROTOCOLS);
+
+        // without the condition, no protocols
+        a.check_protocol = false;
+        assert!(normalize(&a, &c).protocols.is_empty());
+        // a connection without a protocol name gets those chosen
+        c.protocol = String::new();
+        a.check_protocol = true;
+        a.protocols = vec!["udp".into()];
+        assert_eq!(list(&build(&c, &a, &none)), "^(udp|udp6)$");
+        a.protocols.clear();
+        assert!(!normalize(&a, &c).check_protocol);
     }
 
     #[test]
