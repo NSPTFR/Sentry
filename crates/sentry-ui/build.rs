@@ -14,6 +14,7 @@ const QML_FILES: &[&str] = &[
     "qml/pages/SettingsPage.qml",
     "qml/pages/ProcessDetailsPage.qml",
     "qml/pages/NetstatPage.qml",
+    "qml/pages/ResolvedPage.qml",
     "qml/dialogs/PromptWindow.qml",
     "qml/dialogs/RuleEditorDialog.qml",
     "qml/dialogs/NodeConfigDialog.qml",
