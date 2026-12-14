@@ -5,13 +5,16 @@
 //! The daemon's sandbox keeps it from changing the system: the changes are
 //! made by `sentryd --apply-dns` (the `sentryd-dns.service` unit, which the
 //! daemon starts), from the daemon's configuration file:
-//! - a drop-in, /etc/systemd/resolved.conf.d/50-sentry.conf: `DNS=` (with
-//!   `Domains=~.`, so that the network's servers are not asked instead),
-//!   `DNSOverTLS=` and `DNSSEC=`;
+//! - a drop-in, /etc/systemd/resolved.conf.d/50-sentry.conf, with every
+//!   setting of resolved.conf that `DNS.Resolved` sets (`DNS=`, with
+//!   `Domains=~.` so that the network's servers are not asked too, unless
+//!   told otherwise); a list replaces those of resolved.conf, it is not
+//!   added to them;
 //! - systemd-resolved enabled and started, restarted when the drop-in
 //!   changes;
 //! - /etc/resolv.conf, a link to its stub's (NetworkManager, reloaded, then
-//!   hands it the network's settings);
+//!   hands it the network's settings), or with the stub off to the one that
+//!   lists the servers themselves;
 //! - what /etc/resolv.conf was, and whether systemd-resolved was enabled,
 //!   kept in /etc/sentryd/dns-state.json to put them back.
 
@@ -30,6 +33,8 @@ const DROP_IN: &str = "etc/systemd/resolved.conf.d/50-sentry.conf";
 const RESOLV_CONF: &str = "etc/resolv.conf";
 /// Where /etc/resolv.conf links to (as systemd's own link does).
 const STUB_LINK: &str = "../run/systemd/resolve/stub-resolv.conf";
+/// Where it links to with the stub off: the servers themselves.
+const SERVERS_LINK: &str = "../run/systemd/resolve/resolv.conf";
 const STATE: &str = "etc/sentryd/dns-state.json";
 
 /// What was there before the daemon managed systemd-resolved.
@@ -69,8 +74,20 @@ impl Systemctl for SystemSystemctl {
     }
 }
 
-const DOT_MODES: &[&str] = &["", "no", "opportunistic", "yes"];
-const DNSSEC_MODES: &[&str] = &["", "no", "allow-downgrade", "yes"];
+const YES_NO: &[&str] = &["yes", "no"];
+const YES_RESOLVE_NO: &[&str] = &["yes", "resolve", "no"];
+
+/// The record types systemd-resolved knows (`resolvectl --type=help`,
+/// systemd 259).
+const RECORD_TYPES: &str = "A NS MD MF CNAME SOA MB MG MR NULL WKS PTR HINFO MINFO MX TXT RP AFSDB X25 ISDN RT \
+    NSAP NSAP-PTR SIG KEY PX GPOS AAAA LOC NXT EID NIMLOC SRV ATMA NAPTR KX CERT A6 DNAME SINK OPT APL DS SSHFP \
+    IPSECKEY RRSIG NSEC DNSKEY DHCID NSEC3 NSEC3PARAM TLSA SMIMEA HIP NINFO RKEY TALINK CDS CDNSKEY OPENPGPKEY CSYNC \
+    ZONEMD SVCB HTTPS SPF UINFO UID GID UNSPEC NID L32 L64 LP EUI48 EUI64 TKEY TSIG IXFR AXFR MAILB MAILA ANY URI CAA \
+    AVC DOA AMTRELAY RESINFO TA DLV";
+
+fn port_ok(p: &str) -> bool {
+    p.parse::<u16>().is_ok_and(|p| p > 0)
+}
 
 /// Whether `s` is a server as resolved.conf takes them:
 /// `address[:port][%interface][#name]`, an IPv6 address with a port in
@@ -82,7 +99,6 @@ pub fn valid_server(s: &str) -> bool {
     let iface_ok = iface.is_none_or(|i| {
         !i.is_empty() && i.len() < 16 && i.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     });
-    let port_ok = |p: &str| p.parse::<u16>().is_ok_and(|p| p > 0);
     let addr_ok = if let Some(v6) = addr.strip_prefix('[') {
         match v6.split_once(']') {
             Some((ip, "")) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
@@ -98,39 +114,154 @@ pub fn valid_server(s: &str) -> bool {
     name_ok && iface_ok && addr_ok
 }
 
+/// Whether `s` is a domain as `Domains=` takes them: a name, or `~` and a
+/// name or `.` (all of them).
+pub fn valid_domain(s: &str) -> bool {
+    let (route_only, name) = s.strip_prefix('~').map_or((false, s), |n| (true, n));
+    if name == "." {
+        return route_only;
+    }
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let label = |l: &str| {
+        !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.len() <= 253 && name.split('.').all(label)
+}
+
+/// Whether `s` is an address the stub can listen on, as
+/// `DNSStubListenerExtra=` takes them: `[udp:|tcp:]address[:port]`, an IPv6
+/// address with a port in brackets.
+pub fn valid_listener(s: &str) -> bool {
+    let addr = s.strip_prefix("udp:").or_else(|| s.strip_prefix("tcp:")).unwrap_or(s);
+    if let Some(v6) = addr.strip_prefix('[') {
+        return v6
+            .split_once("]:")
+            .is_some_and(|(ip, port)| ip.parse::<std::net::Ipv6Addr>().is_ok() && port_ok(port));
+    }
+    addr.parse::<IpAddr>().is_ok()
+        || addr
+            .split_once(':')
+            .is_some_and(|(ip, port)| ip.parse::<std::net::Ipv4Addr>().is_ok() && port_ok(port))
+}
+
+/// "a, b or c"
+fn either(values: &[&str]) -> String {
+    match values {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => values.join(""),
+    }
+}
+
+/// The settings that take one of a few values, in resolved.conf's order:
+/// their name (in resolved.conf and `DNS.Resolved`), value and choices.
+fn choices(o: &ResolvedOptions) -> [(&'static str, &str, &'static [&'static str]); 9] {
+    [
+        ("LLMNR", &o.llmnr, YES_RESOLVE_NO),
+        ("MulticastDNS", &o.multicast_dns, YES_RESOLVE_NO),
+        ("DNSSEC", &o.dnssec, &["yes", "allow-downgrade", "no"]),
+        ("DNSOverTLS", &o.dns_over_tls, &["yes", "opportunistic", "no"]),
+        ("Cache", &o.cache, &["yes", "no-negative", "no"]),
+        ("CacheFromLocalhost", &o.cache_from_localhost, YES_NO),
+        ("DNSStubListener", &o.stub_listener, &["yes", "udp", "tcp", "no"]),
+        ("ReadEtcHosts", &o.read_etc_hosts, YES_NO),
+        ("ResolveUnicastSingleLabel", &o.resolve_unicast_single_label, YES_NO),
+    ]
+}
+
+/// The first of `values` that `ok` refuses, as an error.
+fn check(key: &str, values: &[String], ok: impl Fn(&str) -> bool, what: &str) -> Result<(), String> {
+    match values.iter().find(|v| !ok(v)) {
+        Some(bad) => Err(format!("DNS.Resolved.{key}: {bad:?} is not {what}")),
+        None => Ok(()),
+    }
+}
+
+/// Writes a list setting: emptied first, so that it replaces the one of
+/// resolved.conf instead of adding to it.
+fn push_list(text: &mut String, key: &str, values: &[String]) {
+    text.push_str(&format!("{key}=\n"));
+    if !values.is_empty() {
+        text.push_str(&format!("{key}={}\n", values.join(" ")));
+    }
+}
+
 /// The drop-in for `o`, or what is wrong with it.
 pub fn drop_in(o: &ResolvedOptions) -> Result<String, String> {
-    if let Some(bad) = o.servers.iter().find(|s| !valid_server(s)) {
-        return Err(format!(
-            "DNS.Resolved.Servers: {bad:?} is not address[:port][%interface][#name]"
-        ));
+    const SERVER: &str = "address[:port][%interface][#name]";
+    check("Servers", &o.servers, valid_server, SERVER)?;
+    check(
+        "FallbackServers",
+        o.fallback_servers.as_deref().unwrap_or_default(),
+        valid_server,
+        SERVER,
+    )?;
+    check("Domains", &o.domains, valid_domain, "a domain, ~domain or ~.")?;
+    check(
+        "DNSStubListenerExtra",
+        &o.stub_listener_extra,
+        valid_listener,
+        "[udp:|tcp:]address[:port]",
+    )?;
+    check(
+        "RefuseRecordTypes",
+        &o.refuse_record_types,
+        |t| RECORD_TYPES.split_whitespace().any(|known| known == t),
+        "a record type (A, AAAA, TXT...)",
+    )?;
+    for (key, value, allowed) in choices(o) {
+        if !value.is_empty() && !allowed.contains(&value) {
+            return Err(format!("DNS.Resolved.{key}: {value:?} is not {}", either(allowed)));
+        }
     }
-    if !DOT_MODES.contains(&o.dns_over_tls.as_str()) {
-        return Err(format!(
-            "DNS.Resolved.DNSOverTLS: {:?} is not no, opportunistic or yes",
-            o.dns_over_tls
-        ));
-    }
-    if !DNSSEC_MODES.contains(&o.dnssec.as_str()) {
-        return Err(format!(
-            "DNS.Resolved.DNSSEC: {:?} is not no, allow-downgrade or yes",
-            o.dnssec
-        ));
-    }
+
     let mut text =
         String::from("# Written by sentryd, from DNS.Resolved in its configuration: change it there.\n[Resolve]\n");
     if !o.servers.is_empty() {
-        text.push_str(&format!("DNS={}\n", o.servers.join(" ")));
-        // the default route: the network's servers are not asked instead
+        push_list(&mut text, "DNS", &o.servers);
+    }
+    if let Some(fallback) = &o.fallback_servers {
+        push_list(&mut text, "FallbackDNS", fallback);
+    }
+    // the default route: the network's servers are not asked too (added to
+    // the domains of resolved.conf, unless there are others here)
+    let default_route = o.servers_only && !o.servers.is_empty() && !o.domains.iter().any(|d| d == "~.");
+    if !o.domains.is_empty() {
+        let mut domains = o.domains.clone();
+        if default_route {
+            domains.push("~.".into());
+        }
+        push_list(&mut text, "Domains", &domains);
+    } else if default_route {
         text.push_str("Domains=~.\n");
     }
-    if !o.dns_over_tls.is_empty() {
-        text.push_str(&format!("DNSOverTLS={}\n", o.dns_over_tls));
+    for (key, value, _) in choices(o) {
+        if !value.is_empty() {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        if key == "DNSStubListener" && !o.stub_listener_extra.is_empty() {
+            // (one address each)
+            text.push_str("DNSStubListenerExtra=\n");
+            for extra in &o.stub_listener_extra {
+                text.push_str(&format!("DNSStubListenerExtra={extra}\n"));
+            }
+        }
     }
-    if !o.dnssec.is_empty() {
-        text.push_str(&format!("DNSSEC={}\n", o.dnssec));
+    if o.stale_retention_sec > 0 {
+        text.push_str(&format!("StaleRetentionSec={}\n", o.stale_retention_sec));
+    }
+    if !o.refuse_record_types.is_empty() {
+        push_list(&mut text, "RefuseRecordTypes", &o.refuse_record_types);
     }
     Ok(text)
+}
+
+/// Where /etc/resolv.conf links to with `o`.
+fn resolv_target(o: &ResolvedOptions) -> &'static str {
+    if o.stub_listener == "no" {
+        SERVERS_LINK
+    } else {
+        STUB_LINK
+    }
 }
 
 fn io(path: &Path, e: std::io::Error) -> String {
@@ -181,8 +312,9 @@ fn original(path: &Path) -> Result<Original, String> {
         .map_err(|e| io(path, e))
 }
 
-fn is_stub_link(path: &Path) -> bool {
-    std::fs::read_link(path).is_ok_and(|t| t == Path::new(STUB_LINK))
+/// Whether `path` links to `target`.
+fn links_to(path: &Path, target: &str) -> bool {
+    std::fs::read_link(path).is_ok_and(|t| t == Path::new(target))
 }
 
 fn must(sc: &mut dyn Systemctl, args: &[&str]) -> Result<(), String> {
@@ -238,9 +370,10 @@ pub fn apply(o: &ResolvedOptions, root: &Path, sc: &mut dyn Systemctl) -> Result
         must(sc, &["restart", RESOLVED])?;
         done.push(format!("restarted {RESOLVED}"));
     }
-    if !is_stub_link(&resolv) {
-        link(&resolv, Path::new(STUB_LINK))?;
-        done.push(format!("/{RESOLV_CONF} links to {STUB_LINK}"));
+    let target = resolv_target(o);
+    if !links_to(&resolv, target) {
+        link(&resolv, Path::new(target))?;
+        done.push(format!("/{RESOLV_CONF} links to {target}"));
         // (it hands systemd-resolved the network's settings once it sees it)
         sc.run(&["try-reload-or-restart", NETWORK_MANAGER]);
     }
@@ -262,7 +395,8 @@ fn put_back(
         Err(e) => return Err(io(drop_in_path, e)),
     }
     // (someone else may have changed it since: theirs)
-    if is_stub_link(resolv) && state.resolv_conf != Original::Link(STUB_LINK.into()) {
+    let ours = [STUB_LINK, SERVERS_LINK].into_iter().find(|t| links_to(resolv, t));
+    if ours.is_some_and(|t| state.resolv_conf != Original::Link(t.into())) {
         match &state.resolv_conf {
             Original::Missing => std::fs::remove_file(resolv).map_err(|e| io(resolv, e))?,
             Original::Link(target) => link(resolv, target)?,
@@ -347,10 +481,15 @@ mod tests {
     fn opts(servers: &[&str], dot: &str, dnssec: &str) -> ResolvedOptions {
         ResolvedOptions {
             manage: true,
-            servers: servers.iter().map(|s| s.to_string()).collect(),
+            servers: strings(servers),
             dns_over_tls: dot.into(),
             dnssec: dnssec.into(),
+            ..Default::default()
         }
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -385,7 +524,59 @@ mod tests {
     }
 
     #[test]
+    fn domains_and_listeners() {
+        for ok in [
+            "lan",
+            "~.",
+            "~corp.example.",
+            "home.arpa",
+            "_tcp.example",
+            "~xn--caf-dma.test",
+        ] {
+            assert!(valid_domain(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "~",
+            "a..b",
+            "a b",
+            "a\nDNS=1.1.1.1",
+            "café.test",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_domain(bad), "{bad:?}");
+        }
+        for ok in [
+            "192.168.10.10",
+            "2001:db8:0:f102::10",
+            "192.168.10.11:9953",
+            "[2001:db8:0:f102::11]:9953",
+            "tcp:192.168.10.12",
+            "udp:2001:db8:0:f102::12",
+            "tcp:192.168.10.13:9953",
+            "udp:[2001:db8:0:f102::13]:9953",
+        ] {
+            assert!(valid_listener(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "udp:",
+            "sctp:1.2.3.4",
+            "1.2.3.4:0",
+            "[::1]",
+            "[::1]:",
+            "::1:53x",
+            "1.2.3.4 5.6.7.8",
+        ] {
+            assert!(!valid_listener(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn drop_ins() {
+        const HEAD: &str =
+            "# Written by sentryd, from DNS.Resolved in its configuration: change it there.\n[Resolve]\n";
         assert_eq!(
             drop_in(&opts(
                 &["9.9.9.9#dns.quad9.net", "2620:fe::fe#dns.quad9.net"],
@@ -393,16 +584,157 @@ mod tests {
                 "allow-downgrade"
             ))
             .unwrap(),
-            "# Written by sentryd, from DNS.Resolved in its configuration: change it there.\n[Resolve]\n\
-             DNS=9.9.9.9#dns.quad9.net 2620:fe::fe#dns.quad9.net\nDomains=~.\nDNSOverTLS=yes\nDNSSEC=allow-downgrade\n"
+            format!(
+                "{HEAD}DNS=\nDNS=9.9.9.9#dns.quad9.net 2620:fe::fe#dns.quad9.net\nDomains=~.\n\
+                 DNSSEC=allow-downgrade\nDNSOverTLS=yes\n"
+            )
         );
-        assert!(drop_in(&opts(&[], "", "")).unwrap().ends_with("[Resolve]\n"));
-        assert!(drop_in(&opts(&[], "opportunistic", ""))
-            .unwrap()
-            .ends_with("[Resolve]\nDNSOverTLS=opportunistic\n"));
+        assert_eq!(drop_in(&opts(&[], "", "")).unwrap(), HEAD);
+        assert_eq!(
+            drop_in(&opts(&[], "opportunistic", "")).unwrap(),
+            format!("{HEAD}DNSOverTLS=opportunistic\n")
+        );
         assert!(drop_in(&opts(&["x"], "", "")).is_err());
         assert!(drop_in(&opts(&[], "maybe", "")).is_err());
         assert!(drop_in(&opts(&[], "", "true")).is_err());
+
+        // all of them
+        let all = ResolvedOptions {
+            servers_only: false,
+            fallback_servers: Some(strings(&["1.1.1.1#cloudflare-dns.com"])),
+            domains: strings(&["lan", "~corp.example"]),
+            llmnr: "resolve".into(),
+            multicast_dns: "no".into(),
+            cache: "no-negative".into(),
+            cache_from_localhost: "yes".into(),
+            stub_listener: "udp".into(),
+            stub_listener_extra: strings(&["192.168.1.2", "tcp:[fd00::2]:5353"]),
+            read_etc_hosts: "no".into(),
+            resolve_unicast_single_label: "yes".into(),
+            stale_retention_sec: 3600,
+            refuse_record_types: strings(&["AAAA", "TXT"]),
+            ..opts(&["9.9.9.9"], "opportunistic", "no")
+        };
+        assert_eq!(
+            drop_in(&all).unwrap(),
+            format!(
+                "{HEAD}DNS=\nDNS=9.9.9.9\nFallbackDNS=\nFallbackDNS=1.1.1.1#cloudflare-dns.com\n\
+                 Domains=\nDomains=lan ~corp.example\nLLMNR=resolve\nMulticastDNS=no\nDNSSEC=no\n\
+                 DNSOverTLS=opportunistic\nCache=no-negative\nCacheFromLocalhost=yes\nDNSStubListener=udp\n\
+                 DNSStubListenerExtra=\nDNSStubListenerExtra=192.168.1.2\nDNSStubListenerExtra=tcp:[fd00::2]:5353\n\
+                 ReadEtcHosts=no\nResolveUnicastSingleLabel=yes\nStaleRetentionSec=3600\n\
+                 RefuseRecordTypes=\nRefuseRecordTypes=AAAA TXT\n"
+            )
+        );
+        // no fallback servers at all; ~. not twice
+        let with_domains = ResolvedOptions {
+            domains: strings(&["lan"]),
+            ..opts(&["9.9.9.9"], "", "")
+        };
+        assert_eq!(
+            drop_in(&with_domains).unwrap(),
+            format!("{HEAD}DNS=\nDNS=9.9.9.9\nDomains=\nDomains=lan ~.\n")
+        );
+        let none = ResolvedOptions {
+            fallback_servers: Some(Vec::new()),
+            domains: strings(&["~."]),
+            ..opts(&["9.9.9.9"], "", "")
+        };
+        assert_eq!(
+            drop_in(&none).unwrap(),
+            format!("{HEAD}DNS=\nDNS=9.9.9.9\nFallbackDNS=\nDomains=\nDomains=~.\n")
+        );
+
+        for (bad, key) in [
+            (
+                ResolvedOptions {
+                    fallback_servers: Some(strings(&["dns.quad9.net"])),
+                    ..all.clone()
+                },
+                "FallbackServers",
+            ),
+            (
+                ResolvedOptions {
+                    domains: strings(&["a b"]),
+                    ..all.clone()
+                },
+                "Domains",
+            ),
+            (
+                ResolvedOptions {
+                    llmnr: "maybe".into(),
+                    ..all.clone()
+                },
+                "LLMNR",
+            ),
+            (
+                ResolvedOptions {
+                    multicast_dns: "true".into(),
+                    ..all.clone()
+                },
+                "MulticastDNS",
+            ),
+            (
+                ResolvedOptions {
+                    cache: "resolve".into(),
+                    ..all.clone()
+                },
+                "Cache",
+            ),
+            (
+                ResolvedOptions {
+                    cache_from_localhost: "1".into(),
+                    ..all.clone()
+                },
+                "CacheFromLocalhost",
+            ),
+            (
+                ResolvedOptions {
+                    stub_listener: "both".into(),
+                    ..all.clone()
+                },
+                "DNSStubListener",
+            ),
+            (
+                ResolvedOptions {
+                    stub_listener_extra: strings(&["eth0"]),
+                    ..all.clone()
+                },
+                "DNSStubListenerExtra",
+            ),
+            (
+                ResolvedOptions {
+                    read_etc_hosts: "No".into(),
+                    ..all.clone()
+                },
+                "ReadEtcHosts",
+            ),
+            (
+                ResolvedOptions {
+                    resolve_unicast_single_label: "on".into(),
+                    ..all.clone()
+                },
+                "ResolveUnicastSingleLabel",
+            ),
+            (
+                ResolvedOptions {
+                    refuse_record_types: strings(&["aaaa"]),
+                    ..all.clone()
+                },
+                "RefuseRecordTypes",
+            ),
+        ] {
+            let e = drop_in(&bad).unwrap_err();
+            assert!(e.starts_with(&format!("DNS.Resolved.{key}: ")), "{e}");
+        }
+        assert_eq!(
+            drop_in(&ResolvedOptions {
+                cache: "x".into(),
+                ..all
+            })
+            .unwrap_err(),
+            "DNS.Resolved.Cache: \"x\" is not yes, no-negative or no"
+        );
     }
 
     #[test]
@@ -483,7 +815,7 @@ mod tests {
             active: true,
         };
         apply(&opts(&[], "", "yes"), root, &mut sc).unwrap();
-        assert!(is_stub_link(&root.join(RESOLV_CONF)));
+        assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
         apply(&ResolvedOptions::default(), root, &mut sc).unwrap();
         assert_eq!(
             std::fs::read_link(root.join(RESOLV_CONF)).unwrap(),
@@ -500,6 +832,37 @@ mod tests {
             std::fs::read_to_string(root.join(RESOLV_CONF)).unwrap(),
             "nameserver 10.0.0.1\n"
         );
+    }
+
+    #[test]
+    fn without_the_stub_lists_the_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("etc/sentryd")).unwrap();
+        symlink(STUB_LINK, root.join(RESOLV_CONF)).unwrap();
+        let mut sc = Fake {
+            calls: Vec::new(),
+            enabled: true,
+            active: true,
+        };
+        let off = ResolvedOptions {
+            stub_listener: "no".into(),
+            ..opts(&["9.9.9.9"], "", "")
+        };
+        let done = apply(&off, root, &mut sc).unwrap();
+        assert!(
+            done.contains(&format!("/{RESOLV_CONF} links to {SERVERS_LINK}")),
+            "{done:?}"
+        );
+        assert!(links_to(&root.join(RESOLV_CONF), SERVERS_LINK));
+        // on again: the stub
+        apply(&opts(&["9.9.9.9"], "", ""), root, &mut sc).unwrap();
+        assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
+        // off, then no longer managed: as it was (the stub's)
+        apply(&off, root, &mut sc).unwrap();
+        apply(&ResolvedOptions::default(), root, &mut sc).unwrap();
+        assert!(links_to(&root.join(RESOLV_CONF), STUB_LINK));
+        assert!(!root.join(STATE).exists());
     }
 
     #[test]

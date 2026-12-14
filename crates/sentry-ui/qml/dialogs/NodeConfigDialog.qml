@@ -41,8 +41,21 @@ Kirigami.Dialog {
     readonly property bool addressValid: String(dialog.values["Server.Address"] || "").trim().length > 0
     readonly property bool serverChanged: dialog.changedKeys.some(k => k.startsWith("Server.Address") || k.startsWith("Server.Authentication"))
     readonly property bool tls: authCombo.currentValue === "tls-simple" || authCombo.currentValue === "tls-mutual"
-    /// The first of the DNS servers that is not one, if any.
+    /// The first of the DNS servers that is not one, if any (and so on).
     readonly property string badServer: dialog.serverList(dnsServers.text).find(s => !dialog.isServer(s)) || ""
+    readonly property string badFallback: noFallback.checked ? ""
+        : dialog.serverList(fallbackServers.text).find(s => !dialog.isServer(s)) || ""
+    readonly property string badDomain: dialog.serverList(dnsDomains.text).find(s => !dialog.isDomain(s)) || ""
+    readonly property string badListener: dialog.serverList(stubExtra.text).find(s => !dialog.isListener(s)) || ""
+    readonly property string badRecordType: dialog.serverList(refusedTypes.text).find(t => !dialog.isRecordType(t)) || ""
+    /// (not managed, they are kept as they are: the daemon only checks them
+    /// once it manages systemd-resolved, and the fields can't be changed)
+    readonly property bool resolvedValid: !resolvedManage.checked || [dialog.badServer, dialog.badFallback,
+        dialog.badDomain, dialog.badListener, dialog.badRecordType].every(b => b === "")
+    /// systemd-resolved's stub, which the redirected queries go to, does
+    /// not take them all.
+    readonly property bool stubMissing: dnsRedirect.checked && resolvedManage.checked
+        && ["udp", "tcp", "no"].indexOf(stubCombo.currentValue) >= 0
 
     readonly property var monitorMethods: [
         { value: "proc", text: qsTr("/proc") },
@@ -80,6 +93,49 @@ Kirigami.Dialog {
         { value: "allow-downgrade", text: qsTr("When the server supports it") },
         { value: "yes", text: qsTr("Always (no answer otherwise)") }
     ]
+    readonly property var multicastModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("Resolve and answer") },
+        { value: "resolve", text: qsTr("Resolve only") },
+        { value: "no", text: qsTr("No") }
+    ]
+    readonly property var cacheModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("Yes") },
+        { value: "no-negative", text: qsTr("Only the answers found") },
+        { value: "no", text: qsTr("No") }
+    ]
+    readonly property var localCacheModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("Cached") },
+        { value: "no", text: qsTr("Not cached") }
+    ]
+    readonly property var stubModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("UDP and TCP") },
+        { value: "udp", text: qsTr("UDP only") },
+        { value: "tcp", text: qsTr("TCP only") },
+        { value: "no", text: qsTr("Off") }
+    ]
+    readonly property var hostsModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("Read") },
+        { value: "no", text: qsTr("Ignored") }
+    ]
+    readonly property var singleLabelModes: [
+        { value: "", text: qsTr("systemd-resolved's default") },
+        { value: "yes", text: qsTr("Asked to the DNS servers") },
+        { value: "no", text: qsTr("Not asked to them") }
+    ]
+    /// The record types systemd-resolved knows (`resolvectl --type=help`).
+    readonly property var recordTypes: ("A NS MD MF CNAME SOA MB MG MR NULL WKS PTR HINFO MINFO MX TXT RP AFSDB X25 "
+        + "ISDN RT NSAP NSAP-PTR SIG KEY PX GPOS AAAA LOC NXT EID NIMLOC SRV ATMA NAPTR KX CERT A6 DNAME SINK OPT APL "
+        + "DS SSHFP IPSECKEY RRSIG NSEC DNSKEY DHCID NSEC3 NSEC3PARAM TLSA SMIMEA HIP NINFO RKEY TALINK CDS CDNSKEY "
+        + "OPENPGPKEY CSYNC ZONEMD SVCB HTTPS SPF UINFO UID GID UNSPEC NID L32 L64 LP EUI48 EUI64 TKEY TSIG IXFR AXFR "
+        + "MAILB MAILA ANY URI CAA AVC DOA AMTRELAY RESINFO TA DLV").split(" ")
+    /// The settings of systemd-resolved that are lists: a text in the form.
+    readonly property var resolvedLists: ["DNS.Resolved.Servers", "DNS.Resolved.Domains",
+        "DNS.Resolved.DNSStubListenerExtra", "DNS.Resolved.RefuseRecordTypes"]
     readonly property var firewalls: [
         { value: "nftables", text: qsTr("nftables") },
         { value: "iptables", text: qsTr("iptables") },
@@ -101,10 +157,29 @@ Kirigami.Dialog {
             text: applyAll.checked ? qsTr("Apply to All Nodes") : qsTr("Apply")
             icon.name: "dialog-ok-apply"
             enabled: dialog.node !== "" && dialog.configValid && !dialog.busy && dialog.addressValid
-                && dialog.badServer === "" && dialog.changedKeys.length > 0
+                && dialog.resolvedValid && dialog.changedKeys.length > 0
             onTriggered: dialog.apply()
         }
     ]
+
+    /// A line of explanation under a setting. Its width is only a hint: the
+    /// width of a long text on one line would be the form's, and Kirigami's
+    /// FormLayout (6.24) then lays its rows out wider than the dialog, cut.
+    component Hint: PlainLabel {
+        font: Kirigami.Theme.smallFont
+        color: Kirigami.Theme.disabledTextColor
+        wrapMode: Text.Wrap
+        Layout.fillWidth: true
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 22
+    }
+
+    /// What is wrong with a setting, under it.
+    component Problem: PlainLabel {
+        color: Kirigami.Theme.negativeTextColor
+        wrapMode: Text.Wrap
+        Layout.fillWidth: true
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 22
+    }
 
     // ---- JSON helpers -------------------------------------------------------
 
@@ -137,8 +212,45 @@ Kirigami.Dialog {
             return false
         }
         const v4 = m[3]
-        return v4 === undefined || /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(v4)
-            && v4.split(".").every(b => Number(b) <= 255)
+        return v4 === undefined || dialog.isIpv4(v4)
+    }
+
+    function isIpv4(s) {
+        return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(s) && s.split(".").every(b => Number(b) <= 255)
+    }
+
+    function isPort(s) {
+        return /^\d{1,5}$/.test(s) && Number(s) >= 1 && Number(s) <= 65535
+    }
+
+    /// Whether `s` is a domain as systemd-resolved takes them: a name, or
+    /// ~ and a name or "." (all of them).
+    function isDomain(s) {
+        const name = s.startsWith("~") ? s.slice(1) : s
+        if (name === ".") {
+            return s.startsWith("~")
+        }
+        const n = name.endsWith(".") ? name.slice(0, -1) : name
+        return n.length > 0 && n.length <= 253 && n.split(".").every(l => /^[A-Za-z0-9_-]{1,63}$/.test(l))
+    }
+
+    /// Whether `s` is an address the stub can listen on:
+    /// [udp:|tcp:]address[:port], an IPv6 address with a port in brackets.
+    function isListener(s) {
+        const a = s.replace(/^(udp|tcp):/, "")
+        let m = /^\[([0-9A-Fa-f:.]+)\]:(\d+)$/.exec(a)
+        if (m) {
+            return m[1].indexOf(":") >= 0 && dialog.isPort(m[2])
+        }
+        m = /^([0-9.]+)(?::(\d+))?$/.exec(a)
+        if (m) {
+            return dialog.isIpv4(m[1]) && (m[2] === undefined || dialog.isPort(m[2]))
+        }
+        return /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$/.test(a)
+    }
+
+    function isRecordType(t) {
+        return dialog.recordTypes.indexOf(t.toUpperCase()) >= 0
     }
 
     /// Seconds of a Go duration ("15s", "1m30s", "500ms"); NaN if invalid.
@@ -260,9 +372,25 @@ Kirigami.Dialog {
         const resolved = dialog.isObject(dns.Resolved) ? dns.Resolved : {}
         dnsRedirect.checked = dns.Redirect === true
         resolvedManage.checked = resolved.Manage === true
-        dnsServers.text = (Array.isArray(resolved.Servers) ? resolved.Servers : []).join(" ")
+        const list = v => (Array.isArray(v) ? v : []).join(" ")
+        dnsServers.text = list(resolved.Servers)
+        serversOnly.checked = resolved.ServersOnly !== false
+        // missing or null: systemd-resolved's built-in ones; empty: none
+        noFallback.checked = Array.isArray(resolved.FallbackServers) && resolved.FallbackServers.length === 0
+        fallbackServers.text = list(resolved.FallbackServers)
+        dnsDomains.text = list(resolved.Domains)
         setCombo(dotCombo, dialog.dotModes, resolved.DNSOverTLS || "")
         setCombo(dnssecCombo, dialog.dnssecModes, resolved.DNSSEC || "")
+        setCombo(llmnrCombo, dialog.multicastModes, resolved.LLMNR || "")
+        setCombo(mdnsCombo, dialog.multicastModes, resolved.MulticastDNS || "")
+        setCombo(cacheCombo, dialog.cacheModes, resolved.Cache || "")
+        setCombo(localCacheCombo, dialog.localCacheModes, resolved.CacheFromLocalhost || "")
+        staleRetention.value = Math.max(0, Number(resolved.StaleRetentionSec) || 0)
+        setCombo(hostsCombo, dialog.hostsModes, resolved.ReadEtcHosts || "")
+        setCombo(singleLabelCombo, dialog.singleLabelModes, resolved.ResolveUnicastSingleLabel || "")
+        refusedTypes.text = list(resolved.RefuseRecordTypes)
+        setCombo(stubCombo, dialog.stubModes, resolved.DNSStubListener || "")
+        stubExtra.text = list(resolved.DNSStubListenerExtra)
 
         const internal = dialog.isObject(cfg.Internal) ? cfg.Internal : {}
         flushConns.checked = internal.FlushConnsOnStart === true
@@ -289,8 +417,23 @@ Kirigami.Dialog {
             "DNS.Redirect": dnsRedirect.checked,
             "DNS.Resolved.Manage": resolvedManage.checked,
             "DNS.Resolved.Servers": dialog.serverList(dnsServers.text).join(" "),
+            "DNS.Resolved.ServersOnly": serversOnly.checked,
+            // null: systemd-resolved's built-in ones; "": none
+            "DNS.Resolved.FallbackServers": noFallback.checked ? ""
+                : fallbackServers.text.trim() ? dialog.serverList(fallbackServers.text).join(" ") : null,
+            "DNS.Resolved.Domains": dialog.serverList(dnsDomains.text).join(" "),
             "DNS.Resolved.DNSOverTLS": dotCombo.currentValue,
             "DNS.Resolved.DNSSEC": dnssecCombo.currentValue,
+            "DNS.Resolved.LLMNR": llmnrCombo.currentValue,
+            "DNS.Resolved.MulticastDNS": mdnsCombo.currentValue,
+            "DNS.Resolved.Cache": cacheCombo.currentValue,
+            "DNS.Resolved.CacheFromLocalhost": localCacheCombo.currentValue,
+            "DNS.Resolved.StaleRetentionSec": staleRetention.value,
+            "DNS.Resolved.ReadEtcHosts": hostsCombo.currentValue,
+            "DNS.Resolved.ResolveUnicastSingleLabel": singleLabelCombo.currentValue,
+            "DNS.Resolved.RefuseRecordTypes": dialog.serverList(refusedTypes.text).map(t => t.toUpperCase()).join(" "),
+            "DNS.Resolved.DNSStubListener": stubCombo.currentValue,
+            "DNS.Resolved.DNSStubListenerExtra": dialog.serverList(stubExtra.text).join(" "),
             "Rules.Path": rulesPath.text,
             "Rules.EnableChecksums": checksums.checked,
             "Internal.FlushConnsOnStart": flushConns.checked,
@@ -315,8 +458,10 @@ Kirigami.Dialog {
         const cfg = JSON.parse(JSON.stringify(base))
         for (const k of keys) {
             // (a list in the configuration, a text in the form)
-            const v = k === "DNS.Resolved.Servers" ? dialog.serverList(dialog.values[k]) : dialog.values[k]
-            dialog.setPath(cfg, k, v)
+            const v = dialog.values[k]
+            const isList = dialog.resolvedLists.indexOf(k) >= 0
+                || k === "DNS.Resolved.FallbackServers" && v !== null
+            dialog.setPath(cfg, k, isList ? dialog.serverList(v) : v)
         }
         return cfg
     }
@@ -494,12 +639,8 @@ Kirigami.Dialog {
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
-            PlainLabel {
+            Hint {
                 text: qsTr("Applied to new connections while this daemon is not connected to a GUI.")
-                font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
             }
 
             QQC2.ComboBox {
@@ -510,12 +651,8 @@ Kirigami.Dialog {
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
             }
-            PlainLabel {
+            Hint {
                 text: qsTr("eBPF also finds the programs that exit, or start another one, right after sending. If its probes cannot be loaded, the daemon uses /proc and says why.")
-                font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
             }
 
             QQC2.CheckBox {
@@ -709,12 +846,8 @@ Kirigami.Dialog {
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 QQC2.ToolTip.text: qsTr("DNS.Redirect: needs the firewall (nftables or iptables) and systemd-resolved.")
             }
-            PlainLabel {
+            Hint {
                 text: qsTr("A query to another server goes to systemd-resolved instead; one that cannot (over IPv6, or DNS over TLS to another server) is refused. Both are in the daemon's log and in the events.")
-                font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
             }
 
             QQC2.CheckBox {
@@ -725,12 +858,17 @@ Kirigami.Dialog {
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 QQC2.ToolTip.text: qsTr("DNS.Resolved: applied by sentryd-dns.service; see journalctl -u sentryd-dns.")
             }
-            PlainLabel {
-                text: qsTr("The daemon runs systemd-resolved as the system's resolver (/etc/resolv.conf points to it) with these settings. Unchecked, what it changed is put back.")
-                font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
+            Hint {
+                text: qsTr("The daemon runs systemd-resolved as the system's resolver (/etc/resolv.conf points to it) with the settings below, in /etc/systemd/resolved.conf.d/50-sentry.conf. Unchecked, what it changed is put back.")
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: qsTr("systemd-resolved")
+            }
+
+            Hint {
+                text: qsTr("A setting left empty, or to systemd-resolved's default, keeps the one of /etc/systemd/resolved.conf if it has one; one set here replaces it.")
             }
 
             QQC2.TextField {
@@ -740,19 +878,55 @@ Kirigami.Dialog {
                 placeholderText: qsTr("Those of the network")
                 Layout.fillWidth: true
             }
-            PlainLabel {
+            Problem {
                 visible: dialog.badServer !== ""
                 text: qsTr("Not a server: %1").arg(dialog.badServer)
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.Wrap
+            }
+            Hint {
+                text: qsTr("Addresses separated by spaces, each followed if need be by :port, %interface, and #name: the name in the server's certificate, for DNS over TLS (1.1.1.1#cloudflare-dns.com).")
+            }
+            QQC2.CheckBox {
+                id: serversOnly
+                enabled: resolvedManage.checked && dnsServers.text.trim() !== ""
+                text: qsTr("Ask only these servers, not the network's too")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("Domains=~.: these servers answer for every domain. Unchecked, the servers the network gives (DHCP) are asked too.")
+            }
+
+            QQC2.TextField {
+                id: fallbackServers
+                Kirigami.FormData.label: qsTr("Fallback servers:")
+                enabled: resolvedManage.checked && !noFallback.checked
+                placeholderText: noFallback.checked ? qsTr("None") : qsTr("systemd-resolved's built-in ones")
                 Layout.fillWidth: true
             }
-            PlainLabel {
-                text: qsTr("Addresses separated by spaces, each followed if need be by :port, %interface, and #name: the name in the server's certificate, for DNS over TLS (1.1.1.1#cloudflare-dns.com).")
-                font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
-                wrapMode: Text.Wrap
+            Problem {
+                visible: dialog.badFallback !== ""
+                text: qsTr("Not a server: %1").arg(dialog.badFallback)
+            }
+            QQC2.CheckBox {
+                id: noFallback
+                enabled: resolvedManage.checked
+                text: qsTr("None, not even systemd-resolved's built-in ones")
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("The fallback servers (FallbackDNS) are asked only when no other server is known: those built into systemd-resolved are public servers (Cloudflare, Google, Quad9...).")
+            }
+
+            QQC2.TextField {
+                id: dnsDomains
+                Kirigami.FormData.label: qsTr("Domains:")
+                enabled: resolvedManage.checked
+                placeholderText: qsTr("None")
                 Layout.fillWidth: true
+            }
+            Problem {
+                visible: dialog.badDomain !== ""
+                text: qsTr("Not a domain: %1").arg(dialog.badDomain)
+            }
+            Hint {
+                text: qsTr("Search domains, added to the names without a dot (lan). With ~ before it, a domain whose names are asked to the servers above (~corp.example); ~. for every name.")
             }
 
             QQC2.ComboBox {
@@ -773,6 +947,145 @@ Kirigami.Dialog {
                 textRole: "text"
                 valueRole: "value"
                 implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: llmnrCombo
+                Kirigami.FormData.label: qsTr("LLMNR:")
+                enabled: resolvedManage.checked
+                model: dialog.multicastModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: mdnsCombo
+                Kirigami.FormData.label: qsTr("Multicast DNS:")
+                enabled: resolvedManage.checked
+                model: dialog.multicastModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+            Hint {
+                text: qsTr("The names of the local network, without a server: LLMNR (Windows) and Multicast DNS (name.local). Answering gives this computer's name to the others.")
+            }
+
+            QQC2.ComboBox {
+                id: cacheCombo
+                Kirigami.FormData.label: qsTr("Cache:")
+                enabled: resolvedManage.checked
+                model: dialog.cacheModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: localCacheCombo
+                Kirigami.FormData.label: qsTr("Local servers' answers:")
+                enabled: resolvedManage.checked
+                model: dialog.localCacheModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("CacheFromLocalhost: the answers of a server on this computer (127.0.0.1, ::1), which may have its own cache.")
+            }
+
+            RowLayout {
+                Kirigami.FormData.label: qsTr("Stale answers:")
+                enabled: resolvedManage.checked
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.SpinBox {
+                    id: staleRetention
+                    from: 0
+                    to: 2147483647
+                    stepSize: 3600
+                    editable: true
+                    textFromValue: (value, locale) => value === 0 ? qsTr("Not kept") : String(value)
+                    valueFromText: (text, locale) => parseInt(text) || 0
+                }
+                PlainLabel {
+                    text: qsTr("seconds past their lifetime")
+                }
+            }
+            Hint {
+                text: qsTr("Given when the servers don't answer (StaleRetentionSec, systemd 254 or later).")
+            }
+
+            QQC2.ComboBox {
+                id: hostsCombo
+                Kirigami.FormData.label: qsTr("/etc/hosts:")
+                enabled: resolvedManage.checked
+                model: dialog.hostsModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+
+            QQC2.ComboBox {
+                id: singleLabelCombo
+                Kirigami.FormData.label: qsTr("Names without a dot:")
+                enabled: resolvedManage.checked
+                model: dialog.singleLabelModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+                QQC2.ToolTip.visible: hovered
+                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                QQC2.ToolTip.text: qsTr("ResolveUnicastSingleLabel: by default, a name without a dot (router) is not sent to the DNS servers, which may not be yours; LLMNR, /etc/hosts and the search domains still resolve it.")
+            }
+
+            QQC2.TextField {
+                id: refusedTypes
+                Kirigami.FormData.label: qsTr("Refused record types:")
+                enabled: resolvedManage.checked
+                placeholderText: qsTr("None")
+                Layout.fillWidth: true
+            }
+            Problem {
+                visible: dialog.badRecordType !== ""
+                text: qsTr("Not a record type: %1").arg(dialog.badRecordType)
+            }
+            Hint {
+                text: qsTr("The queries for these types get no answer: AAAA TXT... (RefuseRecordTypes, systemd 258 or later).")
+            }
+
+            QQC2.ComboBox {
+                id: stubCombo
+                Kirigami.FormData.label: qsTr("Stub listener:")
+                enabled: resolvedManage.checked
+                model: dialog.stubModes
+                textRole: "text"
+                valueRole: "value"
+                implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            }
+            Problem {
+                visible: dialog.stubMissing
+                text: stubCombo.currentValue === "no"
+                    ? qsTr("The DNS queries can't be sent to systemd-resolved without its stub: they won't be.")
+                    : qsTr("The DNS queries sent to systemd-resolved need its stub for UDP and TCP: the others fail.")
+            }
+            Hint {
+                text: qsTr("127.0.0.53, where /etc/resolv.conf sends the programs. Off, /etc/resolv.conf lists the servers themselves: the programs that read it ask them without systemd-resolved.")
+            }
+
+            QQC2.TextField {
+                id: stubExtra
+                Kirigami.FormData.label: qsTr("Also listen on:")
+                enabled: resolvedManage.checked
+                placeholderText: qsTr("Nothing more")
+                Layout.fillWidth: true
+            }
+            Problem {
+                visible: dialog.badListener !== ""
+                text: qsTr("Not an address: %1").arg(dialog.badListener)
+            }
+            Hint {
+                text: qsTr("Addresses separated by spaces, as [udp:|tcp:]address[:port], an IPv6 address with a port in brackets (192.168.1.2, tcp:[fd00::2]:5353): to answer other computers.")
             }
 
             Kirigami.Separator {

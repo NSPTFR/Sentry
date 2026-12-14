@@ -127,8 +127,9 @@ pub struct DnsOptions {
 }
 
 /// systemd-resolved's settings, when the daemon manages it
-/// (`dns::manage`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// (`dns::manage`): those of resolved.conf. An empty one (`""`, an empty
+/// list) is not set, and keeps systemd-resolved's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct ResolvedOptions {
     /// Runs systemd-resolved, as the system's resolver (its stub in
@@ -138,12 +139,89 @@ pub struct ResolvedOptions {
     /// None: those of the network.
     #[serde(deserialize_with = "null_default")]
     pub servers: Vec<String>,
-    /// `no`, `opportunistic` or `yes` (`DNSOverTLS=`); empty: its default.
-    #[serde(rename = "DNSOverTLS")]
+    /// Only `servers` are asked, not the network's too (`Domains=~.`).
+    /// True by default.
+    pub servers_only: bool,
+    /// The servers asked when no other is known (`FallbackDNS=`). Missing
+    /// or null: systemd-resolved's built-in ones; empty: none.
+    pub fallback_servers: Option<Vec<String>>,
+    /// Search domains, and with `~`, domains whose queries go to `servers`
+    /// first (`Domains=`).
+    #[serde(deserialize_with = "null_default")]
+    pub domains: Vec<String>,
+    /// `no`, `opportunistic` or `yes` (`DNSOverTLS=`).
+    #[serde(rename = "DNSOverTLS", deserialize_with = "null_default")]
     pub dns_over_tls: String,
-    /// `no`, `allow-downgrade` or `yes` (`DNSSEC=`); empty: its default.
-    #[serde(rename = "DNSSEC")]
+    /// `no`, `allow-downgrade` or `yes` (`DNSSEC=`).
+    #[serde(rename = "DNSSEC", deserialize_with = "null_default")]
     pub dnssec: String,
+    /// `yes`, `resolve` or `no` (`LLMNR=`).
+    #[serde(rename = "LLMNR", deserialize_with = "null_default")]
+    pub llmnr: String,
+    /// `yes`, `resolve` or `no` (`MulticastDNS=`).
+    #[serde(rename = "MulticastDNS", deserialize_with = "null_default")]
+    pub multicast_dns: String,
+    /// `yes`, `no-negative` or `no` (`Cache=`).
+    #[serde(deserialize_with = "null_default")]
+    pub cache: String,
+    /// `yes` or `no` (`CacheFromLocalhost=`).
+    #[serde(deserialize_with = "null_default")]
+    pub cache_from_localhost: String,
+    /// `yes`, `udp`, `tcp` or `no` (`DNSStubListener=`). With `no`,
+    /// /etc/resolv.conf lists the servers themselves.
+    #[serde(rename = "DNSStubListener", deserialize_with = "null_default")]
+    pub stub_listener: String,
+    /// More addresses the stub listens on (`DNSStubListenerExtra=`):
+    /// `[udp:|tcp:]address[:port]`, an IPv6 address with a port in
+    /// brackets.
+    #[serde(rename = "DNSStubListenerExtra", deserialize_with = "null_default")]
+    pub stub_listener_extra: Vec<String>,
+    /// `yes` or `no` (`ReadEtcHosts=`).
+    #[serde(deserialize_with = "null_default")]
+    pub read_etc_hosts: String,
+    /// `yes` or `no` (`ResolveUnicastSingleLabel=`).
+    #[serde(deserialize_with = "null_default")]
+    pub resolve_unicast_single_label: String,
+    /// How long answers are kept past their TTL, to answer when the
+    /// servers don't (`StaleRetentionSec=`, systemd 254); 0: not set.
+    #[serde(deserialize_with = "null_default")]
+    pub stale_retention_sec: u64,
+    /// Record types whose queries are refused (`RefuseRecordTypes=`,
+    /// systemd 258): `AAAA`, `TXT`...
+    #[serde(deserialize_with = "null_default")]
+    pub refuse_record_types: Vec<String>,
+}
+
+impl Default for ResolvedOptions {
+    fn default() -> Self {
+        ResolvedOptions {
+            manage: false,
+            servers: Vec::new(),
+            servers_only: true,
+            fallback_servers: None,
+            domains: Vec::new(),
+            dns_over_tls: String::new(),
+            dnssec: String::new(),
+            llmnr: String::new(),
+            multicast_dns: String::new(),
+            cache: String::new(),
+            cache_from_localhost: String::new(),
+            stub_listener: String::new(),
+            stub_listener_extra: Vec::new(),
+            read_etc_hosts: String::new(),
+            resolve_unicast_single_label: String::new(),
+            stale_retention_sec: 0,
+            refuse_record_types: Vec::new(),
+        }
+    }
+}
+
+impl ResolvedOptions {
+    /// Whether the daemon turns systemd-resolved's stub off: nothing
+    /// listens on 127.0.0.53.
+    pub fn stub_off(&self) -> bool {
+        self.manage && self.stub_listener == "no"
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -255,8 +333,35 @@ mod tests {
             (c.dns.resolved.dns_over_tls.as_str(), c.dns.resolved.dnssec.as_str()),
             ("yes", "allow-downgrade")
         );
-        let c = Config::parse(r#"{"DNS":{"Resolved":{"Servers":null}}}"#).unwrap();
+        assert!(c.dns.resolved.servers_only && c.dns.resolved.fallback_servers.is_none());
+        let c = Config::parse(r#"{"DNS":{"Resolved":{"Servers":null,"FallbackServers":null,"Cache":null}}}"#).unwrap();
         assert_eq!(c.dns, DnsOptions::default());
+
+        let c = Config::parse(
+            r#"{"DNS":{"Resolved":{"Manage":true,"ServersOnly":false,"FallbackServers":[],
+                "Domains":["lan","~corp.example"],"LLMNR":"resolve","MulticastDNS":"no",
+                "Cache":"no-negative","CacheFromLocalhost":"yes","DNSStubListener":"no",
+                "DNSStubListenerExtra":["udp:192.168.1.2"],"ReadEtcHosts":"no",
+                "ResolveUnicastSingleLabel":"yes","StaleRetentionSec":86400,
+                "RefuseRecordTypes":["AAAA"]}}}"#,
+        )
+        .unwrap();
+        let r = &c.dns.resolved;
+        assert!(!r.servers_only && r.stub_off());
+        assert_eq!(r.fallback_servers.as_deref(), Some(&[][..]));
+        assert_eq!(r.domains, ["lan", "~corp.example"]);
+        assert_eq!(
+            [&r.llmnr, &r.multicast_dns, &r.cache, &r.cache_from_localhost],
+            ["resolve", "no", "no-negative", "yes"]
+        );
+        assert_eq!(r.stub_listener_extra, ["udp:192.168.1.2"]);
+        assert_eq!([&r.read_etc_hosts, &r.resolve_unicast_single_label], ["no", "yes"]);
+        assert_eq!(
+            (r.stale_retention_sec, r.refuse_record_types.as_slice()),
+            (86400, &["AAAA".to_string()][..])
+        );
+        // as it was written
+        assert_eq!(Config::parse(&serde_json::to_string(&c).unwrap()).unwrap(), c);
     }
 
     #[test]
