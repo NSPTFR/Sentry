@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+# The jobs only read the repository: whoever's push or pull request runs
+# them, their token can change nothing (the caches and the uploaded
+# screenshots go through the Actions runtime's own token).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # The Rust that builds, lints and tests: a fixed release, so that a new one
