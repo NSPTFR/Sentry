@@ -73,7 +73,11 @@ The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
   live system monitor, sockets view, systemd-resolved's state and process
   details.
 - **System firewall:** the nftables configuration of each node (policies,
-  chains, rules).
+  chains, rules). Denying inbound connections still lets in local and
+  established ones, and the DHCP, DHCPv6 and DNS requests of libvirt's
+  virtual machines (from the `virbr*` bridges, to the dnsmasq of their
+  network): in nftables, an accept in another table, such as libvirt's
+  own, cannot undo the drop of Sentry's chain.
 - **Desktop integration:** Plasma system tray (StatusNotifierItem), desktop
   notifications, autostart, single instance, and the Plasma style when
   running on KDE.

@@ -218,12 +218,19 @@ Kirigami.ScrollablePage {
 
     // Policy profiles: the drop profiles add helper rules, with
     // fixed UUIDs, so that applying them again changes nothing.
-    function profileRule(uuid, description, statement) {
+    function profileRule(uuid, description, ...statements) {
         return {
             Table: "", Chain: "", UUID: uuid, Enabled: true, Position: "0", Description: description,
-            Parameters: "", Expressions: [{ Statement: statement }], Target: "accept", TargetParameters: ""
+            Parameters: "", Expressions: statements.map(s => ({ Statement: s })), Target: "accept", TargetParameters: ""
         }
     }
+    // The virtual machines of libvirt's networks get their address and
+    // their names from the dnsmasq of their network, on the host: their
+    // DHCP requests and DNS queries are connections opened to it, through
+    // the network's bridge (virbr0, virbr1...). In nftables a drop is
+    // final, so the accept rules libvirt could add in its own table would
+    // not let them through this chain's drop policy.
+    readonly property var libvirtBridges: ({ Op: "", Name: "iifname", Values: [{ Key: "virbr*", Value: "" }] })
     function profile(name, type, hook, policy, rules) {
         return { Name: name, Table: "sentry", Family: "inet", Priority: "", Type: type, Hook: hook, Policy: policy, Rules: rules }
     }
@@ -234,7 +241,15 @@ Kirigami.ScrollablePage {
             { Op: "", Name: "iifname", Values: [{ Key: "lo", Value: "" }] }),
         page.profileRule("profile-drop-inbound-e1fc1a1c-c21c-11ec-9a2a-3c970e298b0c",
             "[profile-drop-inbound] allow established,related connections",
-            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "related" }, { Key: "state", Value: "established" }] })
+            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "related" }, { Key: "state", Value: "established" }] }),
+        page.profileRule("profile-drop-inbound-c71cb936-403d-49fd-abee-9e73948413d2",
+            "[profile-drop-inbound] allow DHCP, DHCPv6 and DNS from libvirt's virtual machines",
+            page.libvirtBridges,
+            { Op: "", Name: "udp", Values: [{ Key: "dport", Value: "53,67,547" }] }),
+        page.profileRule("profile-drop-inbound-d0cf28e5-795d-46e3-88b5-1fda785b5763",
+            "[profile-drop-inbound] allow DNS over TCP from libvirt's virtual machines",
+            page.libvirtBridges,
+            { Op: "", Name: "tcp", Values: [{ Key: "dport", Value: "53" }] })
     ])
     readonly property var profileAcceptOutput: page.profile("accept-mangle-output", "mangle", "output", "accept", [])
     readonly property var profileDropOutput: page.profile("drop-mangle-output", "mangle", "output", "drop", [
@@ -1578,7 +1593,7 @@ Kirigami.ScrollablePage {
 
                         PolicyBox {
                             title: qsTr("Inbound connections")
-                            explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed.")
+                            explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed, and so are the DHCP and DNS requests of libvirt's virtual machines (from the virbr* bridges).")
                             missing: qsTr("Error getting the INPUT chain policy: the node has no inbound filter chain.")
                             policy: page.pendingIn || page.inPolicy
                             editable: !page.readOnly && page.policiesEditable && page.pendingIn.length === 0
