@@ -231,6 +231,13 @@ Kirigami.ScrollablePage {
     // final, so the accept rules libvirt could add in its own table would
     // not let them through this chain's drop policy.
     readonly property var libvirtBridges: ({ Op: "", Name: "iifname", Values: [{ Key: "virbr*", Value: "" }] })
+    // IPv6's neighbour and router discovery, and its multicast listener
+    // messages (RFC 4890, 4.4.1): conntrack does not track them, so they
+    // are never established, and the drop policy dropped them. Without
+    // them a host finds neither its router nor its neighbours over IPv6.
+    function icmpv6(types) {
+        return { Op: "", Name: "icmpv6", Values: [{ Key: "type", Value: types }] }
+    }
     function profile(name, type, hook, policy, rules) {
         return { Name: name, Table: "sentry", Family: "inet", Priority: "", Type: type, Hook: hook, Policy: policy, Rules: rules }
     }
@@ -242,6 +249,9 @@ Kirigami.ScrollablePage {
         page.profileRule("profile-drop-inbound-e1fc1a1c-c21c-11ec-9a2a-3c970e298b0c",
             "[profile-drop-inbound] allow established,related connections",
             { Op: "", Name: "ct", Values: [{ Key: "state", Value: "related" }, { Key: "state", Value: "established" }] }),
+        page.profileRule("profile-drop-inbound-c42fff6a-b292-45ce-a857-7bf17a667ffd",
+            "[profile-drop-inbound] allow IPv6 neighbour and router discovery, and multicast listener queries",
+            page.icmpv6("nd-router-solicit,nd-router-advert,nd-neighbor-solicit,nd-neighbor-advert,mld-listener-query")),
         page.profileRule("profile-drop-inbound-c71cb936-403d-49fd-abee-9e73948413d2",
             "[profile-drop-inbound] allow DHCP, DHCPv6 and DNS from libvirt's virtual machines",
             page.libvirtBridges,
@@ -255,7 +265,11 @@ Kirigami.ScrollablePage {
     readonly property var profileDropOutput: page.profile("drop-mangle-output", "mangle", "output", "drop", [
         page.profileRule("profile-drop-outbound-e1fc1a1c-c21c-11ec-9a2a-3c970e298b0c",
             "[profile-drop-outbound] allow established,related connections",
-            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "established,related" }] })
+            { Op: "", Name: "ct", Values: [{ Key: "state", Value: "established,related" }] }),
+        page.profileRule("profile-drop-outbound-eff405af-4655-485b-a274-0d2d4dd7d868",
+            "[profile-drop-outbound] allow IPv6 neighbour and router discovery, and multicast listener reports",
+            page.icmpv6("nd-router-solicit,nd-router-advert,nd-neighbor-solicit,nd-neighbor-advert,"
+                + "mld-listener-report,mld-listener-done,mld2-listener-report"))
     ])
 
     // ---- configuration helpers ------------------------------------------------------
@@ -1593,7 +1607,7 @@ Kirigami.ScrollablePage {
 
                         PolicyBox {
                             title: qsTr("Inbound connections")
-                            explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed, and so are the DHCP and DNS requests of libvirt's virtual machines (from the virbr* bridges).")
+                            explanation: qsTr("Connections other hosts open to this one. When denied, local and established connections are still allowed, and so are IPv6's neighbour discovery and the DHCP and DNS requests of libvirt's virtual machines (from the virbr* bridges).")
                             missing: qsTr("Error getting the INPUT chain policy: the node has no inbound filter chain.")
                             policy: page.pendingIn || page.inPolicy
                             editable: !page.readOnly && page.policiesEditable && page.pendingIn.length === 0

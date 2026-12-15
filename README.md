@@ -77,7 +77,10 @@ The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
   established ones, and the DHCP, DHCPv6 and DNS requests of libvirt's
   virtual machines (from the `virbr*` bridges, to the dnsmasq of their
   network): in nftables, an accept in another table, such as libvirt's
-  own, cannot undo the drop of Sentry's chain.
+  own, cannot undo the drop of Sentry's chain. Denying inbound or outbound
+  connections still lets through IPv6's neighbour and router discovery
+  and its multicast listener messages, which conntrack does not track:
+  without them, IPv6 stops working.
 - **Desktop integration:** Plasma system tray (StatusNotifierItem), desktop
   notifications, autostart, single instance, and the Plasma style when
   running on KDE.
