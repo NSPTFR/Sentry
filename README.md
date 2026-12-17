@@ -66,12 +66,14 @@ The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
   countdown with a default answer complete it.
 - **Events:** a live view of connections, with statistics by host,
   application, address, port, user and protocol, each opening the matching
-  events.
+  events. The names the DNS server blocks are there too, denied by the
+  rule `dns-blocked-by-server` (protocol DNS, address 0.0.0.0 or ::).
 - **Rules:** manage rules on every node; create, edit, duplicate,
   enable/disable, apply to other nodes, import and export as JSON files.
 - **Nodes:** per-daemon status, configuration, interception pause/resume,
-  live system monitor, sockets view, systemd-resolved's state and process
-  details.
+  live system monitor, sockets view, systemd-resolved's state, the DNS
+  names answered (resolved or blocked by the server, filtered by state)
+  and process details.
 - **System firewall:** the nftables configuration of each node (policies,
   chains, rules). Denying inbound connections still lets in local and
   established ones, and the DHCP, DHCPv6 and DNS requests of libvirt's
