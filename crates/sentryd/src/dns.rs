@@ -13,6 +13,10 @@
 //! systemd-resolved also tells the daemon what it resolves ([`resolved`]):
 //! the programs that ask it through nss-resolve (varlink, no DNS packet)
 //! and its answers over DNS over TLS have no packet to learn from.
+//!
+//! What an answer said of the name asked goes to [`names`]: the names
+//! resolved, and those the server blocks (it answers 0.0.0.0 or ::, which
+//! name no address: none is remembered).
 
 use crate::packet::{self, ParsedPacket};
 use parking_lot::{Mutex, RwLock};
@@ -23,6 +27,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub mod manage;
+pub mod names;
 pub mod redirect;
 pub mod resolved;
 pub mod status;
@@ -46,9 +51,12 @@ fn tick() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Remembers that `ip` was given for `name`.
+/// Remembers that `ip` was given for `name`. Not 0.0.0.0 nor ::, what a
+/// server that blocks a name answers: they are no host's (a connection to
+/// them goes to this host's loopback), and each blocked name would take
+/// them from the last one.
 fn remember(names: &mut HashMap<IpAddr, Entry>, ip: IpAddr, name: &Arc<str>) {
-    if ip.is_loopback() {
+    if ip.is_loopback() || ip.is_unspecified() {
         return;
     }
     if names.len() >= MAX_ENTRIES && !names.contains_key(&ip) {
@@ -183,13 +191,25 @@ pub fn from_dns_port(pkt: &ParsedPacket) -> bool {
     pkt.proto == packet::IPPROTO_UDP && pkt.src_port == 53
 }
 
+/// What a packet from the DNS port was.
+#[derive(Debug, PartialEq)]
+pub enum Response {
+    /// Not a DNS response.
+    No,
+    /// One that taught nothing: not from a resolver of the system to this
+    /// host, or without addresses for its question.
+    Unused,
+    /// One, and what it said of its question.
+    Learned(names::Outcome),
+}
+
 /// If `pkt`, queued on its way in, is a DNS response (UDP source port 53,
-/// QR bit set), learns from it what it may teach and returns true.
+/// QR bit set), learns from it what it may teach, and says what it was.
 /// `replier` is the host that really sent it, if it answers this host
 /// (`netfilter::Conntrack::replier`): only the system's resolvers are
 /// believed. Anything else from that port (a query sent from port 53,
 /// another protocol) is not a response.
-pub fn track_answers(raw: &[u8], pkt: &ParsedPacket, replier: Option<IpAddr>) -> bool {
+pub fn track_answers(raw: &[u8], pkt: &ParsedPacket, replier: Option<IpAddr>) -> Response {
     track_answers_from(raw, pkt, replier, is_resolver)
 }
 
@@ -198,33 +218,36 @@ fn track_answers_from(
     pkt: &ParsedPacket,
     replier: Option<IpAddr>,
     is_resolver: impl Fn(&IpAddr) -> bool,
-) -> bool {
+) -> Response {
     if !from_dns_port(pkt) {
-        return false;
+        return Response::No;
     }
     let Some(msg) = Message::parse(pkt.payload(raw)).filter(|m| m.response) else {
-        return false;
+        return Response::No;
     };
     match replier {
         Some(r) if is_resolver(&r) => {
             if r != pkt.src {
                 crate::debug!("DNS answer showing {} as its source, sent by {} (NAT)", pkt.src, r);
             }
-            learn(&msg, &mut NAMES.write());
+            if let Some(o) = learn(&msg, &mut NAMES.write()) {
+                return Response::Learned(o);
+            }
         }
         Some(r) => crate::debug!("DNS answer from {}, not a resolver of the system: not used", r),
         None => crate::debug!("DNS answer from {}, to no query of this host: not used", pkt.src),
     }
-    true
+    Response::Unused
 }
 
 /// Remembers the addresses the question of `msg` resolved to, through its
-/// CNAME chain, under the question's name. The other records are not about
-/// what was asked: a server answering for its own zone does not get to name
-/// the addresses of another one.
-fn learn(msg: &Message, names: &mut HashMap<IpAddr, Entry>) {
+/// CNAME chain, under the question's name, and returns them (none: no
+/// outcome). The other records are not about what was asked: a server
+/// answering for its own zone does not get to name the addresses of
+/// another one.
+fn learn(msg: &Message, names: &mut HashMap<IpAddr, Entry>) -> Option<names::Outcome> {
     let [question] = msg.questions.as_slice() else {
-        return;
+        return None;
     };
     let mut chain: Vec<&str> = vec![question];
     let on_chain = |chain: &[&str], n: &str| chain.iter().any(|c| c.eq_ignore_ascii_case(n));
@@ -235,18 +258,27 @@ fn learn(msg: &Message, names: &mut HashMap<IpAddr, Entry>) {
         });
         match next {
             Some(target) if chain.len() <= MAX_CNAME_CHAIN => chain.push(target),
-            Some(_) => return,
+            Some(_) => return None,
             None => break,
         }
     }
     let name: Arc<str> = Arc::from(question.as_str());
+    let mut addresses = Vec::new();
     for a in msg.answers.iter().filter(|a| on_chain(&chain, &a.name)) {
-        match a.data {
-            RData::A(ip) => remember(names, IpAddr::V4(ip), &name),
-            RData::Aaaa(ip) => remember(names, IpAddr::V6(ip).to_canonical(), &name),
-            _ => {}
+        let ip = match a.data {
+            RData::A(ip) => IpAddr::V4(ip),
+            RData::Aaaa(ip) => IpAddr::V6(ip).to_canonical(),
+            _ => continue,
+        };
+        remember(names, ip, &name);
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
         }
     }
+    (!addresses.is_empty()).then(|| names::Outcome {
+        name: question.clone(),
+        addresses,
+    })
 }
 
 /// The name an outgoing DNS query asks for: one question, not a response.
@@ -417,10 +449,15 @@ mod tests {
     }
 
     /// Tracks `msg` as received from `from` port 53, sent by `replier`.
-    fn track(msg: &[u8], from: [u8; 4], replier: Option<[u8; 4]>) -> bool {
+    fn tracked(msg: &[u8], from: [u8; 4], replier: Option<[u8; 4]>) -> Response {
         let raw = udp4(from, 53, [10, 0, 0, 2], 5555, msg);
         let pkt = crate::packet::parse(&raw).unwrap();
         track_answers_from(&raw, &pkt, replier.map(IpAddr::from), resolver)
+    }
+
+    /// Whether `msg` is a response.
+    fn track(msg: &[u8], from: [u8; 4], replier: Option<[u8; 4]>) -> bool {
+        tracked(msg, from, replier) != Response::No
     }
 
     fn known(ip: &str) -> String {
@@ -429,6 +466,7 @@ mod tests {
 
     enum Rd {
         A([u8; 4]),
+        Aaaa([u8; 16]),
         Cname(String),
     }
 
@@ -457,6 +495,7 @@ mod tests {
             m.extend(encode_name(name));
             let (rtype, rdata) = match data {
                 Rd::A(ip) => (1u16, ip.to_vec()),
+                Rd::Aaaa(ip) => (28, ip.to_vec()),
                 Rd::Cname(target) => (5, encode_name(target)),
             };
             m.extend_from_slice(&rtype.to_be_bytes());
@@ -543,12 +582,63 @@ mod tests {
         let raw = udp4(RESOLVER, 53, [10, 0, 0, 2], 5555, &query);
         let pkt = crate::packet::parse(&raw).unwrap();
         assert!(from_dns_port(&pkt));
-        assert!(!track_answers_from(&raw, &pkt, Some(RESOLVER.into()), resolver));
+        assert_eq!(
+            track_answers_from(&raw, &pkt, Some(RESOLVER.into()), resolver),
+            Response::No
+        );
         // a response from another port is not one either
         let raw = udp4(RESOLVER, 5353, [10, 0, 0, 2], 5555, &response());
         let pkt = crate::packet::parse(&raw).unwrap();
         assert!(!from_dns_port(&pkt));
-        assert!(!track_answers_from(&raw, &pkt, Some(RESOLVER.into()), resolver));
+        assert_eq!(
+            track_answers_from(&raw, &pkt, Some(RESOLVER.into()), resolver),
+            Response::No
+        );
+    }
+
+    /// What an answer says of its question: the addresses, through its
+    /// CNAME chain, or that the server blocks the name (0.0.0.0, ::),
+    /// whose addresses name nothing.
+    #[test]
+    fn outcomes() {
+        let learned = |r: Response| match r {
+            Response::Learned(o) => o,
+            other => panic!("not learned: {other:?}"),
+        };
+        let o = learned(tracked(&response(), RESOLVER, Some(RESOLVER)));
+        assert_eq!(o.name, "www.example.org");
+        assert_eq!(o.addresses, [IpAddr::from([93, 184, 216, 34])]);
+        assert!(!o.blocked());
+
+        for (name, rd) in [("ads.test", Rd::A([0; 4])), ("ads6.test", Rd::Aaaa([0; 16]))] {
+            let msg = message(true, &[name], &[(name, rd)]);
+            let o = learned(tracked(&msg, RESOLVER, Some(RESOLVER)));
+            assert_eq!(o.name, name);
+            assert!(o.blocked(), "{name}");
+        }
+        assert_eq!(known("0.0.0.0"), "");
+        assert_eq!(known("::"), "");
+        // through a CNAME, under the question's name
+        let msg = message(
+            true,
+            &["track.shop.test"],
+            &[
+                ("track.shop.test", Rd::Cname("cloaked.tracker.test".into())),
+                ("cloaked.tracker.test", Rd::A([0; 4])),
+            ],
+        );
+        let o = learned(tracked(&msg, RESOLVER, Some(RESOLVER)));
+        assert_eq!((o.name.as_str(), o.blocked()), ("track.shop.test", true));
+
+        // nothing learned: no address, or not believed
+        let empty = message(true, &["none.test"], &[("none.test", Rd::Cname("x.test".into()))]);
+        assert_eq!(tracked(&empty, RESOLVER, Some(RESOLVER)), Response::Unused);
+        let blocked = message(true, &["ads.test"], &[("ads.test", Rd::A([0; 4]))]);
+        assert_eq!(
+            tracked(&blocked, [203, 0, 113, 9], Some([203, 0, 113, 9])),
+            Response::Unused
+        );
+        assert_eq!(tracked(&blocked, RESOLVER, None), Response::Unused);
     }
 
     #[test]

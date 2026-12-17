@@ -107,6 +107,47 @@ fn conn(i: usize) -> pb::Connection {
     }
 }
 
+/// The event of a name the DNS server blocked (0.0.0.0): the program that
+/// asked, or systemd-resolved when the daemon read it from its monitor.
+fn blocked_name(i: usize, now: chrono::DateTime<chrono::Utc>) -> pb::Event {
+    let asker = i % 8 == 1;
+    let mut c = if asker {
+        conn(0)
+    } else {
+        pb::Connection {
+            process_id: 640,
+            process_path: "/usr/lib/systemd/systemd-resolved".into(),
+            process_args: vec!["/usr/lib/systemd/systemd-resolved".into()],
+            process_cwd: "/".into(),
+            user_id: 977,
+            ..Default::default()
+        }
+    };
+    c.protocol = "dns".into();
+    c.dst_host = if asker {
+        "ads.example.net"
+    } else {
+        "telemetry.example.com"
+    }
+    .into();
+    c.dst_ip = "0.0.0.0".into();
+    c.dst_port = 0;
+    // the program's socket, which asked the stub
+    c.src_ip = if asker { "127.0.0.1" } else { "0.0.0.0" }.into();
+    pb::Event {
+        time: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        unixnano: now.timestamp_nanos_opt().unwrap_or(0) + 10,
+        rule: Some(pb::Rule {
+            name: "dns-blocked-by-server".into(),
+            description: "The DNS server answered 0.0.0.0 or :: for this name: it blocks it".into(),
+            action: "deny".into(),
+            duration: "always".into(),
+            ..Default::default()
+        }),
+        connection: Some(c),
+    }
+}
+
 /// An alert the GUI stores (without a desktop notification).
 fn alert(t: pb::alert::Type, p: pb::alert::Priority, w: pb::alert::What, text: &str) -> pb::Alert {
     pb::Alert {
@@ -182,6 +223,18 @@ fn task_reply(name: &str, tick: u64) -> String {
                                             "totalFailedResponses": 2, "totalFailedResponsesServedStale": 0},
                            "cache": {"size": 312, "hits": 980 + tick, "misses": 540}, "dnssec": {"secure": 230, "insecure": 800, "bogus": 0, "indeterminate": 3}}})
         .to_string(),
+        "dns-monitor" => {
+            let now = chrono::Utc::now().timestamp() as u64;
+            json!({"Following": true, "Names": [
+                {"Name": "ads.example.net", "State": "blocked", "Resolved": 0, "Blocked": 12 + tick, "First": now - 3000, "Last": now - 2, "Addresses": []},
+                {"Name": "www.kde.org", "State": "resolved", "Resolved": 8, "Blocked": 0, "First": now - 2500, "Last": now - 5,
+                 "Addresses": ["198.51.100.10", "2001:db8::10"]},
+                {"Name": "telemetry.example.com", "State": "blocked", "Resolved": 3, "Blocked": 41, "First": now - 90_000, "Last": now - 30, "Addresses": ["203.0.113.40"]},
+                {"Name": "api.github.com", "State": "resolved", "Resolved": 21, "Blocked": 0, "First": now - 3500, "Last": now - 60, "Addresses": ["140.82.121.6"]},
+                {"Name": "connectivity-check.ubuntu.com", "State": "resolved", "Resolved": 2, "Blocked": 0, "First": now - 90_000, "Last": now - 86_400,
+                 "Addresses": ["203.0.113.5", "203.0.113.6", "2001:db8::5"]}]})
+            .to_string()
+        }
         _ => json!({"Table": [
             {"Socket": {"ID": {"SourcePort": 40001, "DestinationPort": 443, "Source": "192.168.1.23", "Destination": "198.51.100.10", "Interface": 0, "Cookie": [1, 2]},
                         "Family": 2, "State": 1, "UID": 1000, "INode": 123456, "Timer": 0, "Retrans": 0, "Expires": 0, "RQueue": 0, "WQueue": 0},
@@ -326,7 +379,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 })
                 .collect::<Vec<pb::Event>>();
-            for e in &events {
+            // now and then, a name the DNS server blocks (dns-blocked-by-server)
+            let mut events = events;
+            if i % 4 == 1 {
+                events.push(blocked_name(i, now));
+            }
+            for e in events
+                .iter()
+                .filter(|e| e.connection.as_ref().is_some_and(|c| c.protocol != "dns"))
+            {
                 let c = e.connection.as_ref().expect("a connection");
                 // a few more connections than events: rule misses
                 for (map, key) in [

@@ -612,6 +612,8 @@ Kirigami.ApplicationWindow {
         { name: "ProcessDetailsPage", run: () => root.pushPage("ProcessDetailsPage", { node: "unix:/local", pid: 1 }) },
         { name: "NetstatPage", run: () => root.pushPage("NetstatPage", { node: "unix:/local" }) },
         { name: "ResolvedPage", run: () => root.pushPage("ResolvedPage", { node: "unix:/local" }) },
+        { name: "DnsNamesPage", run: () => root.pushPage("DnsNamesPage", { node: "unix:/local" }) },
+        { name: "DnsNamesPage-blocked", run: () => root.pushPage("DnsNamesPage", { node: "unix:/local", stateFilter: "blocked" }) },
         { name: "PromptWindow", window: () => promptWindow, run: () => promptWindow.showPrompt(promptWindow.samplePrompt()) },
         { name: "PromptClosed", run: () => promptWindow.close() },
         { name: "EventsPage-dialogs", run: () => root.showPage("EventsPage", { selftest: true }) },

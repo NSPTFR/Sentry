@@ -155,8 +155,16 @@ impl Daemon {
         // packet from port 53 is a connection like any other.)
         if pkt.hook == netfilter::HOOK_LOCAL_IN && dns::from_dns_port(&parsed) {
             let replier = pkt.ct.replier(parsed.src);
-            if dns::track_answers(&pkt.data, &parsed, replier) {
-                self.stats.on_dns_response();
+            match dns::track_answers(&pkt.data, &parsed, replier) {
+                dns::Response::No => {}
+                dns::Response::Unused => self.stats.on_dns_response(),
+                dns::Response::Learned(o) => {
+                    self.stats.on_dns_response();
+                    // a blocked name: the program that asked, while its
+                    // socket waits for the answer
+                    let receiver = o.blocked().then(|| conman::answer_receiver(&parsed)).flatten();
+                    dns::names::record(&o, receiver);
+                }
             }
             pkt.set_verdict_and_mark(Verdict::Accept, pkt.mark);
             return;
@@ -490,6 +498,28 @@ fn main() {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             procmon::cache::purge_dead();
+        }
+    });
+    // the names the DNS server blocks, as events
+    let blocked = daemon.stats.clone();
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(dns::names::HOLD).await;
+            for n in dns::names::take_notices() {
+                let con = n.connection();
+                info!(
+                    "{} {}: blocked by the DNS server ({}), answer to {}",
+                    log::bold(&log::red("✘")),
+                    log::bold(&n.name),
+                    n.address,
+                    if con.process.path.is_empty() {
+                        "an unknown program"
+                    } else {
+                        &con.process.path
+                    }
+                );
+                blocked.on_blocked_name(&con, &dns::names::BLOCKED);
+            }
         }
     });
 

@@ -31,7 +31,9 @@
 #    for, nor one from another server, nor one the input firewall drops; a
 #    query is named after its question only toward the resolver; a query
 #    redirected to the resolver after the daemon (DNAT) is judged on the
-#    address it was sent to, and its answer still names the address;
+#    address it was sent to, and its answer still names the address; the
+#    answer of a name the resolver blocks (0.0.0.0, as NextDNS gives) is
+#    delivered, and the daemon reports the name (an event, in its log);
 #  - (iptables, nftables, with a systemd-resolve user) with DNS.Redirect, a
 #    query to another server goes to systemd-resolved's stub (dns_test.py
 #    on 127.0.0.53), whose answer names the address, unless a rule denies
@@ -208,6 +210,8 @@ dns_checks() {
     expect "$(python3 "$HERE/dns_test.py" named.test 10.99.0.13 --server 10.99.0.8)" DELIVERED
     expect "$(python3 "$HERE/dns_test.py" named.test 10.99.0.14)" BLOCKED
     expect "$(python3 "$HERE/dns_test.py" other.test 10.99.0.16 --ask 10.99.0.21)" BLOCKED
+    # a name the resolver blocks: its answer goes on (the log, below)
+    expect "$(python3 "$HERE/dns_test.py" ads.e2e.test 0.0.0.0)" DELIVERED
 }
 
 # refused <address> <port>: a TCP connection there (DNS over TLS, or a
@@ -391,6 +395,8 @@ if [[ "$FW" != none && -n "$RESOLVER" ]]; then
     # asked as its source: the daemon knew from conntrack who sent it
     grep -q "DNS answer showing 10.99.0.20 as its source, sent by $RESOLVER (NAT)" "$WORK/daemon.log" ||
         FAILED+=("the daemon did not know who really sent the answer to the redirected query")
+    grep -qE 'ads\.e2e\.test.*: blocked by the DNS server \(0\.0\.0\.0\)' "$WORK/daemon.log" ||
+        FAILED+=("the daemon did not report the name the resolver blocked")
 fi
 LEFT=$(daemon_rules)
 echo "daemon rules while running: $INSTALLED, after exit: $LEFT"

@@ -52,6 +52,21 @@ fn inc(m: &mut HashMap<String, u64>, key: &str, max: usize) {
     m.insert(key.to_string(), 1);
 }
 
+/// Adds an event for the GUI, forgetting the oldest beyond `max`.
+fn push_event(c: &mut Counters, max: usize, con: pb::Connection, r: &Rule) {
+    while c.events.len() >= max {
+        c.events.pop_front();
+    }
+    let now = chrono::Local::now();
+    c.events.push_back(pb::Event {
+        time: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        connection: Some(con),
+        rule: Some(r.serialize()),
+        unixnano: now.timestamp_nanos_opt().unwrap_or(0),
+    });
+    c.new_events = true;
+}
+
 impl Statistics {
     pub fn new(rules: Arc<Loader>, loggers: Arc<LoggerManager>) -> Statistics {
         Statistics {
@@ -120,17 +135,16 @@ impl Statistics {
         inc(&mut c.by_executable, &con.process.path, max_stats);
 
         let Some(r) = matched else { return };
-        while c.events.len() >= max_events {
-            c.events.pop_front();
-        }
-        let now = chrono::Local::now();
-        c.events.push_back(pb::Event {
-            time: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-            connection: Some(serialized),
-            rule: Some(r.serialize()),
-            unixnano: now.timestamp_nanos_opt().unwrap_or(0),
-        });
-        c.new_events = true;
+        push_event(&mut c, max_events, serialized, r);
+    }
+
+    /// Records a name the DNS server blocks (`con`, to that name): an event
+    /// of the rule `r`, which the loggers write too, not a connection.
+    pub fn on_blocked_name(&self, con: &Connection, r: &Rule) {
+        let serialized = con.serialize();
+        self.loggers.log(&serialized, &r.action, &r.name);
+        let max_events = self.limits.lock().0;
+        push_event(&mut self.c.lock(), max_events, serialized, r);
     }
 
     /// Snapshot for a ping; drains the pending events.
@@ -201,5 +215,27 @@ mod tests {
         assert_eq!(st.by_port.len(), 2);
         assert_eq!(st.by_port.get("3"), Some(&2));
         assert!(s.serialize().events.is_empty());
+    }
+
+    /// A blocked name is an event, not a connection.
+    #[test]
+    fn blocked_names() {
+        let s = Statistics::new(Loader::new(false), Arc::new(LoggerManager::new()));
+        let mut c = con(0);
+        c.protocol = "dns".into();
+        c.dst_host = "ads.test".into();
+        s.on_blocked_name(&c, &crate::dns::names::BLOCKED);
+        let st = s.serialize();
+        assert_eq!((st.connections, st.accepted, st.dropped, st.rule_hits), (0, 0, 0, 0));
+        assert!(st.by_host.is_empty() && st.by_proto.is_empty());
+        let [e] = st.events.as_slice() else {
+            panic!("{:?}", st.events)
+        };
+        let (con, rule) = (e.connection.as_ref().unwrap(), e.rule.as_ref().unwrap());
+        assert_eq!((con.protocol.as_str(), con.dst_host.as_str()), ("dns", "ads.test"));
+        assert_eq!(
+            (rule.name.as_str(), rule.action.as_str()),
+            ("dns-blocked-by-server", DENY)
+        );
     }
 }

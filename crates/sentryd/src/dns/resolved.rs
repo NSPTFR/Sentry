@@ -7,9 +7,11 @@
 //!
 //! The daemon learns from a result as from an answer of the system's
 //! resolver ([`super::learn`]): the addresses the question resolved to,
-//! through its CNAME chain, under the name that was asked.
+//! through its CNAME chain, under the name that was asked. The monitor
+//! does not say which program asked: a name the server blocks
+//! ([`super::names`]) is said to be systemd-resolved's.
 
-use super::{learn, text_name, Answer, Message, RData, NAMES};
+use super::{learn, names, text_name, Answer, Message, RData, NAMES};
 use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 use std::io::{self, Read, Write};
@@ -147,6 +149,7 @@ fn follow(mut s: UnixStream, ready: &mut dyn FnMut()) -> Ended {
     }
     let fd = s.as_raw_fd();
     let _subscribed = Subscribed::new(fd);
+    let resolved = peer(fd);
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -169,8 +172,10 @@ fn follow(mut s: UnixStream, ready: &mut dyn FnMut()) -> Ended {
                 Ok(Reply { error: Some(e), .. }) => return Ended::Refused(e),
                 Ok(Reply { parameters: r, .. }) if r.ready => ready(),
                 Ok(Reply { parameters: r, .. }) => {
-                    if let Some(msg) = message(&r) {
-                        learn(&msg, &mut NAMES.write());
+                    let learned = message(&r).and_then(|msg| learn(&msg, &mut NAMES.write()));
+                    if let Some(o) = learned {
+                        let receiver = o.blocked().then(|| resolved.and_then(receiver)).flatten();
+                        names::record(&o, receiver);
                     }
                 }
                 Err(e) => crate::debug!("systemd-resolved's monitor: unexpected message: {}", e),
@@ -184,6 +189,33 @@ fn follow(mut s: UnixStream, ready: &mut dyn FnMut()) -> Ended {
         l.reads += 1;
         READ.notify_all();
     }
+}
+
+/// The process at the other end of the unix socket `fd`: (pid, uid).
+fn peer(fd: RawFd) -> Option<(i32, u32)> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a ucred, and `len` its size.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && cred.pid > 0).then_some((cred.pid, cred.uid))
+}
+
+/// systemd-resolved (`pid`, `uid`), which got the answers it tells of.
+fn receiver((pid, uid): (i32, u32)) -> Option<names::Receiver> {
+    Some(names::Receiver {
+        process: crate::procmon::find_process(i64::from(pid), false)?,
+        uid: i64::from(uid),
+        at: None,
+        asker: false,
+    })
 }
 
 fn poll_in(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
@@ -441,7 +473,14 @@ mod tests {
             "32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,21",
             "32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,31",
         );
-        let (ours, server) = serve(vec![r#"{"parameters":{"ready":true},"continues":true}"#.into(), result]);
+        // NextDNS's answer for a name it blocks
+        let blocked = r#"{"parameters":{"state":"success","question":[{"class":1,"type":1,"name":"ads.monitor.test"}],
+            "answer":[{"rr":{"key":{"class":1,"type":1,"name":"ads.monitor.test"},"address":[0,0,0,0]},"raw":""}]},"continues":true}"#;
+        let (ours, server) = serve(vec![
+            r#"{"parameters":{"ready":true},"continues":true}"#.into(),
+            result,
+            blocked.into(),
+        ]);
         let mut ready = 0;
         let follower = std::thread::spawn(move || {
             let ended = follow(ours, &mut || ready += 1);
@@ -455,6 +494,25 @@ mod tests {
         }
         assert_eq!(known("198.51.100.31"), "www.shop.test");
         assert_eq!(known("2001:db8::1f"), "www.shop.test");
+        // the blocked name: an event of the process at the other end
+        // (this one), which the monitor says got the answer
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut notice = None;
+        while notice.is_none() && Instant::now() < deadline {
+            std::thread::sleep(names::HOLD);
+            notice = names::take_notices().into_iter().find(|n| n.name == "ads.monitor.test");
+        }
+        let receiver = notice
+            .expect("an event of the blocked name")
+            .receiver
+            .expect("its receiver");
+        assert_eq!(receiver.process.pid, i64::from(std::process::id()));
+        assert!(!receiver.asker);
+        assert_eq!(known("0.0.0.0"), "");
+        let shown = names::snapshot().names;
+        let state = |n: &str| shown.iter().find(|x| x.name == n).map(|x| x.state);
+        assert_eq!(state("ads.monitor.test"), Some("blocked"));
+        assert_eq!(state("www.shop.test"), Some("resolved"));
         drop(theirs);
         let (ended, ready) = follower.join().unwrap();
         assert!(matches!(ended, Ended::Closed), "{ended:?}");

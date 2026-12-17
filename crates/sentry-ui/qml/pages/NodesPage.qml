@@ -516,6 +516,13 @@ Kirigami.ScrollablePage {
                         onTriggered: applicationWindow().pushPage("ResolvedPage", { node: card.addr })
                     },
                     Kirigami.Action {
+                        text: qsTr("DNS Names")
+                        icon.name: "globe"
+                        tooltip: qsTr("List the names the DNS server answered on this node: resolved, or blocked")
+                        enabled: card.online
+                        onTriggered: applicationWindow().pushPage("DnsNamesPage", { node: card.addr })
+                    },
+                    Kirigami.Action {
                         text: qsTr("Show Events")
                         icon.name: "view-list-details"
                         tooltip: qsTr("Show the connections of this node")

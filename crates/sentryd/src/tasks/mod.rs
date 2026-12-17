@@ -7,9 +7,10 @@
 //!
 //! The name of a task instance is its unique key in the manager:
 //! `pid-monitor-1234`, `node-monitor-<node>`, `sockets-monitor`,
-//! `resolved-monitor`...
+//! `resolved-monitor`, `dns-monitor`...
 
 pub mod config;
+pub mod dnsmonitor;
 mod load;
 pub mod looptask;
 pub mod nodemonitor;
@@ -293,6 +294,10 @@ pub fn from_notification(name: &str, data: &Value) -> anyhow::Result<(String, Bo
             let t = resolvedmonitor::ResolvedMonitor::from_data(data)?;
             Ok((resolvedmonitor::NAME.to_string(), Box::new(t)))
         }
+        dnsmonitor::NAME => {
+            let t = dnsmonitor::DnsMonitor::from_data(data)?;
+            Ok((dnsmonitor::NAME.to_string(), Box::new(t)))
+        }
         _ => anyhow::bail!("unknown task: {name}"),
     }
 }
@@ -304,6 +309,7 @@ pub fn task_key_for_stop(name: &str, data: &Value) -> Option<String> {
         nodemonitor::NAME => str_param(data, "node").map(|n| nodemonitor::key(&n)),
         socketsmonitor::NAME => Some(socketsmonitor::NAME.to_string()),
         resolvedmonitor::NAME => Some(resolvedmonitor::NAME.to_string()),
+        dnsmonitor::NAME => Some(dnsmonitor::NAME.to_string()),
         _ => None,
     }
 }
