@@ -23,6 +23,33 @@ pub enum Unmatched {
     NoProcess(Box<Connection>, i64),
 }
 
+/// Who gets a DNS answer queued on its way in (`parsed`): the program
+/// whose socket sent the query it answers, found as that query would be,
+/// from the answer's addresses and ports the other way round. Asked before
+/// the answer goes on: once it has it, the program may close its socket.
+/// systemd-resolved, when it gets the answer of its server, asks for
+/// another program.
+pub fn answer_receiver(parsed: &ParsedPacket) -> Option<dns::names::Receiver> {
+    let protocol = parsed.proto_name()?;
+    let none = Arc::new(Process::empty(-1, ""));
+    let query = Connection::new(
+        &protocol,
+        parsed.dst,
+        parsed.dst_port,
+        parsed.src,
+        parsed.src_port,
+        none,
+    );
+    let con = query.find_process(None, false).ok()?;
+    let asker = !dns::names::is_systemd_resolved(&con.process.path);
+    Some(dns::names::Receiver {
+        process: con.process,
+        uid: con.user_id,
+        at: Some((con.src_ip, con.src_port)),
+        asker,
+    })
+}
+
 /// The pid of a connection that several sockets could have sent (they share
 /// its port): its process is unknown.
 pub const SEVERAL_SENDERS: i64 = -2;
@@ -91,7 +118,7 @@ impl Connection {
             pkt.mark
         );
 
-        let mut con = Connection {
+        let con = Connection {
             protocol,
             src_ip: parsed.src,
             src_port: parsed.src_port,
@@ -104,24 +131,30 @@ impl Connection {
             iface_out: pkt.iface_out,
             process: Arc::new(Process::empty(-1, "")),
         };
+        con.find_process(pkt.uid, intercept_unknown)
+    }
 
-        let owner = procmon::ebpf::lookup(&con.protocol, &con.src_ip, con.src_port, &con.dst_ip, con.dst_port);
+    /// Finds the process that sent the connection, and its user:
+    /// `sender_uid` is the user of the sending socket, when the kernel
+    /// gives it.
+    fn find_process(mut self, sender_uid: Option<u32>, intercept_unknown: bool) -> Result<Connection, Unmatched> {
+        let owner = procmon::ebpf::lookup(&self.protocol, &self.src_ip, self.src_port, &self.dst_ip, self.dst_port);
         let (pid, mut uid) = match &owner {
             Some(o) => {
                 crate::debug!("[ebpf] PID found {} (uid {}, {:?})", o.pid, o.uid, o.image);
                 (o.pid as i64, o.uid as i64)
             }
-            None => con.find_socket_owner(pkt.uid),
+            None => self.find_socket_owner(sender_uid),
         };
 
-        if let Some(pkt_uid) = pkt.uid {
-            uid = pkt_uid as i64;
+        if let Some(sender_uid) = sender_uid {
+            uid = sender_uid as i64;
         }
-        con.user_id = uid;
+        self.user_id = uid;
 
         if pid == std::process::id() as i64 {
-            con.process = Arc::new(Process::empty(pid, ""));
-            return Ok(con);
+            self.process = Arc::new(Process::empty(pid, ""));
+            return Ok(self);
         }
 
         let found = match &owner {
@@ -130,12 +163,12 @@ impl Connection {
         };
         match found {
             Some(p) => {
-                con.process = p;
-                Ok(con)
+                self.process = p;
+                Ok(self)
             }
             None => {
-                crate::debug!("Could not find process by its pid {} for: {}", pid, con);
-                Err(Unmatched::NoProcess(Box::new(con), pid))
+                crate::debug!("Could not find process by its pid {} for: {}", pid, self);
+                Err(Unmatched::NoProcess(Box::new(self), pid))
             }
         }
     }
