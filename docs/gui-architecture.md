@@ -399,8 +399,8 @@ a size limit: daemons can send many (kernel events, task errors).
 
 ## Translations
 
-The GUI's texts are written in English and translated into French, German,
-Italian, Portuguese (Portugal's) and Spanish. The catalogue of each
+The GUI's texts are written in English and translated into Dutch, French,
+German, Italian, Portuguese (Portugal's) and Spanish. The catalogue of each
 language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts` (Qt Linguist's
 format). `build.rs` compiles it into Qt's binary form, byte for byte as
 `lrelease` would (`src/i18n/catalog.rs`, whose test compares with
@@ -432,8 +432,8 @@ translated again when a catalogue comes (`Retranslator`).
   `<context>` of its file, the text in `<source>` (XML-escaped), the
   disambiguation in `<comment>`, the translation in `<translation>`, or for
   a count `numerus="yes"` and one `<numerusform>` per plural form (French:
-  for 0 and 1, then for the rest; German, Italian, Portuguese of Portugal
-  and Spanish: for 1, then for the rest, 0 included). Qt's plural rules
+  for 0 and 1, then for the rest; Dutch, German, Italian, Portuguese of
+  Portugal and Spanish: for 1, then for the rest, 0 included). Qt's plural rules
   can depend on the country: `language="pt_PT"`, not `pt` (Brazil's).
   Each catalogue has every text (the test checks it).
 - **lupdate and Qt Linguist** can maintain the catalogue:
@@ -449,7 +449,9 @@ translated again when a catalogue comes (`Retranslator`).
   `data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml`, with its summary
   and description; and its names to the desktop file. Those two use KDE's
   language codes (`pt` is Portugal's Portuguese, `pt_BR` Brazil's).
-- The texts follow the conventions of KDE's translation teams. French:
+- The texts follow the conventions of KDE's translation teams. Dutch:
+  "u", compounds in one word ("firewallregel"), quotes “…”,
+  "Instellen…". French:
   sentence case, a non-breaking space before `:`, `;`, `?`, `!` and inside
   « ». German: "Sie", quotes „…“, a space before the `…` of an action that
   opens a dialog ("Einrichten …"). Italian: "tu", the imperative for
