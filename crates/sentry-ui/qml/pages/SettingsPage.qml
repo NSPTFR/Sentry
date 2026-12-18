@@ -1342,7 +1342,8 @@ Kirigami.Page {
                 page.set(ff.field, text)
                 ff.edited(text)
             }
-            Accessible.name: ff.Kirigami.FormData.label.replace(/:$/, "")
+            // (French puts a space before the colon)
+            Accessible.name: ff.Kirigami.FormData.label.replace(/\s*:$/, "")
         }
         QQC2.Button {
             Layout.preferredWidth: implicitHeight

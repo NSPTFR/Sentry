@@ -593,7 +593,7 @@ Kirigami.ScrollablePage {
 
         PlainLabel {
             visible: page.showing
-            text: qsTr("Updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(page.interval)
+            text: qsTr("Updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(Format.interval(page.interval))
             color: Kirigami.Theme.disabledTextColor
             font: Kirigami.Theme.smallFont
             horizontalAlignment: Text.AlignHCenter

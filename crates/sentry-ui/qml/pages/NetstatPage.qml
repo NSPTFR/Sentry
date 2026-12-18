@@ -677,7 +677,7 @@ Kirigami.ScrollablePage {
                     : (page.searchText
                         ? qsTr("%1 of %n socket(s)", "", page.sockets.length).arg(socketsModel.count)
                         : qsTr("%n socket(s)", "", page.sockets.length))
-                      + " · " + (page.paused ? qsTr("paused") : qsTr("updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(page.interval))
+                      + " · " + (page.paused ? qsTr("paused") : qsTr("updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(Format.interval(page.interval)))
                 visible: text.length > 0
                 color: Kirigami.Theme.disabledTextColor
                 font: Kirigami.Theme.smallFont

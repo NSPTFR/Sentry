@@ -6,7 +6,7 @@ import org.kde.kirigami as Kirigami
 QtObject {
     function bytes(n) {
         n = Number(n) || 0
-        const units = ["B", "KiB", "MiB", "GiB", "TiB"]
+        const units = [qsTr("B", "bytes"), qsTr("KiB"), qsTr("MiB"), qsTr("GiB"), qsTr("TiB")]
         let i = 0
         while (n >= 1024 && i < units.length - 1) {
             n /= 1024
@@ -19,10 +19,20 @@ QtObject {
         secs = Math.floor(Number(secs) || 0)
         const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600)
         const m = Math.floor(secs % 3600 / 60), s = secs % 60
-        if (d > 0) return d + "d " + h + "h"
-        if (h > 0) return h + "h " + m + "m"
-        if (m > 0) return m + "m " + s + "s"
-        return s + "s"
+        if (d > 0) return qsTr("%1d %2h", "a duration: days, hours").arg(d).arg(h)
+        if (h > 0) return qsTr("%1h %2m", "a duration: hours, minutes").arg(h).arg(m)
+        if (m > 0) return qsTr("%1m %2s", "a duration: minutes, seconds").arg(m).arg(s)
+        return qsTr("%1s", "a duration in seconds").arg(s)
+    }
+
+    /// A monitor task's interval, as the daemon reads it ("5s", "1m"), to
+    /// show.
+    function interval(value) {
+        const m = /^(\d+)([smh])$/.exec(String(value))
+        if (!m) return String(value)
+        if (m[2] === "s") return qsTr("%1s", "a duration in seconds").arg(m[1])
+        if (m[2] === "m") return qsTr("%1m", "a duration in minutes").arg(m[1])
+        return qsTr("%1h", "a duration in hours").arg(m[1])
     }
 
     /// What an export of rules did, for a notification. `skipped` are the

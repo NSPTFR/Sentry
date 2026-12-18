@@ -93,15 +93,6 @@ fn open_url(url: &str) {
     }
 }
 
-/// "1 daemon", "2 daemons".
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
-    }
-}
-
 struct SentryTray {
     core: Arc<Core>,
     online: usize,
@@ -160,7 +151,7 @@ impl SentryTray {
                 show_notification(
                     &self.core,
                     Note {
-                        summary: "Interception not changed".into(),
+                        summary: tr!("Interception not changed"),
                         body: e,
                         icon: "dialog-error",
                         urgency: 1,
@@ -221,12 +212,12 @@ impl ksni::Tray for SentryTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         let state = match (self.online, self.intercepting) {
             _ if self.failed() => self.error.clone(),
-            (0, _) => "No node connected".to_string(),
-            (n, true) => format!("{} connected, filtering connections", plural(n, "node", "nodes")),
-            (n, false) => format!("{} connected, interception paused", plural(n, "node", "nodes")),
+            (0, _) => tr!("No node connected"),
+            (n, true) => trn!("%n node(s) connected, filtering connections", n),
+            (n, false) => trn!("%n node(s) connected, interception paused", n),
         };
         let pending = if self.pending > 0 {
-            format!("\n{} waiting", plural(self.pending, "question", "questions"))
+            format!("\n{}", trn!("%n question(s) waiting", self.pending))
         } else {
             String::new()
         };
@@ -263,14 +254,14 @@ impl ksni::Tray for SentryTray {
         use ksni::menu::*;
         vec![
             StandardItem {
-                label: "Open Sentry".into(),
+                label: tr!("Open Sentry"),
                 icon_name: "security-high".into(),
                 activate: Box::new(|t: &mut Self| open(&t.core, Open::Window, None)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Show Question…".into(),
+                label: tr!("Show Question…"),
                 icon_name: "dialog-question".into(),
                 visible: self.pending > 0,
                 activate: Box::new(|t: &mut Self| open(&t.core, Open::Prompt, None)),
@@ -278,7 +269,7 @@ impl ksni::Tray for SentryTray {
             }
             .into(),
             StandardItem {
-                label: "Not listening: Server Settings…".into(),
+                label: tr!("Not listening: Server Settings…"),
                 icon_name: "dialog-error".into(),
                 visible: self.failed(),
                 activate: Box::new(|t: &mut Self| open(&t.core, Open::ServerSettings, None)),
@@ -287,9 +278,9 @@ impl ksni::Tray for SentryTray {
             .into(),
             StandardItem {
                 label: if self.intercepting {
-                    "Pause interception".into()
+                    tr!("Pause interception")
                 } else {
-                    "Resume interception".into()
+                    tr!("Resume interception")
                 },
                 icon_name: if self.intercepting {
                     "media-playback-pause".into()
@@ -303,7 +294,7 @@ impl ksni::Tray for SentryTray {
             .into(),
             MenuItem::Separator,
             CheckmarkItem {
-                label: "Start automatically".into(),
+                label: tr!("Start automatically"),
                 checked: autostart_enabled(),
                 activate: Box::new(|_t: &mut Self| {
                     if let Err(e) = set_autostart(!autostart_enabled()) {
@@ -314,7 +305,7 @@ impl ksni::Tray for SentryTray {
             }
             .into(),
             StandardItem {
-                label: "Help".into(),
+                label: tr!("Help"),
                 icon_name: "help-contents".into(),
                 activate: Box::new(|_t: &mut Self| open_url(HELP_URL)),
                 ..Default::default()
@@ -322,7 +313,7 @@ impl ksni::Tray for SentryTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit".into(),
+                label: tr!("Quit"),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|t: &mut Self| t.core.bus.publish("ui", json!({"action": "quit"}))),
                 ..Default::default()
@@ -428,7 +419,7 @@ fn toggle_result(core: &Arc<Core>, p: &Value) -> bool {
         show_notification(
             core,
             Note {
-                summary: "Interception not changed".into(),
+                summary: tr!("Interception not changed"),
                 body: p["error"].as_str().unwrap_or("").to_string(),
                 icon: "dialog-error",
                 urgency: 1,
@@ -505,7 +496,7 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
             open: Open::Window,
         },
         "node-connected" if ui.notify_nodes => Note {
-            summary: "New node connected".into(),
+            summary: tr!("New node connected"),
             body: format!("{}\n{}", text("name", ""), text("node", "")),
             icon: "security-high",
             urgency: 0,
@@ -518,7 +509,7 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
                 && !nodes::is_local(p["node"].as_str().unwrap_or(nodes::LOCAL_ADDR)) =>
         {
             Note {
-                summary: "Node disconnected".into(),
+                summary: tr!("Node disconnected"),
                 body: text("node", ""),
                 icon: "security-high",
                 urgency: 0,
@@ -533,15 +524,15 @@ fn notify(core: &Arc<Core>, topic: &str, p: &Value) {
             open: Open::Window,
         },
         sentry_ui_core::api::TOPIC_SERVER_ERROR => Note {
-            summary: "Daemons cannot connect".into(),
+            summary: tr!("Daemons cannot connect"),
             body: format!(
-                "{}\n{}Sentry tries again every few seconds.",
+                "{}\n{}",
                 text("error", ""),
                 // only when another program holds the address
                 if p["busy"] == true {
-                    "Another GUI may be using this address. "
+                    tr!("Another GUI may be using this address. Sentry tries again every few seconds.")
                 } else {
-                    ""
+                    tr!("Sentry tries again every few seconds.")
                 }
             ),
             icon: "dialog-error",
@@ -586,7 +577,7 @@ pub fn test_notification(core: &Arc<Core>, summary: &str, body: &str) -> Value {
     let note = Note {
         summary: if summary.trim().is_empty() { "Sentry" } else { summary }.to_string(),
         body: if body.trim().is_empty() {
-            "Desktop notifications work.".to_string()
+            tr!("Desktop notifications work.")
         } else {
             body.to_string()
         },
@@ -598,7 +589,7 @@ pub fn test_notification(core: &Arc<Core>, summary: &str, body: &str) -> Value {
     core.spawn_job(async move {
         let shown = send_notification(&note)
             .await
-            .map_err(|e| format!("Desktop notifications are not available: {e}"))?;
+            .map_err(|e| tr!("Desktop notifications are not available: %1", e.to_string()))?;
         let rt = c.runtime().clone();
         rt.spawn(async move { shown.handle_actions(&c, note.open).await });
         Ok(Value::Null)
@@ -653,11 +644,12 @@ async fn send_notification(note: &Note) -> zbus::Result<Shown> {
         .build();
     let signals = zbus::MessageStream::for_match_rule(rule, conn, Some(64)).await?;
     let open_label = match note.open {
-        Open::ServerSettings => "Server Settings",
-        Open::Alerts => "Show Alerts",
-        _ => "Open Sentry",
+        Open::ServerSettings => tr!("Server Settings"),
+        Open::Alerts => tr!("Show Alerts"),
+        _ => tr!("Open Sentry"),
     };
-    let actions = ["default", "Open", "open", open_label];
+    let default_label = tr!("Open");
+    let actions = ["default", default_label.as_str(), "open", open_label.as_str()];
     let hints = std::collections::HashMap::from([
         ("desktop-entry", zbus::zvariant::Value::from(APP_ID)),
         ("category", zbus::zvariant::Value::from("network")),

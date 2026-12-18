@@ -5,10 +5,13 @@
 #include <QDir>
 #include <QFile>
 #include <QIcon>
+#include <QLibraryInfo>
+#include <QLocale>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QTranslator>
 #include <QQmlApplicationEngine>
 #include <QQmlNetworkAccessManagerFactory>
@@ -86,9 +89,21 @@ static void messageHandler(QtMsgType type, const QMessageLogContext &ctx, const 
     }
 }
 
-// English plurals of "%n item(s)" strings (qsTr with a count): without a
-// translator Qt shows them as written ("1 node(s) connected"). It is
-// installed first, so a catalogue for the user's language takes precedence.
+// English plurals of "%n item(s)" texts (qsTr with a count): without a
+// translator Qt shows them as written ("1 node(s) connected"). A null
+// string when `sourceText` is not such a text.
+static QString englishPlural(const char *sourceText, int n)
+{
+    if (n < 0 || !sourceText || !strstr(sourceText, "(s)")) {
+        return QString();
+    }
+    QString text = QString::fromUtf8(sourceText);
+    text.replace(QStringLiteral("(s)"), n == 1 ? QString() : QStringLiteral("s"));
+    return text;
+}
+
+// englishPlural for Qt. It is installed first, so a catalogue for the
+// user's language takes precedence.
 class PluralTranslator : public QTranslator
 {
 public:
@@ -102,13 +117,115 @@ public:
     {
         Q_UNUSED(context)
         Q_UNUSED(disambiguation)
-        if (n < 0 || !sourceText || !strstr(sourceText, "(s)")) {
-            return QString();
-        }
-        QString text = QString::fromUtf8(sourceText);
-        text.replace(QStringLiteral("(s)"), n == 1 ? QString() : QStringLiteral("s"));
-        return text;
+        return englishPlural(sourceText, n);
     }
+};
+
+// A catalogue built into the program (src/i18n): Qt's binary form of
+// i18n/sentry-ui_<language>.ts.
+struct SentryCatalog {
+    const char *language;
+    const unsigned char *data;
+    size_t len;
+};
+
+// The catalogue of the user's language, and Qt's own (the texts of its
+// standard buttons and dialogs) in that language; null in English. Loaded
+// before the application exists, as the tray and the notifications start
+// first, and never changed after: translate() only reads them, from any
+// thread.
+static QTranslator *s_catalog = nullptr;
+static QTranslator *s_qtCatalog = nullptr;
+
+// The user's language: the first of the system's (QLocale's UI languages:
+// LANGUAGE, else LC_ALL, LC_MESSAGES or LANG) that has a catalogue, as
+// "fr_FR" or "fr". English, the language of the texts, ends the search: a
+// user who puts it before French gets English.
+extern "C" void sentry_ui_init_translations(const SentryCatalog *catalogs, size_t count)
+{
+    for (const QString &tag : QLocale::system().uiLanguages()) {
+        const QString name = QString(tag).replace(QLatin1Char('-'), QLatin1Char('_'));
+        const QString language = name.section(QLatin1Char('_'), 0, 0).toLower();
+        if (language == QLatin1String("en") || language == QLatin1String("c")) {
+            return;
+        }
+        for (int exact = 1; exact >= 0; exact--) {
+            for (size_t i = 0; i < count; i++) {
+                const QString catalog = QString::fromUtf8(catalogs[i].language);
+                if (exact ? catalog != name : catalog != language) {
+                    continue;
+                }
+                auto *translator = new QTranslator;
+                // The data is static: QTranslator reads it in place.
+                if (!translator->load(catalogs[i].data, int(catalogs[i].len))) {
+                    fprintf(stderr, "sentry-ui: the %s catalogue could not be loaded: the texts stay in English\n",
+                            catalogs[i].language);
+                    delete translator;
+                    return;
+                }
+                s_catalog = translator;
+                auto *qt = new QTranslator;
+                if (qt->load(QStringLiteral("qt_") + catalog, QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+                    s_qtCatalog = qt;
+                } else {
+                    delete qt;
+                }
+                return;
+            }
+        }
+    }
+}
+
+// A text of the Rust side (src/i18n), translated as qsTr would: from the
+// catalogue, else in English with its plural. With a count (n >= 0), %n is
+// replaced by it. A malloc'ed string, which the caller frees.
+extern "C" char *sentry_ui_translate(const char *context, const char *sourceText, int n)
+{
+    QString text;
+    if (s_catalog) {
+        text = s_catalog->translate(context, sourceText, nullptr, n);
+    }
+    if (text.isNull()) {
+        text = englishPlural(sourceText, n);
+    }
+    if (text.isNull()) {
+        text = QString::fromUtf8(sourceText);
+    }
+    if (n >= 0) {
+        text.replace(QStringLiteral("%n"), QString::number(n));
+    }
+    return strdup(text.toUtf8().constData());
+}
+
+// Kirigami loads its own catalogue (its texts: "Close Sidebar"...) as its
+// QML module loads, and installs it on the main thread a moment later, once
+// the window's texts are set. Qt then tells the application (LanguageChange),
+// not the QML engine: translate the QML's texts again when a catalogue
+// comes (once for those that come together).
+class Retranslator : public QObject
+{
+public:
+    explicit Retranslator(QQmlEngine *engine)
+        : m_engine(engine)
+    {
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == QCoreApplication::instance() && event->type() == QEvent::LanguageChange && !m_pending) {
+            m_pending = true;
+            QTimer::singleShot(0, this, [this]() {
+                m_pending = false;
+                m_engine->retranslate();
+            });
+        }
+        return false;
+    }
+
+private:
+    QQmlEngine *m_engine;
+    bool m_pending = false;
 };
 
 // The QML engine's access to the network: none. Local files and resources
@@ -193,13 +310,23 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.nsptfr.sentry-ui"),
                                                  QIcon::fromTheme(QStringLiteral("security-high"))));
     QApplication::setQuitOnLastWindowClosed(false);
+    // The last installed is searched first: Sentry's catalogue, Qt's, then
+    // the English plurals.
     PluralTranslator plurals;
     QCoreApplication::installTranslator(&plurals);
+    if (s_qtCatalog) {
+        QCoreApplication::installTranslator(s_qtCatalog);
+    }
+    if (s_catalog) {
+        QCoreApplication::installTranslator(s_catalog);
+    }
 
     // Outlives the engine, which keeps a pointer to it.
     LocalOnlyAccessManagerFactory localOnly;
     QQmlApplicationEngine engine;
     engine.setNetworkAccessManagerFactory(&localOnly);
+    Retranslator retranslator(&engine);
+    app.installEventFilter(&retranslator);
     // Follow Plasma's look when its style (qqc2-desktop-style) is installed;
     // otherwise Kirigami's own style. A missing style would make every
     // QtQuick.Controls import fail, so check the engine's import paths

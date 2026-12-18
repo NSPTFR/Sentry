@@ -140,6 +140,11 @@ jobs:
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
+          # In French (the system's language: LANGUAGE), with screenshots
+          mkdir -p screenshots/fr
+          LANGUAGE=fr QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+            ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots/fr" \
+            --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
           kill $DEMO
       - name: The oldest Rust the crates declare (rust-version)
         id: msrv
@@ -223,8 +228,8 @@ jobs:
             ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
           # On KDE: the Plasma style, from the distribution's qqc2-desktop-style
-          # (the gui job's Qt does not see one)
-          XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
+          # (the gui job's Qt does not see one), in French
+          LANGUAGE=fr XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock" 2>&1 | tee "$T/kde.log"
           kill $DEMO

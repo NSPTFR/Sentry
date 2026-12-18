@@ -1,5 +1,8 @@
 //! Sentry GUI: a KDE Plasma (Qt 6 / Kirigami) interface for Sentry daemons.
 
+// First: its macros (tr!, trn!) are for the modules below.
+#[macro_use]
+mod i18n;
 mod bridge;
 mod integration;
 #[cfg(test)]
@@ -97,19 +100,22 @@ fn load_settings(path: &std::path::Path, warnings: &mut Vec<serde_json::Value>) 
     name.push(".bak");
     let bak = path.with_file_name(name);
     let body = match std::fs::rename(path, &bak) {
-        Ok(()) => format!(
-            "{} could not be read ({e}). The default settings are used; the old file was saved as {}.",
-            path.display(),
-            bak.display()
+        Ok(()) => tr!(
+            "%1 could not be read (%2). The default settings are used; the old file was saved as %3.",
+            path.display().to_string(),
+            e.to_string(),
+            bak.display().to_string()
         ),
-        Err(re) => format!(
-            "{} could not be read ({e}) nor moved aside ({re}). The default settings are used, and saving \
+        Err(re) => tr!(
+            "%1 could not be read (%2) nor moved aside (%3). The default settings are used, and saving \
              them will replace that file.",
-            path.display()
+            path.display().to_string(),
+            e.to_string(),
+            re.to_string()
         ),
     };
     eprintln!("{body}");
-    warnings.push(serde_json::json!({"title": "Settings reset", "body": body}));
+    warnings.push(serde_json::json!({"title": tr!("Settings reset"), "body": body}));
     Settings::default()
 }
 
@@ -179,6 +185,7 @@ fn c_args(args: impl IntoIterator<Item = OsString>) -> Vec<CString> {
 
 fn main() {
     let args = Args::parse_from(without_qt_options(std::env::args_os()));
+    i18n::init();
     // Before anything starts: two instances must never both listen for
     // daemons. --selftest runs beside an instance.
     let instance = if args.selftest {

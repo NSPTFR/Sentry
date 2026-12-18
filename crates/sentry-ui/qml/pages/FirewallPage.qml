@@ -1779,7 +1779,7 @@ Kirigami.ScrollablePage {
                     enabled: !page.readOnly
                     checked: d.ruleEnabled
                     Accessible.name: qsTr("Enable rule “%1”").arg(d.label)
-                    QQC2.ToolTip.text: d.ruleEnabled ? qsTr("Enabled") : qsTr("Disabled")
+                    QQC2.ToolTip.text: d.ruleEnabled ? qsTr("Enabled", "a rule") : qsTr("Disabled", "a rule")
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                     onToggled: {
@@ -1818,7 +1818,7 @@ Kirigami.ScrollablePage {
                         // disabled rules stay readable: marked, not faded
                         PlainLabel {
                             visible: !d.ruleEnabled
-                            text: qsTr("Disabled")
+                            text: qsTr("Disabled", "a rule")
                             font.italic: true
                             opacity: 0.7
                         }

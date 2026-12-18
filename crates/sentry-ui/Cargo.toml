@@ -27,5 +27,10 @@ ksni = "0.3"
 # desktop notifications (org.freedesktop.Notifications), with activation tokens
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
+[dev-dependencies]
+# the catalogues of i18n/ (src/i18n/catalog.rs)
+roxmltree = "0.21"
+
 [build-dependencies]
 cxx-qt-build = "0.10"
+roxmltree = "0.21"
