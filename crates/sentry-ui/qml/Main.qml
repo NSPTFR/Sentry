@@ -335,7 +335,9 @@ Kirigami.ApplicationWindow {
                     text: Api.listening
                         ? qsTr("%n node(s) connected", "", Api.onlineNodes)
                         : qsTr("Not listening")
-                    elide: Text.ElideRight
+                    // Wrapped, not elided: longer in some languages
+                    // ("1 knooppunt verbonden") than the sidebar is wide.
+                    wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
             }
