@@ -400,18 +400,22 @@ a size limit: daemons can send many (kernel events, task errors).
 ## Translations
 
 The GUI's texts are written in English and translated into French, German,
-Italian and Spanish. The catalogue of each language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts`
-(Qt Linguist's format). `build.rs` compiles it into Qt's binary form,
-byte for byte as `lrelease` would (`src/i18n/catalog.rs`, whose test
-compares with `lrelease`'s output), and the program carries it: building
-needs no Qt tool. At start (`i18n::init()`, then `cpp/app.cpp`), the GUI
-takes the first of the system's languages (`LANGUAGE`, else `LC_ALL`,
-`LC_MESSAGES` or `LANG`, as `QLocale::system().uiLanguages()` lists them)
-that has a catalogue, unless English comes first, and loads Qt's own
+Italian, Portuguese (Portugal's) and Spanish. The catalogue of each
+language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts` (Qt Linguist's
+format). `build.rs` compiles it into Qt's binary form, byte for byte as
+`lrelease` would (`src/i18n/catalog.rs`, whose test compares with
+`lrelease`'s output), and the program carries it: building needs no Qt
+tool. At start (`i18n::init()`, then `cpp/app.cpp`), the GUI takes the
+first of the system's languages (`LANGUAGE`, else `LC_ALL`, `LC_MESSAGES`
+or `LANG`, as `QLocale::system().uiLanguages()` lists them) that has a
+catalogue (of that language, else of that language in another country:
+`pt_PT` for `pt_BR`), unless English comes first, and loads Qt's own
 catalogue for that language too (the texts of its standard buttons and
-dialogs, when the distribution installs them). Kirigami loads its own, a
-moment after the window's texts are set: the QML's texts are translated
-again when a catalogue comes (`Retranslator`).
+dialogs, when the distribution installs them; where Qt has none of its
+buttons for that country, as for Portugal, that of another country of the
+language supplements it: Brazil's "Cancelar", "Fechar"). Kirigami loads
+its own, a moment after the window's texts are set: the QML's texts are
+translated again when a catalogue comes (`Retranslator`).
 
 - **QML:** `qsTr()`; its context is the file's name (`RulesPage`).
 - **Rust** (the tray, the desktop notifications, the startup warnings):
@@ -428,8 +432,10 @@ again when a catalogue comes (`Retranslator`).
   `<context>` of its file, the text in `<source>` (XML-escaped), the
   disambiguation in `<comment>`, the translation in `<translation>`, or for
   a count `numerus="yes"` and one `<numerusform>` per plural form (French:
-  for 0 and 1, then for the rest; German, Italian and Spanish: for 1, then
-  for the rest, 0 included). Each catalogue has every text (the test checks it).
+  for 0 and 1, then for the rest; German, Italian, Portuguese of Portugal
+  and Spanish: for 1, then for the rest, 0 included). Qt's plural rules
+  can depend on the country: `language="pt_PT"`, not `pt` (Brazil's).
+  Each catalogue has every text (the test checks it).
 - **lupdate and Qt Linguist** can maintain the catalogue:
   `lupdate qml -extensions qml -locations none -ts i18n/sentry-ui_*.ts`
   (from `crates/sentry-ui`) adds the new QML texts as unfinished. It does
@@ -441,12 +447,15 @@ again when a catalogue comes (`Retranslator`).
   `numerus_rules()` in `src/i18n/catalog.rs` (those of Qt's
   `numerus.cpp`); the language to `<languages>` in
   `data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml`, with its summary
-  and description; and its names to the desktop file.
+  and description; and its names to the desktop file. Those two use KDE's
+  language codes (`pt` is Portugal's Portuguese, `pt_BR` Brazil's).
 - The texts follow the conventions of KDE's translation teams. French:
   sentence case, a non-breaking space before `:`, `;`, `?`, `!` and inside
   « ». German: "Sie", quotes „…“, a space before the `…` of an action that
   opens a dialog ("Einrichten …"). Italian: "tu", the imperative for
-  actions ("Configura…"), quotes «…». Spanish: "usted", `¿` and `¡`,
+  actions ("Configura…"), quotes «…». Portuguese: Portugal's
+  ("ficheiro", "ecrã"), the infinitive for actions ("Configurar…"),
+  quotes «…». Spanish: "usted", `¿` and `¡`,
   quotes «…», no space before the `…` ("Configurar…").
 - The messages the core and the daemons send (errors, alerts, the
   notification of an automatic answer and its default text) stay in

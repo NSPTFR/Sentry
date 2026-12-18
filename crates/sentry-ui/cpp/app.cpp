@@ -136,11 +136,34 @@ struct SentryCatalog {
 // thread.
 static QTranslator *s_catalog = nullptr;
 static QTranslator *s_qtCatalog = nullptr;
+// Qt has no catalogue of its standard buttons (qtbase) for every country of
+// a language: none for Portugal, whose qt_pt_PT is an old one of Qt 4. Then
+// that of the language in another country (qt_pt_BR: "Cancelar", "Fechar")
+// supplements it, searched after it.
+static QTranslator *s_qtFallback = nullptr;
+
+// Qt's catalogue of that name (qt_pt_PT.qm, or a name without the country:
+// QTranslator tries qt_pt too), or null.
+static QTranslator *loadQtCatalogue(const QString &file)
+{
+    auto *qt = new QTranslator;
+    if (qt->load(file, QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+        return qt;
+    }
+    delete qt;
+    return nullptr;
+}
+
+static bool translatesButtons(const QTranslator *qt)
+{
+    return qt && !qt->translate("QPlatformTheme", "Cancel").isEmpty();
+}
 
 // The user's language: the first of the system's (QLocale's UI languages:
 // LANGUAGE, else LC_ALL, LC_MESSAGES or LANG) that has a catalogue, as
-// "fr_FR" or "fr". English, the language of the texts, ends the search: a
-// user who puts it before French gets English.
+// "fr_FR", "fr", or the language in another country ("pt_PT" for
+// "pt_BR"). English, the language of the texts, ends the search: a user who
+// puts it before French gets English.
 extern "C" void sentry_ui_init_translations(const SentryCatalog *catalogs, size_t count)
 {
     for (const QString &tag : QLocale::system().uiLanguages()) {
@@ -149,10 +172,13 @@ extern "C" void sentry_ui_init_translations(const SentryCatalog *catalogs, size_
         if (language == QLatin1String("en") || language == QLatin1String("c")) {
             return;
         }
-        for (int exact = 1; exact >= 0; exact--) {
+        for (int pass = 0; pass < 3; pass++) {
             for (size_t i = 0; i < count; i++) {
                 const QString catalog = QString::fromUtf8(catalogs[i].language);
-                if (exact ? catalog != name : catalog != language) {
+                const bool matches = pass == 0   ? catalog == name
+                                     : pass == 1 ? catalog == language
+                                                 : catalog.section(QLatin1Char('_'), 0, 0) == language;
+                if (!matches) {
                     continue;
                 }
                 auto *translator = new QTranslator;
@@ -164,11 +190,18 @@ extern "C" void sentry_ui_init_translations(const SentryCatalog *catalogs, size_
                     return;
                 }
                 s_catalog = translator;
-                auto *qt = new QTranslator;
-                if (qt->load(QStringLiteral("qt_") + catalog, QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
-                    s_qtCatalog = qt;
-                } else {
-                    delete qt;
+                s_qtCatalog = loadQtCatalogue(QStringLiteral("qt_") + catalog);
+                if (!translatesButtons(s_qtCatalog)) {
+                    const QDir dir(QLibraryInfo::path(QLibraryInfo::TranslationsPath));
+                    const QStringList others = dir.entryList({QStringLiteral("qt_%1_*.qm").arg(language)}, QDir::Files, QDir::Name);
+                    for (const QString &file : others) {
+                        QTranslator *other = loadQtCatalogue(file);
+                        if (translatesButtons(other)) {
+                            s_qtFallback = other;
+                            break;
+                        }
+                        delete other;
+                    }
                 }
                 return;
             }
@@ -310,10 +343,13 @@ extern "C" int sentry_ui_exec(int argc, char **argv, const char *qml_url)
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.nsptfr.sentry-ui"),
                                                  QIcon::fromTheme(QStringLiteral("security-high"))));
     QApplication::setQuitOnLastWindowClosed(false);
-    // The last installed is searched first: Sentry's catalogue, Qt's, then
-    // the English plurals.
+    // The last installed is searched first: Sentry's catalogue, Qt's, Qt's in
+    // another country, then the English plurals.
     PluralTranslator plurals;
     QCoreApplication::installTranslator(&plurals);
+    if (s_qtFallback) {
+        QCoreApplication::installTranslator(s_qtFallback);
+    }
     if (s_qtCatalog) {
         QCoreApplication::installTranslator(s_qtCatalog);
     }
