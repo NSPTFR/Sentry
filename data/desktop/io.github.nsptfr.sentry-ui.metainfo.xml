@@ -8,6 +8,7 @@
   <summary xml:lang="de">Interaktive Anwendungs-Firewall für KDE Plasma</summary>
   <summary xml:lang="es">Cortafuegos de aplicaciones interactivo para KDE Plasma</summary>
   <summary xml:lang="fr">Pare-feu applicatif interactif pour KDE Plasma</summary>
+  <summary xml:lang="it">Firewall applicativo interattivo per KDE Plasma</summary>
   <developer id="io.github.nsptfr">
     <name>nsptfr</name>
   </developer>
@@ -28,23 +29,31 @@
       Sentry vous demande quoi faire chaque fois qu'une application tente de se connecter
       au réseau, et retient vos décisions sous forme de règles.
     </p>
+    <p xml:lang="it">
+      Sentry ti chiede cosa fare quando un'applicazione tenta di connettersi alla rete e
+      ricorda le tue decisioni come regole.
+    </p>
     <ul>
       <li>Per-application, per-host, per-port and per-user rules</li>
       <li xml:lang="de">Regeln pro Anwendung, Host, Port und Benutzer</li>
       <li xml:lang="es">Reglas por aplicación, host, puerto y usuario</li>
       <li xml:lang="fr">Des règles par application, par hôte, par port et par utilisateur</li>
+      <li xml:lang="it">Regole per applicazione, host, porta e utente</li>
       <li>Live view of connections, with statistics by host, application, port and user</li>
       <li xml:lang="de">Live-Ansicht der Verbindungen, mit Statistiken nach Host, Anwendung, Port und Benutzer</li>
       <li xml:lang="es">Vista en directo de las conexiones, con estadísticas por host, aplicación, puerto y usuario</li>
       <li xml:lang="fr">Les connexions en direct, avec des statistiques par hôte, application, port et utilisateur</li>
+      <li xml:lang="it">Vista in tempo reale delle connessioni, con statistiche per host, applicazione, porta e utente</li>
       <li>Management of several machines from one window</li>
       <li xml:lang="de">Verwaltung mehrerer Rechner in einem Fenster</li>
       <li xml:lang="es">Gestión de varios equipos desde una sola ventana</li>
       <li xml:lang="fr">La gestion de plusieurs machines depuis une seule fenêtre</li>
+      <li xml:lang="it">Gestione di più macchine da una sola finestra</li>
       <li>System firewall (nftables) configuration</li>
       <li xml:lang="de">Einrichtung der System-Firewall (nftables)</li>
       <li xml:lang="es">Configuración del cortafuegos del sistema (nftables)</li>
       <li xml:lang="fr">La configuration du pare-feu du système (nftables)</li>
+      <li xml:lang="it">Configurazione del firewall di sistema (nftables)</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.nsptfr.sentry-ui.desktop</launchable>
@@ -64,6 +73,7 @@
     <lang>en</lang>
     <lang>es</lang>
     <lang>fr</lang>
+    <lang>it</lang>
   </languages>
   <releases>
     <release version="2.0.1" date="2026-12-15"/>
