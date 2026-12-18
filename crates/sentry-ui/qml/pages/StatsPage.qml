@@ -54,6 +54,10 @@ Kirigami.ScrollablePage {
         { source: "rules-hits", column: "rule", title: qsTr("Rules"), search: qsTr("Search rules…") }
     ]
     readonly property var tab: tabs[currentTab]
+    /// The tab of the rows shown, set when they are read. Another tab's
+    /// rows are read in the background: until they are in, the list keeps
+    /// the previous tab's, shown and drilled into as that tab's.
+    property var rowsTab: tabs[0]
     readonly property bool filtered: searchText.trim().length > 0 || (actionFilter.length > 0 && !counters) || nodeFilter.length > 0
 
     /// Keeps the scroll position across live refreshes (but not when the
@@ -212,11 +216,13 @@ Kirigami.ScrollablePage {
     /// names (the full path is the subtitle).
     function displayText(what) {
         const w = String(what === undefined || what === null ? "" : what)
-        switch (page.tab.source) {
+        switch (page.rowsTab.source) {
         case "users": {
             if (!w.length) return qsTr("Unknown user")
-            // uids of other hosts are not this host's users
-            const name = page.localUsers ? Api.call("users.name", { uid: w }) : null
+            // uids of other hosts are not this host's users. Only uids: on a
+            // model reset, rowsTab changes before the list drops the
+            // previous rows, which are read once more as the new tab's.
+            const name = page.localUsers && /^[0-9]+$/.test(w) ? Api.call("users.name", { uid: w }) : null
             return name ? qsTr("%1 (%2)").arg(w).arg(name) : w
         }
         case "protocols": return w.length ? w.toUpperCase() : qsTr("Unknown protocol")
@@ -305,7 +311,7 @@ Kirigami.ScrollablePage {
     function drillDown(row) {
         const text = row.asn ? qsTr("%1 (%2)").arg(page.displayText(row.what)).arg(row.asn) : page.displayText(row.what)
         applicationWindow().pushPage("EventsPage", {
-            filterColumn: page.tab.column,
+            filterColumn: page.rowsTab.column,
             filterValue: String(row.what === undefined || row.what === null ? "" : row.what),
             filterLabel: text,
             nodeFilter: page.nodeFilter,
@@ -501,6 +507,9 @@ Kirigami.ScrollablePage {
             page.currentWhat = row ? row.what : null
         }
         function onModelReset() {
+            // the rows of the current tab (the results of a previous one
+            // are dropped)
+            page.rowsTab = page.tab
             // count is updated after the reset signal: read rows until the end
             let max = 0
             let total = 0
@@ -729,7 +738,7 @@ Kirigami.ScrollablePage {
 
                 // applications get their icon; other entries are text
                 Kirigami.Icon {
-                    visible: page.tab.source === "apps"
+                    visible: page.rowsTab.source === "apps"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                     Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                     Layout.alignment: Qt.AlignVCenter
@@ -747,7 +756,7 @@ Kirigami.ScrollablePage {
                         PlainLabel {
                             Layout.fillWidth: true
                             text: delegate.label
-                            elide: page.tab.source === "hosts" ? Text.ElideLeft : Text.ElideRight
+                            elide: page.rowsTab.source === "hosts" ? Text.ElideLeft : Text.ElideRight
                             color: delegate.textColor
                             font.italic: !String(delegate.row.what || "").length
                         }
@@ -769,8 +778,8 @@ Kirigami.ScrollablePage {
                             spacing: Kirigami.Units.smallSpacing
                             PlainLabel {
                                 id: pathLabel
-                                readonly property string detail: page.tab.source === "apps" ? String(delegate.row.what || "")
-                                    : page.tab.source === "addresses" ? String(delegate.row.asn || "")
+                                readonly property string detail: page.rowsTab.source === "apps" ? String(delegate.row.what || "")
+                                    : page.rowsTab.source === "addresses" ? String(delegate.row.asn || "")
                                     : ""
                                 Layout.fillWidth: true
                                 // whole pixels: a rounded-down width would elide it

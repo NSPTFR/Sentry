@@ -583,6 +583,10 @@ Kirigami.ApplicationWindow {
             }
         }
         function onFailed(message) {
+            if (root.selftest) {
+                // an error shown to the user fails the self-test (a warning)
+                console.warn("selftest: error shown:", message)
+            }
             root.notifyOnce(message, "long")
         }
     }
