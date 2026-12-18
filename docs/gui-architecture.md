@@ -399,7 +399,8 @@ a size limit: daemons can send many (kernel events, task errors).
 
 ## Translations
 
-The GUI's texts are written in English and translated into French. The
+The GUI's texts are written in English and translated into French and
+German. The
 catalogue of each language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts`
 (Qt Linguist's format). `build.rs` compiles it into Qt's binary form,
 byte for byte as `lrelease` would (`src/i18n/catalog.rs`, whose test
@@ -428,9 +429,10 @@ again when a catalogue comes (`Retranslator`).
   `<context>` of its file, the text in `<source>` (XML-escaped), the
   disambiguation in `<comment>`, the translation in `<translation>`, or for
   a count `numerus="yes"` and one `<numerusform>` per plural form (French:
-  for 0 and 1, then for the rest).
+  for 0 and 1, then for the rest; German: for 1, then for the rest, 0
+  included). Each catalogue has every text (the test checks it).
 - **lupdate and Qt Linguist** can maintain the catalogue:
-  `lupdate qml -extensions qml -locations none -ts i18n/sentry-ui_fr.ts`
+  `lupdate qml -extensions qml -locations none -ts i18n/sentry-ui_*.ts`
   (from `crates/sentry-ui`) adds the new QML texts as unfinished. It does
   not read Rust: it marks the Rust texts `vanished`. Put back their
   `<translation>` without `type="vanished"` before committing (the test
@@ -441,8 +443,10 @@ again when a catalogue comes (`Retranslator`).
   `numerus.cpp`); the language to `<languages>` in
   `data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml`, with its summary
   and description; and its names to the desktop file.
-- French texts follow the KDE French team's conventions: sentence case, a
-  non-breaking space before `:`, `;`, `?`, `!` and inside « ».
+- The texts follow the conventions of KDE's translation teams. French:
+  sentence case, a non-breaking space before `:`, `;`, `?`, `!` and inside
+  « ». German: "Sie", quotes „…“, a space before the `…` of an action that
+  opens a dialog ("Einrichten …").
 - The messages the core and the daemons send (errors, alerts, the
   notification of an automatic answer and its default text) stay in
   English.
