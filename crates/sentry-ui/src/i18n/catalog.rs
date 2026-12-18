@@ -120,7 +120,7 @@ pub fn numerus_rules(language: &str) -> Option<&'static [u8]> {
     const Q_LEQ: u8 = 0x03;
     match language.split(['_', '-']).next().unwrap_or_default() {
         // form 0: n == 1, form 1: the rest (0 too)
-        "de" => Some(&[Q_EQ, 1]),
+        "de" | "es" => Some(&[Q_EQ, 1]),
         // form 0: n <= 1 (0 and 1), form 1: the rest
         "fr" => Some(&[Q_LEQ, 1]),
         _ => None,
@@ -365,6 +365,7 @@ mod tests {
         // what lrelease (Qt 6.10.2) writes in the NumerusRules section
         assert_eq!(numerus_rules("de"), Some(&[0x01, 0x01][..]));
         assert_eq!(numerus_rules("de_AT"), Some(&[0x01, 0x01][..]));
+        assert_eq!(numerus_rules("es"), Some(&[0x01, 0x01][..]));
         assert_eq!(numerus_rules("fr_FR"), Some(&[0x03, 0x01][..]));
         assert_eq!(numerus_rules("xx"), None);
     }
