@@ -9,7 +9,8 @@ to it.
 crates/sentry-ui-core   Rust, no Qt: gRPC server, node state, prompts, rules,
                         SQLite storage, settings. Unit and integration tested.
 crates/sentry-ui        the app: cxx-qt bridge (Backend, SentryListModel),
-                        cpp/app.cpp (QApplication, style, plurals), QML pages and dialogs.
+                        cpp/app.cpp (QApplication, style, translations), QML pages and dialogs,
+                        i18n/ (the translations' catalogues).
 ```
 
 ## Building and running
@@ -396,6 +397,56 @@ a size limit: daemons can send many (kernel events, task errors).
   arrive before QML listens. A second signal, or a quit taking more than
   3 s, ends the process at once.
 
+## Translations
+
+The GUI's texts are written in English and translated into French. The
+catalogue of each language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts`
+(Qt Linguist's format). `build.rs` compiles it into Qt's binary form,
+byte for byte as `lrelease` would (`src/i18n/catalog.rs`, whose test
+compares with `lrelease`'s output), and the program carries it: building
+needs no Qt tool. At start (`i18n::init()`, then `cpp/app.cpp`), the GUI
+takes the first of the system's languages (`LANGUAGE`, else `LC_ALL`,
+`LC_MESSAGES` or `LANG`, as `QLocale::system().uiLanguages()` lists them)
+that has a catalogue, unless English comes first, and loads Qt's own
+catalogue for that language too (the texts of its standard buttons and
+dialogs, when the distribution installs them). Kirigami loads its own, a
+moment after the window's texts are set: the QML's texts are translated
+again when a catalogue comes (`Retranslator`).
+
+- **QML:** `qsTr()`; its context is the file's name (`RulesPage`).
+- **Rust** (the tray, the desktop notifications, the startup warnings):
+  `tr!("Quit")`, `tr!("Node %1 disconnected", node)` and
+  `trn!("%n node(s) connected", n)` (`src/i18n/mod.rs`); their context is
+  the Rust file's name (`integration`). They translate before Qt starts,
+  from any thread.
+- **The test** `i18n::tests::catalogues_translate_every_text` reads the
+  texts of `qml/` and `src/` and fails on a text a catalogue does not
+  translate (or marks `unfinished`), on one it translates with other
+  placeholders (`%1`…`%9`, `%n`), keyboard mnemonics (`&`) or markup, and on
+  one the sources no longer have. A text added or changed in the sources so
+  needs its translation in the same change: add a `<message>` to the
+  `<context>` of its file, the text in `<source>` (XML-escaped), the
+  disambiguation in `<comment>`, the translation in `<translation>`, or for
+  a count `numerus="yes"` and one `<numerusform>` per plural form (French:
+  for 0 and 1, then for the rest).
+- **lupdate and Qt Linguist** can maintain the catalogue:
+  `lupdate qml -extensions qml -locations none -ts i18n/sentry-ui_fr.ts`
+  (from `crates/sentry-ui`) adds the new QML texts as unfinished. It does
+  not read Rust: it marks the Rust texts `vanished`. Put back their
+  `<translation>` without `type="vanished"` before committing (the test
+  reports them).
+- **Another language:** add `i18n/sentry-ui_<language>.ts` with
+  `language="<language>"` (e.g. `de`); its plural rules to
+  `numerus_rules()` in `src/i18n/catalog.rs` (those of Qt's
+  `numerus.cpp`); the language to `<languages>` in
+  `data/desktop/io.github.nsptfr.sentry-ui.metainfo.xml`, with its summary
+  and description; and its names to the desktop file.
+- French texts follow the KDE French team's conventions: sentence case, a
+  non-breaking space before `:`, `;`, `?`, `!` and inside « ».
+- The messages the core and the daemons send (errors, alerts, the
+  notification of an automatic answer and its default text) stay in
+  English.
+
 ## QML conventions
 
 - `import org.sentry.ui` gives:
@@ -425,7 +476,7 @@ a size limit: daemons can send many (kernel events, task errors).
   list to switch the process monitored. The open files and environment
   lists are updated in place; the memory maps, stack and status texts are
   only laid out while their tab is shown.
-- Use `qsTr()` for every user-visible string. Counts go through `%n`: `qsTr("%n rule(s)", "", n)` reads "1 rule" / "2 rules" (cpp/app.cpp installs an English plural translator for `(s)`; a catalogue for the user's language would take precedence). Format other numbers with `Number(n).toLocaleString(Qt.locale(), "f", decimals)`.
+- Use `qsTr()` for every user-visible string, with a literal text (the catalogues are made from the sources: see [Translations](#translations)). Counts go through `%n`: `qsTr("%n rule(s)", "", n)` reads "1 rule" / "2 rules" (cpp/app.cpp installs an English plural translator for `(s)`; the catalogue of the user's language takes precedence). Values go through `%1`…`%9` and `.arg()`, never by gluing pieces of sentences or units together (`qsTr("%1s", "a duration in seconds").arg(s)`, not `s + "s"`): word order and units differ between languages. A text that needs another translation in another place gets a disambiguation, its second argument (`qsTr("Disabled", "a rule")`: a rule is feminine in French). Format other numbers with `Number(n).toLocaleString(Qt.locale(), "f", decimals)`.
 - Use Kirigami units (`Kirigami.Units.*`) and theme colors (`Kirigami.Theme.*`), never hard-coded pixels or colors. Secondary text (hints, times, details) is `textColor` with `opacity: 0.7` (0.9 on selected rows), not `disabledTextColor`, which is for disabled controls and unreadable on a selection.
 - Lists that refresh live while the user works in them (e.g. AlertsPage) merge the new rows by key (insert, remove, update in place) instead of rewriting rows by index, and keep the current row and the Shift-selection anchor by key, so that new rows don't move the focus or the content under the reader.
 - Follow the KDE HIG: header actions on pages, `Kirigami.FormLayout` for forms, `Kirigami.PlaceholderMessage` for empty views, `Kirigami.InlineMessage` for errors, `showPassiveNotification` for transient results (never several at once: Kirigami fails on a 4th one that arrives before the first is laid out; Main shows identical errors and warnings once, and sums up missed questions).

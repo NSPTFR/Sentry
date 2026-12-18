@@ -2,11 +2,14 @@
 Type=Application
 Name=Sentry
 GenericName=Application Firewall
+GenericName[fr]=Pare-feu applicatif
 Comment=Decide which applications may connect to the network
+Comment[fr]=Décider quelles applications peuvent se connecter au réseau
 Exec=sentry-ui
 Icon=io.github.nsptfr.sentry-ui
 Categories=Qt;KDE;System;Security;
 Keywords=firewall;network;security;
+Keywords[fr]=pare-feu;réseau;sécurité;firewall;
 StartupNotify=true
 StartupWMClass=sentry-ui
 SingleMainWindow=true

@@ -442,7 +442,7 @@ Kirigami.ScrollablePage {
                     ? (page.paused ? qsTr("Paused") : "")
                     : qsTr("%n name(s), %1 blocked", "", page.names.length).arg(page.blockedCount)
                       + (page.searchText || page.stateFilter ? " · " + qsTr("%n shown", "", namesModel.count) : "")
-                      + " · " + (page.paused ? qsTr("paused") : qsTr("updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(page.interval))
+                      + " · " + (page.paused ? qsTr("paused") : qsTr("updated at %1, every %2").arg(Qt.formatTime(page.updated, "hh:mm:ss")).arg(Format.interval(page.interval)))
                 visible: text.length > 0
                 color: Kirigami.Theme.disabledTextColor
                 font: Kirigami.Theme.smallFont
