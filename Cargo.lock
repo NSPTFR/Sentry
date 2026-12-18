@@ -1772,7 +1772,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sentry-proto"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-ui"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-ui-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "sentryd"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",
