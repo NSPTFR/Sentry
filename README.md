@@ -7,6 +7,8 @@ allows or denies it according to your rules. Connections no rule covers are
 sent to the GUI so you can decide what to do. The two talk over gRPC
 (`proto/ui.proto`).
 
+![The GUI's Nodes page: the local daemon, its state and its statistics](1.png)
+
 ## Features
 
 | Area | Status |
@@ -86,6 +88,8 @@ The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami.
 - **Desktop integration:** Plasma system tray (StatusNotifierItem), desktop
   notifications, autostart, single instance, and the Plasma style when
   running on KDE.
+
+![Editing a rule: its action, its duration and its conditions](2.png)
 
 ```sh
 source /opt/qt6/env.sh                 # see scripts/setup-qt6-env.sh if your distribution lacks Qt 6.8+/Kirigami 6
