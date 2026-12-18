@@ -399,9 +399,8 @@ a size limit: daemons can send many (kernel events, task errors).
 
 ## Translations
 
-The GUI's texts are written in English and translated into French and
-German. The
-catalogue of each language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts`
+The GUI's texts are written in English and translated into French, German
+and Spanish. The catalogue of each language is `crates/sentry-ui/i18n/sentry-ui_<language>.ts`
 (Qt Linguist's format). `build.rs` compiles it into Qt's binary form,
 byte for byte as `lrelease` would (`src/i18n/catalog.rs`, whose test
 compares with `lrelease`'s output), and the program carries it: building
@@ -429,8 +428,8 @@ again when a catalogue comes (`Retranslator`).
   `<context>` of its file, the text in `<source>` (XML-escaped), the
   disambiguation in `<comment>`, the translation in `<translation>`, or for
   a count `numerus="yes"` and one `<numerusform>` per plural form (French:
-  for 0 and 1, then for the rest; German: for 1, then for the rest, 0
-  included). Each catalogue has every text (the test checks it).
+  for 0 and 1, then for the rest; German and Spanish: for 1, then for the
+  rest, 0 included). Each catalogue has every text (the test checks it).
 - **lupdate and Qt Linguist** can maintain the catalogue:
   `lupdate qml -extensions qml -locations none -ts i18n/sentry-ui_*.ts`
   (from `crates/sentry-ui`) adds the new QML texts as unfinished. It does
@@ -446,7 +445,8 @@ again when a catalogue comes (`Retranslator`).
 - The texts follow the conventions of KDE's translation teams. French:
   sentence case, a non-breaking space before `:`, `;`, `?`, `!` and inside
   « ». German: "Sie", quotes „…“, a space before the `…` of an action that
-  opens a dialog ("Einrichten …").
+  opens a dialog ("Einrichten …"). Spanish: "usted", `¿` and `¡`, quotes
+  «…», no space before the `…` ("Configurar…").
 - The messages the core and the daemons send (errors, alerts, the
   notification of an automatic answer and its default text) stay in
   English.

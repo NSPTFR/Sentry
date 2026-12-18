@@ -140,9 +140,9 @@ jobs:
           XDG_CURRENT_DESKTOP=KDE QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
             ./target/debug/sentry-ui --selftest \
             --settings "$T/settings.json" --socket "unix://$T/sentry-ui.sock"
-          # In French and German (the system's language: LANGUAGE), with
-          # screenshots
-          for lang in fr de; do
+          # In French, German and Spanish (the system's language:
+          # LANGUAGE), with screenshots
+          for lang in fr de es; do
             mkdir -p "screenshots/$lang"
             LANGUAGE=$lang QT_QUICK_BACKEND=software QT_QPA_PLATFORM=offscreen timeout 180 \
               ./target/debug/sentry-ui --selftest --screenshots "$PWD/screenshots/$lang" \
