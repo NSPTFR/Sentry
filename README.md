@@ -61,7 +61,7 @@ sent to the GUI so you can decide what to do. The two talk over gRPC
 ## The GUI: `sentry-ui`
 
 The GUI is designed for KDE Plasma and built on Qt 6 and Kirigami. It
-speaks English and French, in the system's language (`LANGUAGE`, else
+speaks English, French and German, in the system's language (`LANGUAGE`, else
 `LC_ALL`, `LC_MESSAGES` or `LANG`): the catalogues are built into the
 program (see [Translations](docs/gui-architecture.md#translations)). The
 messages of the daemons and of the GUI's core (errors, alerts) stay in

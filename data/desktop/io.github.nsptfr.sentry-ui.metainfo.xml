@@ -5,6 +5,7 @@
   <project_license>GPL-3.0-or-later</project_license>
   <name>Sentry</name>
   <summary>Interactive application firewall for KDE Plasma</summary>
+  <summary xml:lang="de">Interaktive Anwendungs-Firewall für KDE Plasma</summary>
   <summary xml:lang="fr">Pare-feu applicatif interactif pour KDE Plasma</summary>
   <developer id="io.github.nsptfr">
     <name>nsptfr</name>
@@ -14,18 +15,26 @@
       Sentry asks you what to do whenever an application tries to connect to the network,
       and remembers your decisions as rules.
     </p>
+    <p xml:lang="de">
+      Sentry fragt Sie, was zu tun ist, sobald eine Anwendung eine Verbindung zum Netzwerk
+      herstellen will, und merkt sich Ihre Entscheidungen als Regeln.
+    </p>
     <p xml:lang="fr">
       Sentry vous demande quoi faire chaque fois qu'une application tente de se connecter
       au réseau, et retient vos décisions sous forme de règles.
     </p>
     <ul>
       <li>Per-application, per-host, per-port and per-user rules</li>
+      <li xml:lang="de">Regeln pro Anwendung, Host, Port und Benutzer</li>
       <li xml:lang="fr">Des règles par application, par hôte, par port et par utilisateur</li>
       <li>Live view of connections, with statistics by host, application, port and user</li>
+      <li xml:lang="de">Live-Ansicht der Verbindungen, mit Statistiken nach Host, Anwendung, Port und Benutzer</li>
       <li xml:lang="fr">Les connexions en direct, avec des statistiques par hôte, application, port et utilisateur</li>
       <li>Management of several machines from one window</li>
+      <li xml:lang="de">Verwaltung mehrerer Rechner in einem Fenster</li>
       <li xml:lang="fr">La gestion de plusieurs machines depuis une seule fenêtre</li>
       <li>System firewall (nftables) configuration</li>
+      <li xml:lang="de">Einrichtung der System-Firewall (nftables)</li>
       <li xml:lang="fr">La configuration du pare-feu du système (nftables)</li>
     </ul>
   </description>
@@ -42,6 +51,7 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <languages>
+    <lang>de</lang>
     <lang>en</lang>
     <lang>fr</lang>
   </languages>
